@@ -246,13 +246,26 @@ static void visit(struct gc_edge edge, struct gc_heap *heap) {
   struct gc_ref ref = gc_edge_ref(edge);
   if (gc_ref_is_null(ref) || gc_ref_is_immediate(ref))
     return;
-  if (semi_space_contains(heap_semi_space(heap), ref))
-    visit_semi_space(heap, heap_semi_space(heap), edge, ref);
+  struct semi_space *ss = heap_semi_space(heap);
+  if (semi_space_contains(ss, ref))
+    visit_semi_space(heap, ss, edge, ref);
   else if (large_object_space_contains_with_lock(heap_large_object_space(heap),
                                                  ref))
     visit_large_object_space(heap, heap_large_object_space(heap), ref);
-  else
-    visit_external_object(heap, heap->extern_space, ref);
+  else {
+    // A ref outside fromspace whose header is a FORWARDING pointer into
+    // fromspace: a stale edge a prior cycle left un-updated (it names an object
+    // that was evacuated last time; the forwarding pointer is its current home).
+    // Follow the chain and forward the live object rather than mis-routing this
+    // to the extern handler. A genuine non-heap ref has no such forwarding
+    // pointer and still lands in visit_external_object.
+    uintptr_t fwd = gc_object_forwarded_nonatomic(ref);
+    if (fwd && semi_space_contains(ss, gc_ref(fwd))) {
+      gc_edge_update(edge, gc_ref(fwd));
+      visit_semi_space(heap, ss, edge, gc_ref(fwd));
+    } else
+      visit_external_object(heap, heap->extern_space, ref);
+  }
 }
 
 struct gc_pending_ephemerons *
