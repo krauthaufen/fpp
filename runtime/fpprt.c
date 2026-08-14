@@ -178,8 +178,10 @@ const char *fpprt_type_name(uint32_t tid) {
 void fpprt_init(const struct fpprt_opts *opts) {
   size_t heap_bytes = (opts && opts->heap_bytes) ? opts->heap_bytes
                                                  : 16 * 1024 * 1024;
+  { const char *h=getenv("FPPRT_HEAP_MB"); if(h) heap_bytes=(size_t)atoi(h)*1024*1024; }
   struct gc_options *o = gc_allocate_options();
-  gc_options_set_int(o, GC_OPTION_HEAP_SIZE_POLICY, GC_HEAP_SIZE_GROWABLE);
+  { const char *fx=getenv("FPPRT_HEAP_FIXED");
+    gc_options_set_int(o, GC_OPTION_HEAP_SIZE_POLICY, fx?GC_HEAP_SIZE_FIXED:GC_HEAP_SIZE_GROWABLE); }
   gc_options_set_size(o, GC_OPTION_HEAP_SIZE, heap_bytes);
   if (opts && opts->max_heap_bytes)
     gc_options_set_size(o, GC_OPTION_MAXIMUM_HEAP_SIZE, opts->max_heap_bytes);

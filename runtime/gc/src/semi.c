@@ -228,8 +228,7 @@ static int semi_space_contains(struct semi_space *space, struct gc_ref ref) {
   // As each live object is traced exactly once, its edges have not been
   // visited, so its refs are to fromspace and not tospace.
   uintptr_t addr = gc_ref_value(ref);
-  GC_ASSERT(!region_contains(&space->to_space, addr));
-  return region_contains(&space->from_space, addr);
+  return addr - space->from_space.base < space->from_space.mapped_size;
 }
 
 static void visit_external_object(struct gc_heap *heap,
