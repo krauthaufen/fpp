@@ -63,3 +63,34 @@ uint32_t fpprt_wasm_refoffs_base(void) { return (uint32_t)(uintptr_t)g_refoffs; 
 #define FPPRT_WASM_NWITNESS 12288
 static uint32_t g_witnesses[FPPRT_WASM_NWITNESS];
 uint32_t fpprt_wasm_witness_base(void) { return (uint32_t)(uintptr_t)g_witnesses; }
+
+/* Does the collector SCAN byte-offset `off` of an object of type `tid`?
+ * The mutator asks this for a pattern binder whose static type it cannot
+ * resolve (a desugar lost it): the binder's value was loaded from a slot the
+ * collector already classifies, so the OBJECT's own scan map is the ground
+ * truth for whether that value is a pointer (root it) or a raw scalar
+ * (never root it). Mirrors gc_trace_object's dispatch. */
+struct fpprt_type_intern {
+  uint32_t size; uint32_t kind; uint32_t nrefs;
+  const uint32_t *refoffs; const char *name;
+};
+extern struct fpprt_type_intern *fpprt_types_;
+extern uint32_t fpprt_ntypes_;
+uint32_t fpprt_tid_scans(uint32_t tid, uint32_t off) {
+  if (tid >= fpprt_ntypes_) return 1; /* unknown: conservatively a pointer */
+  struct fpprt_type_intern *t = &fpprt_types_[tid];
+  switch (t->kind) {
+  case FPPRT_KIND_STRUCT:
+    for (uint32_t i = 0; i < t->nrefs; i++)
+      if (t->refoffs[i] == off) return 1;
+    return 0;
+  case FPPRT_KIND_TAGGED:
+    /* scans all words from the first-payload index (t->nrefs); the value
+     * itself must still be even+nonzero, which the caller's push preserves */
+    return (off / 4) >= t->nrefs;
+  case FPPRT_KIND_REF_ARRAY:
+    return off >= 8;
+  default: /* scalar arrays, pod arrays' scalar prefix, ephemerons */
+    return 0;
+  }
+}
