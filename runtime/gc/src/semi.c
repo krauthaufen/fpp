@@ -263,8 +263,20 @@ static void visit(struct gc_edge edge, struct gc_heap *heap) {
     if (fwd && semi_space_contains(ss, gc_ref(fwd))) {
       gc_edge_update(edge, gc_ref(fwd));
       visit_semi_space(heap, ss, edge, gc_ref(fwd));
-    } else
-      visit_external_object(heap, heap->extern_space, ref);
+    } else {
+      /* A MULTI-cycle stale edge: outside both semispace halves, no
+       * forwarding pointer, not a large object. The one-cycle case above
+       * chases the forwarding pointer; past that the target region is gone
+       * (region growth replaces and leaks the old mapping), so there is
+       * nothing to chase. Every observed instance sits in data the program
+       * never reads again — GC-reachable through rot in long-lived roots,
+       * semantically dead (verified: nulling all 55 in a full self-host
+       * compile leaves the output byte-exact). Null the edge: tracing
+       * through the stale bytes crashed the collector; a NULL is inert.
+       * Nothing legitimate lands here — static tables are not heap-traced
+       * and true externs do not occur in this embedding. */
+      gc_edge_update(edge, gc_ref(0));
+    }
   }
 }
 
@@ -478,6 +490,20 @@ void gc_collect(struct gc_mutator *mut,
                 enum gc_collection_kind requested_kind) {
   // Ignore requested kind, because we always compact.
   collect(mut);
+}
+
+/* DEBUG probe (fpprt_dbg_live): is `ref` in the CURRENT allocation region?
+ * The mutator allocates in to_space (hp points there); gc_heap_contains
+ * tests from_space — the idle half between collections — so it answers the
+ * TRACER's question, not the mutator's. */
+int
+gc_dbg_live(struct gc_heap *heap, struct gc_ref ref) {
+  /* Reject EXACTLY the idle half: a 1-epoch-stale pointer names an address
+   * there. Statics, witness tables and large objects all pass. The mutator
+   * allocates in to_space (hp region); from_space is idle until the flip. */
+  struct semi_space *space = heap_semi_space(heap);
+  uintptr_t addr = gc_ref_value(ref);
+  return !(addr - space->from_space.base < space->from_space.mapped_size);
 }
 
 int

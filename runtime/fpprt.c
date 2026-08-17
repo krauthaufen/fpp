@@ -235,6 +235,15 @@ fpprt_ref fpprt_alloc_array(uint32_t tid, size_t len) {
 
 /* ---- writes ------------------------------------------------------------ */
 
+/* DEBUG (FPP_CONSCHECK builds): is `p` a plausible live value right now —
+ * null, a tagged scalar, or a pointer inside the CURRENT allocation space?
+ * A pointer left stale by a collection fails this the moment it is used. */
+extern int gc_dbg_live(struct gc_heap *heap, struct gc_ref ref);
+int fpprt_dbg_live(uint32_t p) {
+  if (!p || (p & 1)) return 1;
+  return gc_dbg_live(heap_, gc_ref((uintptr_t)p));
+}
+
 void fpprt_write_ref(fpprt_ref o, uint32_t byteoff, fpprt_ref v) {
   fpprt_ref *loc = (fpprt_ref *)((char *)o + byteoff);
   uintptr_t tag = *(uintptr_t *)o;
