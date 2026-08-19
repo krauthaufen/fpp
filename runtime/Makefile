@@ -25,13 +25,17 @@ build/$(GC_COLLECTOR)/test_grow: test/test_grow.c build/$(GC_COLLECTOR)/fpprt.o 
 build/$(GC_COLLECTOR)/test_threads: test/test_threads.c build/$(GC_COLLECTOR)/fpprt.o $(GC_OBJDIR)libwhippet.a
 	$(GC_CC) $(CFLAGS) $(GC_CPPFLAGS) $(GC_EMBEDDER_CPPFLAGS) -o $@ $^ $(GC_LIBS)
 
+build/$(GC_COLLECTOR)/test_watch: test/test_watch.c build/$(GC_COLLECTOR)/fpprt.o $(GC_OBJDIR)libwhippet.a
+	$(GC_CC) $(CFLAGS) $(GC_CPPFLAGS) $(GC_EMBEDDER_CPPFLAGS) -o $@ $^ $(GC_LIBS)
+
 build/$(GC_COLLECTOR)/test_pool: test/test_pool.c fpprt-lang.c build/$(GC_COLLECTOR)/fpprt.o $(GC_OBJDIR)libwhippet.a
 	$(GC_CC) $(CFLAGS) $(GC_CPPFLAGS) $(GC_EMBEDDER_CPPFLAGS) -o $@ $^ $(GC_LIBS)
 
 .PHONY: test test-all test-threads clean
-test: build/$(GC_COLLECTOR)/test_rt build/$(GC_COLLECTOR)/test_grow
+test: build/$(GC_COLLECTOR)/test_rt build/$(GC_COLLECTOR)/test_grow build/$(GC_COLLECTOR)/test_watch
 	./build/$(GC_COLLECTOR)/test_rt
 	./build/$(GC_COLLECTOR)/test_grow
+	./build/$(GC_COLLECTOR)/test_watch
 
 # multi-mutator gate: the parallel collectors only (semi = single-mutator
 # shakeout)
