@@ -107,12 +107,13 @@ cannot see.
 1. **Define TypeInfo and derive it.** The derivation function plus the global
    table. Nothing consumes it yet; the existing tid/witness/cid tables are
    generated FROM it, so output is byte-identical.
-2. **Collapse the witness into it.** A witness pointer becomes a TypeInfo
-   pointer (its first words keep today's offsets so the runtime read at +8 is
-   untouched). Deletes the witness pool.
-3. **Allocation takes a TypeInfo\*** — the object carries its TYPE, not a
-   pattern. Deletes tid interning by pattern and the `$t2c` side table. This
-   is the keystone: every later stage is a lookup through the object.
+2. **DONE (corrected).** The witness POINTS AT a descriptor instead of
+   carrying a type-name id — it does not become one; see the section below for
+   why, and what it cost to find out. Deleted the type-name table.
+3. **DONE.** An object resolves to its TYPE: header -> tid -> descriptor.
+   Deleted the tid->class-id table (the class id is a field of the descriptor)
+   and moved the descriptors into static runtime memory, where an address is
+   stable and the collector need not trace them.
 4. **Equality, hash and compare read `fields*`.** Deletes the walker's
    heuristic and `CmpShape`. Acceptance: the struct-field matrix, and a
    HashSet of distinct values keeping them distinct.
@@ -192,6 +193,56 @@ Two traps it walked into, both worth keeping:
   `$fpreg` type registrations; and their type NAMES must be interned BEFORE
   `$sp` is baked from `RootNext`, or the name slots land inside the shadow
   stack and the first push overwrites them.
+
+## Stage 2 was wrong, and the cross-check proved it (2026-09-14)
+
+The plan said: "a witness pointer becomes a TypeInfo pointer (its first words
+keep today's offsets so the runtime read at +8 is untouched)". That is a
+rename only if the two agree. They do not.
+
+A `FPP_TICHECK` pass now compares every NAMED witness against the descriptor
+derived for the same type. On the self-hosting compiler, **30 of 51 disagree**,
+and every one the same way: the witness says size 4, the descriptor says 12,
+20, 24, 44. On a smaller program the same check named `float`: witness
+`(4,4,ref,float)`, descriptor `(8,8,raw,float)`.
+
+Because they answer different questions:
+
+* the **witness** describes THE SLOT — how wide this value is where it is
+  being passed, and whether that word is traceable. A reference is one word; a
+  float behind an unstamped generic parameter is a BOX, also one word.
+* the **descriptor** describes THE TYPE — the object's own size and layout.
+
+They coincide only for an unboxed scalar. Folding them together would have
+been a silent representation change at every generic call — precisely the
+class of bug this plan exists to remove.
+
+So stage 2 became: **the witness's last word stops being a type-NAME id and
+becomes a POINTER TO THE DESCRIPTOR.** The witness keeps its four slot words,
+which are genuinely site facts, and gains everything a type knows — fields,
+class id, and its own generic arguments. That is the stated goal ("every place
+can know what its generic args are at runtime") reached without threading
+anything new to a single site.
+
+It also deleted the type-NAME table outright: `typeName` was its only reader,
+and it now reads the name slot out of the descriptor. A witness with no type
+points at the reserved zero record, whose name is "obj" — the same answer
+type-id 0 used to give, through the same mechanism as every other type.
+
+The check found three honest bugs on the way, all of which would have become
+real the moment a walker trusted the descriptor:
+
+* `bool` derived cmpKind 1 (unsigned) against the compiler's own table's 0.
+  `cmpKindOfName` is now a READER of `TypeInfo.cmpOf` rather than a second
+  table of names — verified to reproduce the old answers for every name it
+  listed, including the two that look like oversights and were deliberately
+  preserved (a 4-byte float and an enum both compare structurally).
+* `char` derived as OPAQUE, because it has no inline storage type. It is a
+  signed 4-byte value, which the witness beside it always knew.
+* `string`, `obj` and arrays derived as OPAQUE with the conservative
+  "unknown" ref-mask, making the descriptor the LESS informed of the two.
+  Anything not declared and not a scalar is now a reference — one traceable
+  word — unless its name names a type VARIABLE.
 
 ## Two questions that look like one (measured 2026-09-13)
 

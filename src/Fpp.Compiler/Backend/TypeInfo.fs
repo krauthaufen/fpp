@@ -81,10 +81,12 @@ module TypeInfo =
 
     // ---------------------------------------------------------------------
     // The EMITTED record. One descriptor per type, laid out as a run of words
-    // in a single flat array; a "TypeInfo*" is the WORD INDEX of its first
-    // word in that array, not a machine address — the array is a collected
-    // object held in a root slot, so a raw address would go stale the moment
-    // it moved, while an index survives. Index 0 is reserved as "no type".
+    // in a single flat pool of STATIC runtime memory, and identified BY ITS
+    // ADDRESS — it is threaded into generic code and stored inside other
+    // descriptors, which only works if it never moves. (While the table is
+    // being BUILT there are no addresses yet, so the builder uses word
+    // indices and emission turns index i into base + 4*i; index 0 is reserved
+    // as the all-zero "no type" record.)
     //
     // Offsets are WORD indices into the record. They are declared here, beside
     // the type they encode, so the emitter and every reader agree by
@@ -92,7 +94,7 @@ module TypeInfo =
     // `TI_WORDS`, with no change at any use site.
     //
     // The first five words deliberately mirror today's 20-byte value witness
-    // (size, align, refMask, cmpKind, tid). A witness pointer can then BECOME
+    // (size, align, refMask, cmpKind, tyId). A witness pointer can then BECOME
     // a descriptor pointer without moving the runtime's existing reads — that
     // is stage 2 of the plan, and this layout is what makes it a rename rather
     // than a migration. Nothing reads the refMask word through a descriptor
@@ -102,7 +104,10 @@ module TypeInfo =
     let TIW_ALIGN = 1
     let TIW_REFMASK = 2
     let TIW_CMPKIND = 3
-    let TIW_TID = 4
+    /// the interned id of the type's NAME — the same id today's value witness
+    /// carries at +16, so `typeName` reads a descriptor the way it reads a
+    /// witness
+    let TIW_TYID = 4
     let TIW_KIND = 5
     let TIW_SCALARKIND = 6
     let TIW_CID = 7
@@ -160,13 +165,25 @@ module TypeInfo =
     /// one place a name decides anything; everything else below is computed.
     /// `BoxKind` is the identity a boxed value carries — in the target design
     /// it is simply the descriptor's own `Cid` and this field disappears.
-    type ScalarDesc = { Bytes : int; Signed : bool; Float : bool; BoxKind : int }
+    type ScalarDesc =
+        { Bytes : int; Signed : bool; Float : bool; BoxKind : int
+          /// an enum rides an int but does NOT order as one — it compares
+          /// structurally, the way the name table always said
+          Enum : bool }
 
-    /// the ordering class, COMPUTED from what the scalar is rather than listed
-    /// per name: signed words, unsigned words, floats, and the two 64-bit
-    /// widths order differently, everything else compares structurally.
-    let private cmpOf (s : ScalarDesc) : int =
-        if s.Float then 2
+    /// THE ordering class — what `compare` must do with a value of this type.
+    /// COMPUTED from what the scalar is rather than listed per name, and the
+    /// only source: `cmpKindOfName` now reads this instead of carrying its own
+    /// table of names. Two derivations of one fact is how the others drifted.
+    ///
+    /// It reproduces that table exactly, INCLUDING the two cases that look
+    /// like oversights and are not being changed here: a 4-byte float compares
+    /// structurally rather than as a float (5, not 2), and an enum compares
+    /// structurally rather than as its underlying int. Both are behaviour, and
+    /// changing behaviour is not what unifying a source is for.
+    let cmpOf (s : ScalarDesc) : int =
+        if s.Enum then 5
+        elif s.Float then (if s.Bytes = 8 then 2 else 5)
         elif s.Bytes = 8 then (if s.Signed then 3 else 4)
         elif s.Signed then 0
         else 1
@@ -230,7 +247,25 @@ module TypeInfo =
                     Kind = (match lay with Some _ -> KStruct | None -> KRecord)
                     Cid = env.Cid name; Args = env.Args name
                     Fields = fieldsFrom fs lay }
-            | None -> { base0 with Cid = env.Cid name; Args = env.Args name }
+            | None ->
+                // Nothing declared it and it is not a scalar. That is either a
+                // type VARIABLE — genuinely unknown, and the conservative
+                // ref-mask is the right answer — or a built-in REFERENCE type
+                // (string, obj, an array, a closure): one traceable word, which
+                // the value witness beside it has always known. Leaving those
+                // opaque made the descriptor the LESS informed of the two.
+                //
+                // Deciding this from the name is not a representation choice
+                // sneaking back in: it asks whether the name names a variable,
+                // which is a syntactic property of the name itself.
+                let isVar =
+                    name = "" || name = "?" || name.StartsWith "#" || name.StartsWith "'"
+                    || name.StartsWith "?"
+                if isVar then { base0 with Cid = env.Cid name; Args = env.Args name }
+                else
+                    { base0 with
+                        Size = 4; Align = 4; Kind = KRef; CmpKind = 5
+                        Cid = env.Cid name; Args = env.Args name }
 
     let derive (env : LayoutEnv) (scalar : string -> ScalarDesc option) (name : string) : T =
         deriveWith env scalar 8 name
