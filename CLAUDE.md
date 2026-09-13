@@ -2500,6 +2500,53 @@ descends into it — so its allocation was kept while its pointer was
 discarded, and the fix measured as no change at all. Stop at the layer that
 reserves the destination.
 
+## A type has ONE descriptor, and everything asks it
+
+`Backend/TypeInfo.fs` derives one record per TYPE; `buildTypeInfo` in WasmLin
+emits them into a flat pool of STATIC runtime memory (`g_typeinfo` in
+fpprt-wasm-shim.c), and a descriptor is identified by its ADDRESS. Static, not
+a collected array: a descriptor is threaded into generic code and stored
+inside other descriptors, so it must never move, and it is metadata the
+collector has no business tracing.
+
+Two ways in, and no third:
+
+* **from an object** — the header holds `(tid << 1) | 1`, and `$tiidx[tid]` is
+  its descriptor. That is where the class id comes from now (`lowHeaderCid`);
+  there is no tid->cid table any more.
+* **from a witness** — a witness's last word (+16) POINTS AT the descriptor of
+  its type parameter, so a generic body can ask for its type's fields, class
+  id and generic arguments without anything extra being threaded to the site.
+
+A witness's other four words are NOT the descriptor's, and that is deliberate:
+they describe THE SLOT (how wide this value is here, whether the word is
+traceable), while the descriptor describes THE TYPE. Measured, 30 of 51 named
+witnesses in the self-host disagree with their descriptor's size — every one a
+reference passed as one word against an object of 12/20/44 bytes, and `float`
+behind an unstamped generic parameter is a BOX. Merging them is a silent
+representation change at every generic call.
+
+`FPP_TICHECK=1` prints both comparisons — the derivation against the layout
+tables, and every named witness against its descriptor. `FPP_TIDUMP=1` dumps
+the table. When adding a fact, add a WORD to the record in TypeInfo.fs and
+bump `TI_WORDS`; the offsets are declared there so no use site has to agree
+with anything by hand. What must NOT happen is a new table keyed by a type, or
+a new predicate over type NAMES deciding a representation — that is the
+disease this replaced. `cmpKindOfName` is the model: it used to be a table of
+names, and is now a reader of `TypeInfo.cmpOf`.
+
+Ordering traps in the reactor's startup, both of which cost a debugging
+session:
+
+* an fpprt array must be allocated AFTER the `$fpreg` loop that registers its
+  element type. The type-name table was allocated before, so the runtime did
+  not know its size and its writes ran past it into unowned heap; it worked
+  only until something else was allocated there, and then `typeName<float>`
+  answered "".
+* anything that interns a string claims a ROOT SLOT, and `$sp` is baked from
+  `RootNext`. Intern after that line and the slot is inside the shadow stack,
+  where the first push overwrites it.
+
 ## Conventions
 
 Commit subjects are one line, ≤ 80 chars, no AI attribution. Release notes in
