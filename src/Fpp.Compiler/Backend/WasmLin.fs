@@ -5327,6 +5327,46 @@ let private podLeafTy (ity : string) : LTy * LTy * bool =
 /// the layout resolver for a program: struct records resolve to their fields
 let private layResOf (st : St) : LayRes = fun n -> dictTryFind st.RecFieldTys n
 
+/// The ONE construction of TypeInfo's view onto this backend's tables — used
+/// by the comparers, the walkers and the FPP_TICHECK cross-check alike. Kept
+/// in a single place on purpose: a second construction is a second answer, and
+/// two answers is the disease TypeInfo exists to cure.
+let private typeInfoEnvOf (st : St) : TypeInfo.LayoutEnv =
+    { Layout = (fun n -> match dictTryFind st.RecPod n with
+                         | Some (m, size, _) ->
+                             Some (dictPairs m |> List.map (fun (f, (o, t)) -> (f, o, t)), size)
+                         | None -> None)
+      FieldTypes = (fun n -> dictTryFind st.RecFieldTypes n)
+      UnionCases = (fun n ->
+            match dictTryFind st.UnionFlat n with
+            | Some cases ->
+                Some (cases |> List.map (fun (cn, _) ->
+                        cn, (match dictTryFind st.RecFieldTypes cn with Some fs -> fs | None -> [])))
+            | None -> None)
+      Cid = (fun n -> match dictTryFind st.ClassId n with Some c -> c | None -> 0)
+      ScalarWidth = (fun n -> match storLTy n with
+                              | Some (F64, _) -> Some (8, true)
+                              | Some (I64, _) -> Some (8, true)
+                              | Some (I16, _) -> Some (2, false)
+                              | Some (I8, _) -> Some (1, false)
+                              | Some _ -> Some (4, false)
+                              | None -> None)
+      Args = (fun n ->
+            let i = n.IndexOf "$<"
+            if i <= 0 || not (n.EndsWith ">") then []
+            else (n.Substring (i + 2, n.Length - i - 3)).Split '.' |> Array.toList)
+      Header = HDR }
+
+let private typeInfoScalarOf (st : St) (n : string) : TypeInfo.ScalarDesc option =
+    match storLTy n with
+    | None -> None
+    | Some (lt, _) ->
+        let bytes = match lt with F64 | I64 -> 8 | I16 -> 2 | I8 -> 1 | _ -> 4
+        let isFloat = (n = "float" || n = "double" || n = "float32" || n = "single" || n = "float16")
+        let signed = not (n.StartsWith "u" || n = "byte" || n = "char" || n = "bool")
+        Some { TypeInfo.Bytes = bytes; TypeInfo.Signed = signed
+               TypeInfo.Float = isFloat; TypeInfo.BoxKind = scalarKindOf n }
+
 /// the type-id of an inline record. FK_TAGGED can only say "every word from N
 /// on is a reference", so a record whose references are not a contiguous
 /// SUFFIX — declaration order puts them wherever the author wrote them —
@@ -5351,6 +5391,9 @@ let private podTid (st : St) (key : string) (layout : Dict<string, int * string>
                 | None -> [ off, descKindOf ty ])
             |> List.sortWith (fun (a, _) (b, _) -> if a < b then 0 - 1 elif a > b then 1 else 0)
         vecAdd st.TidDesc (t, entries)
+        if System.Environment.GetEnvironmentVariable "FPP_DESCDBG" = "1" then
+            eprintfn "DESC %s tid=%d size=%d entries=[%s]" key t size
+                (entries |> List.map (fun (o, k) -> string o + ":" + string k) |> String.concat " ")
     t
 
 let private podArrOf (st : St) (kind : string) : (Dict<string, int * string> * int) option =
@@ -15371,7 +15414,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             match d with
             | DRecord (n, _, fs, _) when trioNeeded fs ->
                 (match dictTryFind st.RecPod n, dictTryFind st.ClassId n with
-                 | Some (layout, _, _), Some cid -> Some (cid, fs, layout)
+                 | Some (layout, _, _), Some cid -> Some (cid, fs, layout, n)
                  | _ -> None)
             | _ -> None)
     // every INLINE-payload union, by the class id its cases share: the trio
@@ -15385,7 +15428,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         |> List.sortWith (fun (a, _) (b, _) -> if a < b then 0 - 1 elif a > b then 1 else 0)
     if gc then
         tyFunc m "$lfn2" [ "i32"; "i32" ] [ "i32" ]
-        for cid, _, _ in podTrio do
+        for cid, _, _, _ in podTrio do
             declFn m ("$rcmp" + string cid) "$lfn2"
             declFn m ("$reqv" + string cid) "$lfn2"
             declFn m ("$rhash" + string cid) "$lfn2"
@@ -15537,7 +15580,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     // battery passes with the trio switched off, which is what says the two
     // agree.
     if gc && st.NSlots > 0 then
-        for cid, _, _ in podTrio do
+        for cid, _, _, _ in podTrio do
             vtRows.[cid * st.NSlots + 0] <- tblIdx m ("$reqv" + string cid)
             vtRows.[cid * st.NSlots + 1] <- tblIdx m ("$rhash" + string cid)
             vtRows.[cid * st.NSlots + 2] <- tblIdx m ("$rcmp" + string cid)
@@ -15835,10 +15878,20 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 local f "$fa" "f64"; local f "$fb" "f64"; local f "$la" "i64"; local f "$lb" "i64"
                 localsDone f
             // ---- the RECORD trio -------------------------------------------
-            for cid, fs, layout in podTrio do
+            for cid, fs, layout, rname in podTrio do
+             // THE SINGLE SOURCE, not the declared fields. Walking `fs` asks
+             // `eqField` to switch on a field's type NAME, and a [<Struct>]
+             // field is neither a ref nor a scalar it knows — so it fell to the
+             // i32 arm and compared the first FOUR BYTES of the struct. For a
+             // double those are 0x00000000, so { Ff = 1.0; Pf = a } and
+             // { Ff = 1.0; Pf = b } compared EQUAL and hashed alike, and
+             // HashSet/HashMap collapsed distinct values. TypeInfo.Fields is
+             // the flat leaf list — a nested struct's leaves spliced in at
+             // their real offsets — so there is no shape left for a name test
+             // to get wrong.
              let fields =
-                fs |> List.map (fun (fnm, ty) ->
-                    (match dictTryFind layout fnm with Some (off, _) -> off | None -> HDR), ty)
+                (TypeInfo.derive (typeInfoEnvOf st) (typeInfoScalarOf st) rname).Fields
+                |> List.map (fun (sl : TypeInfo.Slot) -> sl.Offset, sl.Ty)
              // CompareTo: the first field that differs decides, in DECLARATION
              // order (which is the layout order)
              let fc = beginFn m [ "$a"; "$b" ]
@@ -16195,40 +16248,14 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         // derivation OR in the table — both are worth knowing before the
         // tables are deleted.
         if System.Environment.GetEnvironmentVariable "FPP_TICHECK" = "1" then
-            let env : TypeInfo.Env =
-                { Layout = (fun n -> match dictTryFind st.RecPod n with
-                                     | Some (m, size, _) -> Some (m :> System.Collections.Generic.IDictionary<string, int * string>, size)
-                                     | None -> None)
-                  FieldTypes = (fun n -> dictTryFind st.RecFieldTypes n)
-                  UnionCases = (fun n ->
-                        match dictTryFind st.UnionFlat n with
-                        | Some cases ->
-                            Some (cases |> List.map (fun (cn, _) ->
-                                    cn, (match dictTryFind st.RecFieldTypes cn with Some fs -> fs | None -> [])))
-                        | None -> None)
-                  Cid = (fun n -> match dictTryFind st.ClassId n with Some c -> c | None -> 0)
-                  ScalarWidth = (fun n -> match storLTy n with
-                                          | Some (F64, _) -> Some (8, true)
-                                          | Some (I64, _) -> Some (8, true)
-                                          | Some (I16, _) -> Some (2, false)
-                                          | Some (I8, _) -> Some (1, false)
-                                          | Some _ -> Some (4, false)
-                                          | None -> None)
-                  Args = (fun n ->
-                        let i = n.IndexOf "$<"
-                        if i <= 0 || not (n.EndsWith ">") then []
-                        else (n.Substring (i + 2, n.Length - i - 3)).Split '.' |> Array.toList) }
-            let scalarOf (n : string) : TypeInfo.ScalarDesc option =
-                match storLTy n with
-                | None -> None
-                | Some (lt, _) ->
-                    let bytes = match lt with F64 | I64 -> 8 | I16 -> 2 | I8 -> 1 | _ -> 4
-                    let isFloat = (n = "float" || n = "double" || n = "float32" || n = "single" || n = "float16")
-                    let signed = not (n.StartsWith "u" || n = "byte" || n = "char" || n = "bool")
-                    Some { TypeInfo.Bytes = bytes; TypeInfo.Signed = signed
-                           TypeInfo.Float = isFloat; TypeInfo.BoxKind = scalarKindOf n }
+            let env = typeInfoEnvOf st
+            let scalarOf = typeInfoScalarOf st
             let mutable checked_ = 0
             let mutable disagreed = 0
+            // how many types actually had a descriptor to compare against: a
+            // check that compares NOTHING reports agreement too, which is how
+            // the first version passed while looking the key up by name.
+            let mutable compared = 0
             // the descriptor's field OFFSETS must match the pod descriptor the
             // walkers use today, wherever one exists
             let descByTid = dictNew<int, (int * int) list> ()
@@ -16237,39 +16264,31 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             for name, _ in dictPairs st.RecFieldTypes do
                 let ti = TypeInfo.derive env scalarOf name
                 checked_ <- checked_ + 1
-                // the HEAP form against what the allocator builds: one word per
-                // declared field. Comparing it against RecPod would compare the
-                // derivation with the table it derives from, which is what hid
-                // the two-layout split in the first place.
-                (match dictTryFind st.RecFieldTypes name with
-                 | Some fs when ti.Size <> 4 * List.length fs ->
-                     disagreed <- disagreed + 1
-                     eprintfn "TICHECK %s heap size derived=%d allocated=%d" name ti.Size (4 * List.length fs)
-                 | _ -> ())
-                // the INLINE form against the pod layout
+                // against the pod descriptor the walkers actually use, looked
+                // up the way it is KEYED — `inl:<cid>`, not the type name. The
+                // first version looked it up by name, found nothing, and
+                // reported agreement it had never tested.
                 (match dictTryFind st.RecPod name with
-                 | Some (_, size, _) when not (List.isEmpty ti.InlineFields) ->
-                     let last = ti.InlineFields |> List.map (fun f -> f.Offset) |> List.max
-                     if last >= size then
-                         disagreed <- disagreed + 1
-                         eprintfn "TICHECK %s inline leaf at %d beyond pod size %d" name last size
+                 | Some (_, size, _) when ti.Size <> size ->
+                     disagreed <- disagreed + 1
+                     eprintfn "TICHECK %s size derived=%d pod=%d" name ti.Size size
                  | _ -> ())
                 (match dictTryFind st.ClassId name with
                  | Some c when c <> ti.Cid ->
                      disagreed <- disagreed + 1
                      eprintfn "TICHECK %s cid derived=%d table=%d" name ti.Cid c
                  | _ -> ())
-                // the pod DESCRIPTOR the walkers use today describes the INLINE
-                // form, so that is what it must agree with
-                (match dictTryFind st.Tids name |> Option.bind (fun t -> dictTryFind descByTid t) with
-                 | Some entries when not (List.isEmpty ti.InlineFields)
-                                     && (entries |> List.map fst) <> (ti.InlineFields |> List.map (fun f -> f.Offset)) ->
+                (match dictTryFind st.ClassId name
+                       |> Option.bind (fun c -> dictTryFind st.Tids ("inl:" + string c))
+                       |> Option.bind (fun t -> dictTryFind descByTid t) with
+                 | Some entries when (compared <- compared + 1
+                                      (entries |> List.map fst) <> (ti.Fields |> List.map (fun f -> f.Offset))) ->
                      disagreed <- disagreed + 1
-                     eprintfn "TICHECK %s inline offsets derived=[%s] table=[%s]" name
-                         (ti.InlineFields |> List.map (fun f -> string f.Offset) |> String.concat " ")
+                     eprintfn "TICHECK %s offsets derived=[%s] pod=[%s]" name
+                         (ti.Fields |> List.map (fun f -> string f.Offset) |> String.concat " ")
                          (entries |> List.map (fst >> string) |> String.concat " ")
                  | _ -> ())
-            eprintfn "TICHECK %d types checked, %d disagreements" checked_ disagreed
+            eprintfn "TICHECK %d types checked, %d with a descriptor compared, %d disagreements" checked_ compared disagreed
         // tid -> field DESCRIPTOR: an index into the flat data array (0 = the
         // shape has none, walk it as words). Both are fpprt int arrays whose
         // data starts past the [tag][len] header.
@@ -16289,7 +16308,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             gg rf "$roots"; ic rf (4 * st.DescIdxSlot); ins rf "i32.add"; lg rf "$t"; mem rf "i32.store"
             for tid, _ in descs do
                 match dictTryFind idxOf tid with
-                | Some ix -> lg rf "$t"; ic rf (8 + 4 * tid); ins rf "i32.add"; ic rf ix; mem rf "i32.store"
+                | Some ix ->
+                    lg rf "$t"; ic rf (8 + 4 * tid); ins rf "i32.add"; ic rf ix; mem rf "i32.store"
                 | None -> ()
             ic rf gcIntTid; ic rf (vecLen data); callf rf "$fpallocn"; ls rf "$t"
             gg rf "$roots"; ic rf (4 * st.DescDataSlot); ins rf "i32.add"; lg rf "$t"; mem rf "i32.store"

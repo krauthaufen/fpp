@@ -47,23 +47,16 @@ module TypeInfo =
           CmpKind : int
           /// dispatch identity; 0 when the type declares none
           Cid : int
-          /// the HEAP form: what an allocated object of this type actually
-          /// contains, in offset order. This is what tracing, equality, hash
-          /// and compare walk, because it is what they are handed a pointer
-          /// to. For an ordinary record that is ONE WORD PER FIELD — a float
-          /// field is a pointer to a box, a [<Struct>] field a pointer to its
-          /// object — which is NOT the same as the inline form below.
-          Fields : Slot list
-          /// the INLINE form: the same type laid out flat, a nested struct's
-          /// leaves spliced in, used when it is embedded by value (a field of
-          /// another struct, a POD array element, a by-value parameter).
-          /// Empty when the type has no inline layout.
+          /// ONE layout: structs and primitives are ALWAYS INLINE. A float
+          /// field is eight bytes in the object, a [<Struct>] field is its
+          /// leaves spliced in at their own offsets — never a pointer to a box
+          /// or to a second object. `{ Ff : float; Pf : V3 }` is 36 bytes:
+          /// `[4:float 12:float 20:float 28:float]`.
           ///
-          /// THE TWO ARE DIFFERENT AND BOTH ARE REAL. `{ Ff : float; Pf : V3 }`
-          /// is 2 words on the heap and 36 bytes inline. Conflating them is how
-          /// stage 1 first derived it: the inline leaves were handed to walkers
-          /// that were looking at a heap object.
-          InlineFields : Slot list
+          /// This is what tracing, equality, hash and compare all walk, so they
+          /// cannot disagree about what the type contains. A word is a POINTER
+          /// only when the field's own type is a reference.
+          Fields : Slot list
           /// the generic arguments, so a body holding this descriptor can
           /// answer for its type parameters with nothing threaded to it
           Args : string list
@@ -73,15 +66,18 @@ module TypeInfo =
 
     let opaque (n : string) : T =
         { Name = n; Size = 0; Align = 4; Kind = KOpaque; ScalarKind = 0; CmpKind = 5
-          Cid = 0; Fields = []; InlineFields = []; Args = []; Cases = [] }
+          Cid = 0; Fields = []; Args = []; Cases = [] }
 
     /// The layout facts the derivation needs, supplied by whoever owns them.
     /// Passed in rather than reached for, so this module depends on LAYOUT and
     /// not on a backend.
-    type Env =
+    type LayoutEnv =
         { /// field name -> (byte offset, type name), plus size, for a type laid
           /// out inline; None when the type has no inline layout
-          Layout : string -> (System.Collections.Generic.IDictionary<string, int * string> * int) option
+          /// (field name, byte offset, type name) in any order, plus the size.
+          /// A LIST, not a dictionary: this file is compiled by the compiler it
+          /// describes, and the self-host subset has no IDictionary.
+          Layout : string -> ((string * int * string) list * int) option
           /// declared fields in order, when the type is a record/class
           FieldTypes : string -> (string * string) list option
           /// union cases, each with its own fields
@@ -92,7 +88,10 @@ module TypeInfo =
           /// (bytes, isWide)
           ScalarWidth : string -> (int * bool) option
           /// generic arguments parsed out of an instantiated name
-          Args : string -> string list }
+          Args : string -> string list
+          /// bytes before an object's first field (the header), subtracted when
+          /// a nested struct's leaves are spliced into its holder
+          Header : int }
 
     /// The scalar facts a primitive type has BY BEING that type. This is the
     /// one place a name decides anything; everything else below is computed.
@@ -113,7 +112,7 @@ module TypeInfo =
     /// does this type contain"; every pass reads the result instead of
     /// re-deciding. `fuel` bounds the splice of nested inline structs, which
     /// a self-referential layout would otherwise chase forever.
-    let rec deriveWith (env : Env) (scalar : string -> ScalarDesc option) (fuel : int) (name : string) : T =
+    let rec deriveWith (env : LayoutEnv) (scalar : string -> ScalarDesc option) (fuel : int) (name : string) : T =
         let base0 = opaque name
         match scalar name with
         | Some s ->
@@ -131,22 +130,25 @@ module TypeInfo =
             if fuel <= 0 then [ { Offset = off; Ty = ty } ]
             else
                 match env.Layout ty with
-                | Some (m, _) when m.Count > 0 ->
+                | Some (m, _) when not (List.isEmpty m) ->
+                    // the inner offsets are measured from the inner OBJECT, so
+                    // they already include its header — splicing without
+                    // subtracting it shifts every nested leaf by one header per
+                    // level (V3's leaves landed at 16/24/32 where the real
+                    // layout has 12/20/28)
                     m
-                    |> Seq.map (fun kv -> let (o, t) = kv.Value in (o, t))
-                    |> Seq.sortBy fst
-                    |> Seq.collect (fun (o, t) -> slotsOf (fuel - 1) (off + o) t)
-                    |> List.ofSeq
+                    |> List.map (fun (_, o, t) -> (o, t))
+                    |> List.sortBy fst
+                    |> List.collect (fun (o, t) -> slotsOf (fuel - 1) (off + o - env.Header) t)
                 | _ -> [ { Offset = off; Ty = ty } ]
 
-        let fieldsFrom (fs : (string * string) list) (lay : (System.Collections.Generic.IDictionary<string, int * string> * int) option) =
+        let fieldsFrom (fs : (string * string) list) (lay : ((string * int * string) list * int) option) =
             match lay with
             | Some (m, _) ->
                 m
-                |> Seq.map (fun kv -> let (o, t) = kv.Value in (o, t))
-                |> Seq.sortBy fst
-                |> Seq.collect (fun (o, t) -> slotsOf fuel o t)
-                |> List.ofSeq
+                |> List.map (fun (_, o, t) -> (o, t))
+                |> List.sortBy fst
+                |> List.collect (fun (o, t) -> slotsOf fuel o t)
             // no inline layout: the uniform form, one WORD per field, each a
             // reference or a tagged scalar
             | None -> fs |> List.mapi (fun i (_, t) -> { Offset = 4 * i; Ty = t })
@@ -161,13 +163,11 @@ module TypeInfo =
             match env.FieldTypes name with
             | Some fs ->
                 { base0 with
-                    // the HEAP object is one word per declared field
-                    Size = 4 * List.length fs
-                    Kind = KRecord
+                    Size = (match lay with Some (_, sz) -> sz | None -> 4 * List.length fs)
+                    Kind = (match lay with Some _ -> KStruct | None -> KRecord)
                     Cid = env.Cid name; Args = env.Args name
-                    Fields = fs |> List.mapi (fun i (_, t) -> { Offset = 4 * i; Ty = t })
-                    InlineFields = (match lay with Some _ -> fieldsFrom fs lay | None -> []) }
+                    Fields = fieldsFrom fs lay }
             | None -> { base0 with Cid = env.Cid name; Args = env.Args name }
 
-    let derive (env : Env) (scalar : string -> ScalarDesc option) (name : string) : T =
+    let derive (env : LayoutEnv) (scalar : string -> ScalarDesc option) (name : string) : T =
         deriveWith env scalar 8 name
