@@ -5299,34 +5299,6 @@ let private podRefOffsWith (resolve : LayRes) (layout : Dict<string, int * strin
         | None -> if (storLTy ty).IsNone then [ off ] else [])
     |> List.sortWith (fun (a : int) (b : int) -> if a < b then 0 - 1 elif a > b then 1 else 0)
 
-/// the (offset, leaf type) pairs an inline layout is MADE of, ascending: what
-/// a bulk copy of the value moves. A nested struct field expands to its own
-/// leaves, so copying `{ Lo : V2d; Hi : V2d }` moves four doubles rather than
-/// asking for the storage type of `V2d` and finding none.
-let private podLayoutLeaves (st : St) (layout : Dict<string, int * string>) : (int * string) list =
-    dictPairs layout
-    |> List.collect (fun (_, v) ->
-        let (off, ty) = v
-        match layInlineFields (fun n -> dictTryFind st.RecFieldTys n) 0 ty with
-        | Some inner -> layLeavesAt (fun n -> dictTryFind st.RecFieldTys n) 1 off inner
-        | None -> [ (off, ty) ])
-    |> List.sortWith (fun (a, _) (b, _) -> if a < b then 0 - 1 elif a > b then 1 else 0)
-
-/// how one LEAF of an inline layout is moved: (storage type, register type,
-/// is-a-reference). A scalar rides its own width; anything else — a string, an
-/// option, a nested reference — is ONE uniform word, which the pod builder
-/// roots across its allocation. Asking `storLTy` alone and unwrapping it
-/// CRASHED the compiler on every inline struct holding a reference (an
-/// `optGet: None` naming a load, nowhere near the declaration —
-/// ~/claude/fpp-base-snags.md #40 and #41).
-let private podLeafTy (ity : string) : LTy * LTy * bool =
-    match storLTy ity with
-    | Some (isty, _) -> (isty, storValTy isty, false)
-    | None -> (W, W, true)
-
-/// the layout resolver for a program: struct records resolve to their fields
-let private layResOf (st : St) : LayRes = fun n -> dictTryFind st.RecFieldTys n
-
 /// The ONE construction of TypeInfo's view onto this backend's tables — used
 /// by the comparers, the walkers and the FPP_TICHECK cross-check alike. Kept
 /// in a single place on purpose: a second construction is a second answer, and
@@ -5366,6 +5338,33 @@ let private typeInfoScalarOf (st : St) (n : string) : TypeInfo.ScalarDesc option
         let signed = not (n.StartsWith "u" || n = "byte" || n = "char" || n = "bool")
         Some { TypeInfo.Bytes = bytes; TypeInfo.Signed = signed
                TypeInfo.Float = isFloat; TypeInfo.BoxKind = scalarKindOf n }
+
+/// the (offset, leaf type) pairs an inline layout is MADE of, ascending: what
+/// a bulk copy of the value moves. A nested struct field expands to its own
+/// leaves, so copying `{ Lo : V2d; Hi : V2d }` moves four doubles rather than
+/// asking for the storage type of `V2d` and finding none.
+let private podLayoutLeaves (st : St) (layout : Dict<string, int * string>) : (int * string) list =
+    // the SHARED splice — this was a third private copy of it, beside podTid's
+    // and the comparers'. Three derivations of the same question is how the
+    // first two drifted.
+    TypeInfo.fieldsOfLayout (typeInfoEnvOf st)
+        (dictPairs layout |> List.map (fun (f, (o, t)) -> (f, o, t)))
+    |> List.map (fun (sl : TypeInfo.Slot) -> sl.Offset, sl.Ty)
+
+/// how one LEAF of an inline layout is moved: (storage type, register type,
+/// is-a-reference). A scalar rides its own width; anything else — a string, an
+/// option, a nested reference — is ONE uniform word, which the pod builder
+/// roots across its allocation. Asking `storLTy` alone and unwrapping it
+/// CRASHED the compiler on every inline struct holding a reference (an
+/// `optGet: None` naming a load, nowhere near the declaration —
+/// ~/claude/fpp-base-snags.md #40 and #41).
+let private podLeafTy (ity : string) : LTy * LTy * bool =
+    match storLTy ity with
+    | Some (isty, _) -> (isty, storValTy isty, false)
+    | None -> (W, W, true)
+
+/// the layout resolver for a program: struct records resolve to their fields
+let private layResOf (st : St) : LayRes = fun n -> dictTryFind st.RecFieldTys n
 
 /// the type-id of an inline record. FK_TAGGED can only say "every word from N
 /// on is a reference", so a record whose references are not a contiguous
