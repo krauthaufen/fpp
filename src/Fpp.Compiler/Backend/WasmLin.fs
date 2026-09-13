@@ -351,11 +351,7 @@ type private St =
       mutable TyNameSlot : int
       mutable DescIdxSlot : int
       mutable DescDataSlot : int
-      /// root slots of the TYPE table: tid -> descriptor index, and the flat
-      /// descriptor data. An object's header resolves to its TYPE through
-      /// these two — see `buildTypeInfo`.
-      mutable TiIdxSlot : int
-      mutable TiDataSlot : int }
+      }
 
 // reserved class-ids for the built-in shapes that have no declared type name;
 // declared records and unions are numbered above these
@@ -450,9 +446,13 @@ let mutable private cbBase = 0
 /// than a handful of interop handles. Overflow used to walk silently into the
 /// shadow stack: $cbreg now traps instead.
 let private CB_SLOTS = 262144
-/// entries in fpprt's static tid->class-id table. MUST equal
+/// entries in fpprt's static tid->descriptor table. MUST equal
 /// FPPRT_WASM_NTIDS in runtime/fpprt-wasm-shim.c.
 let private FPPRT_WASM_NTIDS = 65536
+/// words in fpprt's static TYPE DESCRIPTOR pool. MUST equal
+/// FPPRT_WASM_NTYPEINFO in runtime/fpprt-wasm-shim.c. The self-hosting
+/// compiler — every type it and its prelude declare — needs ~10k.
+let private FPPRT_WASM_NTYPEINFO = 262144
 
 // GC: the fpprt type-ids for a heap STRING (SCALAR_ARRAY, 2 bytes/unit) and a
 // raw SCALAR byte buffer, resolved by the driver before the runtime string and
@@ -511,8 +511,6 @@ let mutable private gcWitOffSlot = 0
 let mutable private gcTyNameSlot = 0
 let mutable private gcDescIdxSlot = 0
 let mutable private gcDescDataSlot = 0
-let mutable private gcTiIdxSlot = 0
-let mutable private gcTiDataSlot = 0
 // identity dispatch ($cmpv/$hashv -> a class' own Equals/GetHashCode/CompareTo):
 // where the vtable lives and how wide a row is. Slots 0/1/2 of every row are
 // reserved for those three; 0 means "not declared, use the structural fold".
@@ -564,7 +562,8 @@ let private importFpprt (m : Mod) : unit =
     importFn m "fpprt" "fpprt_wasm_roots_register" "$rootsreg" [ "i32" ] []
     importFn m "fpprt" "fpprt_wasm_sstack_top" "$ssptop" [] [ "i32" ]
     importFn m "fpprt" "fpprt_wasm_sstack_base" "$sspbase" [] [ "i32" ]
-    importFn m "fpprt" "fpprt_tid2cid_base" "$t2cbase" [] [ "i32" ]
+    importFn m "fpprt" "fpprt_wasm_tiidx_base" "$tiidxbase" [] [ "i32" ]
+    importFn m "fpprt" "fpprt_wasm_typeinfo_base" "$tibase" [] [ "i32" ]
     importFn m "fpprt" "fpprt_wasm_refoffs_base" "$refoffsbase" [] [ "i32" ]
     importFn m "fpprt" "fpprt_wasm_witness_base" "$witnessbase" [] [ "i32" ]
     importFn m "fpprt" "fpprt_tid_scans" "$tidscans" [ "i32"; "i32" ] [ "i32" ]
@@ -1805,13 +1804,8 @@ let private emitMemcopy (m : Mod) : unit =
 /// the descriptor data a fixed static home, not another side table.
 let private emitCidOfHdr (f : Fn) : unit =
     ic f 1; ins f "i32.shr_u"; ic f 2; ins f "i32.shl"
-    gg f "$roots"; ic f (4 * gcTiIdxSlot); ins f "i32.add"; mem f "i32.load"
-    ins f "i32.add"
-    memOff f "i32.load" 8
-    ic f 2; ins f "i32.shl"
-    gg f "$roots"; ic f (4 * gcTiDataSlot); ins f "i32.add"; mem f "i32.load"
-    ins f "i32.add"
-    memOff f "i32.load" (8 + 4 * TypeInfo.TIW_CID)
+    gg f "$tiidx"; ins f "i32.add"; mem f "i32.load"
+    memOff f "i32.load" (4 * TypeInfo.TIW_CID)
 
 let private emitNoVt (m : Mod) : unit =
     let f = beginFn m [ "$a"; "$b" ]
@@ -5423,21 +5417,26 @@ let private podLayoutLeaves (st : St) (layout : Dict<string, int * string>) : (i
 /// apart. This is the indirection that ends that: header -> tid -> descriptor,
 /// and the descriptor IS the type.
 ///
-/// A descriptor "pointer" is the WORD INDEX of its first word in the flat data
-/// array (0 = none). Not a machine address: the array is a collected object in
-/// a root slot, so an address would go stale the moment the collector moved it,
-/// while an index is stable — the same reason the existing field-descriptor
-/// table indexes rather than points.
+/// A descriptor is identified BY ITS ADDRESS. The pool is STATIC runtime
+/// memory (`g_typeinfo` in the shim), not a collected array, so an address
+/// stays valid — which is what lets a descriptor pointer be threaded into
+/// generic code and stored inside another descriptor. Here, where there is no
+/// address yet, a "pointer" is the word INDEX its record starts at; emission
+/// turns index `i` into `base + 4*i`, with 0 staying 0 for "none".
 ///
-/// Returns (tid, descriptor index) pairs and the flat data.
-let private buildTypeInfo (st : St) (internName : string -> int) : (int * int) list * int list =
+/// Returns (tid, descriptor index) pairs and the flat data, each word tagged
+/// with whether it is such a POINTER (and so needs the base added at startup)
+/// or a plain value.
+let private buildTypeInfo (st : St) (internName : string -> int) : (int * int) list * (bool * int) list =
     let env = typeInfoEnvOf st
     let scalarOf = typeInfoScalarOf st
-    let data = vecNew<int> ()
+    let data = vecNew<bool * int> ()
     let idxOf = dictNew<string, int> ()
+    let lit (i : int) (v : int) : unit = vecSet data i (false, v)
+    let ptr (i : int) (v : int) : unit = vecSet data i (true, v)
     let blank () : int =
         let i = vecLen data
-        for _j in 0 .. TypeInfo.TI_WORDS - 1 do vecAdd data 0
+        for _j in 0 .. TypeInfo.TI_WORDS - 1 do vecAdd data (false, 0)
         i
     // index 0 is reserved as "no type", and it is a WHOLE zero RECORD, not a
     // single zero word: a reader that lands on it must see zero in every
@@ -5456,7 +5455,7 @@ let private buildTypeInfo (st : St) (internName : string -> int) : (int * int) l
             // reaches itself through a field — a list, a tree, any recursive
             // union — would otherwise recurse forever
             dictSet idxOf name idx
-            let runOf (xs : int list) : int =
+            let runOf (xs : (bool * int) list) : int =
                 if List.isEmpty xs then 0
                 else
                     let at = vecLen data
@@ -5464,25 +5463,25 @@ let private buildTypeInfo (st : St) (internName : string -> int) : (int * int) l
                     at
             // the children are described FIRST and appended after this record,
             // so the runs are only laid down once their contents exist
-            let fieldKids = ti.Fields |> List.collect (fun f -> [ f.Offset; tiOf (depth + 1) f.Ty ])
-            let argKids = ti.Args |> List.map (fun a -> tiOf (depth + 1) a)
+            let fieldKids = ti.Fields |> List.collect (fun f -> [ (false, f.Offset); (true, tiOf (depth + 1) f.Ty) ])
+            let argKids = ti.Args |> List.map (fun a -> (true, tiOf (depth + 1) a))
             let fieldRun = runOf fieldKids
             let argRun = runOf argKids
-            vecSet data (idx + TypeInfo.TIW_SIZE) ti.Size
-            vecSet data (idx + TypeInfo.TIW_ALIGN) ti.Align
-            vecSet data (idx + TypeInfo.TIW_REFMASK) (TypeInfo.refMaskOfKind ti.Kind)
-            vecSet data (idx + TypeInfo.TIW_CMPKIND) ti.CmpKind
+            lit (idx + TypeInfo.TIW_SIZE) ti.Size
+            lit (idx + TypeInfo.TIW_ALIGN) ti.Align
+            lit (idx + TypeInfo.TIW_REFMASK) (TypeInfo.refMaskOfKind ti.Kind)
+            lit (idx + TypeInfo.TIW_CMPKIND) ti.CmpKind
             // TIW_TID stays 0 on purpose: a type does NOT have one tid — that
             // conflation is what this table exists to undo. The word is held
             // for the witness layout it mirrors.
-            vecSet data (idx + TypeInfo.TIW_KIND) (TypeInfo.kindCode ti.Kind)
-            vecSet data (idx + TypeInfo.TIW_SCALARKIND) ti.ScalarKind
-            vecSet data (idx + TypeInfo.TIW_CID) ti.Cid
-            vecSet data (idx + TypeInfo.TIW_NAME) (internName name)
-            vecSet data (idx + TypeInfo.TIW_NFIELDS) (List.length ti.Fields)
-            vecSet data (idx + TypeInfo.TIW_FIELDS) fieldRun
-            vecSet data (idx + TypeInfo.TIW_NARGS) (List.length ti.Args)
-            vecSet data (idx + TypeInfo.TIW_ARGS) argRun
+            lit (idx + TypeInfo.TIW_KIND) (TypeInfo.kindCode ti.Kind)
+            lit (idx + TypeInfo.TIW_SCALARKIND) ti.ScalarKind
+            lit (idx + TypeInfo.TIW_CID) ti.Cid
+            lit (idx + TypeInfo.TIW_NAME) (internName name)
+            lit (idx + TypeInfo.TIW_NFIELDS) (List.length ti.Fields)
+            ptr (idx + TypeInfo.TIW_FIELDS) fieldRun
+            lit (idx + TypeInfo.TIW_NARGS) (List.length ti.Args)
+            ptr (idx + TypeInfo.TIW_ARGS) argRun
             idx
     // a class id names a type; take the first name that claims it
     let nameOfCid = dictNew<int, string> ()
@@ -5497,15 +5496,15 @@ let private buildTypeInfo (st : St) (internName : string -> int) : (int * int) l
                 match dictTryFind nameOfCid c with
                 | Some nm ->
                     let i = tiOf 0 nm
-                    let dc = vecGet data (i + TypeInfo.TIW_CID)
+                    let (_, dc) = vecGet data (i + TypeInfo.TIW_CID)
                     if dc = c then i
-                    elif dc = 0 then (vecSet data (i + TypeInfo.TIW_CID) c; i)
+                    elif dc = 0 then (lit (i + TypeInfo.TIW_CID) c; i)
                     else
                         // two names claiming one class id: give the tid its own
                         // record rather than overwriting the other type's
                         let j = blank ()
-                        vecSet data (j + TypeInfo.TIW_CID) c
-                        vecSet data (j + TypeInfo.TIW_KIND) (TypeInfo.kindCode TypeInfo.KOpaque)
+                        lit (j + TypeInfo.TIW_CID) c
+                        lit (j + TypeInfo.TIW_KIND) (TypeInfo.kindCode TypeInfo.KOpaque)
                         j
                 | None ->
                     // a BUILT-IN family (lists, arrays, …) has a class id but no
@@ -5513,8 +5512,8 @@ let private buildTypeInfo (st : St) (internName : string -> int) : (int * int) l
                     // so every object answers through ONE mechanism and no
                     // reader needs a special case for the builtins.
                     let j = blank ()
-                    vecSet data (j + TypeInfo.TIW_CID) c
-                    vecSet data (j + TypeInfo.TIW_KIND) (TypeInfo.kindCode TypeInfo.KOpaque)
+                    lit (j + TypeInfo.TIW_CID) c
+                    lit (j + TypeInfo.TIW_KIND) (TypeInfo.kindCode TypeInfo.KOpaque)
                     j
             dictSet cidIdx c i
             i
@@ -5719,11 +5718,8 @@ let private lowHeaderCid (t : LReg) : LExpr =
     if gc then
         // header -> tid -> DESCRIPTOR -> cid (see `emitCidOfHdr`)
         let tid = LPrim (ShrUW, [ LLoad (W, LGet t, 0); LConstW 1 ])
-        let ix =
-            LLoad (W, LPrim (AddW, [ LLoad (W, LGetGlobal "$roots", 4 * gcTiIdxSlot)
-                                     LPrim (ShlW, [ tid; LConstW 2 ]) ]), 8)
-        LLoad (W, LPrim (AddW, [ LLoad (W, LGetGlobal "$roots", 4 * gcTiDataSlot)
-                                 LPrim (ShlW, [ ix; LConstW 2 ]) ]), 8 + 4 * TypeInfo.TIW_CID)
+        let ti = LLoad (W, LPrim (AddW, [ LGetGlobal "$tiidx"; LPrim (ShlW, [ tid; LConstW 2 ]) ]), 0)
+        LLoad (W, ti, 4 * TypeInfo.TIW_CID)
     else LLoad (W, LGet t, 0)
 
 // GC shadow-stack push/pop, inlined (no call) — roots[sp]=v; sp+=4, and the
@@ -14361,7 +14357,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
           CellVars = cellScan decls0; CellKind = cellKindScan decls0 (cellScan decls0)
           FuncRetStruct = dictNew (); FuncParamPlan = dictNew (); FuncParamByRef = dictNew (); BrParamPay = brParamPay; TupleParam = dictNew (); Tids = dictNew (); TidRegs = vecNew (); TidDesc = vecNew (); TidRefoffs = dictNew (); TidNext = TID_FIRST
           FieldOwnerOf = dictNew ()
-          GcConstData = vecNew (); GcCloData = vecNew (); CloSlot = dictNew (); GlobalSlot = dictNew (); RootNext = 1; TidCid = vecNew (); VtSlot = 0; CmpTblSlot = 0; CidEqSlot = 0; WitOffSlot = 0; WitOff = dictNew (); TyNameSlot = 0; DescIdxSlot = 0; DescDataSlot = 0; TiIdxSlot = 0; TiDataSlot = 0 }
+          GcConstData = vecNew (); GcCloData = vecNew (); CloSlot = dictNew (); GlobalSlot = dictNew (); RootNext = 1; TidCid = vecNew (); VtSlot = 0; CmpTblSlot = 0; CidEqSlot = 0; WitOffSlot = 0; WitOff = dictNew (); TyNameSlot = 0; DescIdxSlot = 0; DescDataSlot = 0 }
     // record layouts, union case tags, and a class-id per declared type (the
     // descriptor word every object of that type carries at offset 0). Records
     // and unions are numbered from CID_FIRST_USER; a union's cases all share
@@ -15566,12 +15562,6 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         st.RootNext <- st.RootNext + 1
         gcDescIdxSlot <- st.DescIdxSlot
         gcDescDataSlot <- st.DescDataSlot
-        st.TiIdxSlot <- st.RootNext
-        st.RootNext <- st.RootNext + 1
-        st.TiDataSlot <- st.RootNext
-        st.RootNext <- st.RootNext + 1
-        gcTiIdxSlot <- st.TiIdxSlot
-        gcTiDataSlot <- st.TiDataSlot
     rtDeclsLin m
     // An inline (POD) record whose layout holds a field the WORD walk cannot
     // describe gets its own Equals/GetHashCode/CompareTo. $cmpv/$eqv/$hashv
@@ -15905,8 +15895,10 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     if gc then globalI32Mut m "$sbuf" 0
     // GC shadow-stack pointer: a byte offset into $roots, above the fixed slots
     if gc then globalI32Mut m "$sp" 0
-    // GC: base of the tid->class-id table (fixed static memory in the shim)
-    if gc then globalI32Mut m "$t2c" 0
+    // GC: the TYPE tables, both fixed static memory in the shim — tid -> type
+    // descriptor, and the descriptor pool itself
+    if gc then globalI32Mut m "$tiidx" 0
+    if gc then globalI32Mut m "$ti" 0
     // where the collector's bump pointer and its limit live
     if gc then globalI32Mut m "$ahp" 0
     if gc then globalI32Mut m "$alim" 0
@@ -16360,8 +16352,9 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         let tiPairs, tiData = buildTypeInfo st (fun nm -> internStrRawGc st nm)
         ic rf 2097152; callf rf "$rootsreg"
         ic rf (st.RootNext * 4); gs rf "$sp"
-        // fill the tid->cid table (raw class-ids, fixed static memory)
-        callf rf "$t2cbase"; gs rf "$t2c"
+        // point the two TYPE globals at their static pools
+        callf rf "$tiidxbase"; gs rf "$tiidx"
+        callf rf "$tibase"; gs rf "$ti"
         // value-witness pool: point $witnesses at it and write each interned
         // {size,align,refMask} triple (static metadata the generic ABI passes).
         callf rf "$witnessbase"; gs rf "$witnesses"
@@ -16371,17 +16364,6 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             gg rf "$witnesses"; ic rf (off + 8); ins rf "i32.add"; ic rf refMask; mem rf "i32.store"
             gg rf "$witnesses"; ic rf (off + 12); ins rf "i32.add"; ic rf cmpKind; mem rf "i32.store"
             gg rf "$witnesses"; ic rf (off + 16); ins rf "i32.add"; ic rf tyId; mem rf "i32.store"
-        // the tid->cid table is a FIXED static array in fpprt-wasm-shim.c
-        // (FPPRT_WASM_NTIDS). Writing past it corrupts the static memory that
-        // follows AND leaves those shapes reading class-id 0, so a dispatch on
-        // one goes through another type's vtable row — silently, until it hits
-        // an empty slot. Fail here instead, where the cause is legible.
-        for tid, cid in vecToList st.TidCid do
-            if tid >= FPPRT_WASM_NTIDS then
-                err st ("too many shapes for the tid->cid table: tid " + string tid
-                        + " >= FPPRT_WASM_NTIDS (" + string FPPRT_WASM_NTIDS
-                        + ") — raise it in runtime/fpprt-wasm-shim.c and rebuild the reactors")
-            gg rf "$t2c"; ic rf (4 * tid); ins rf "i32.add"; ic rf cid; mem rf "i32.store"
         // register every shape's fpprt type. A FK_STRUCT shape with a ref-map
         // writes its byte-offsets into the static g_refoffs pool (a compile-time
         // cursor packs them contiguously) and passes (nrefs, &pool[cursor]);
@@ -16436,37 +16418,43 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
          gg rf "$roots"; ic rf (4 * st.TyNameSlot); ins rf "i32.add"; lg rf "$t"; mem rf "i32.store"
          for i, sl in tyNameSlots do
              lg rf "$t"; ic rf (8 + 4 * i); ins rf "i32.add"; ic rf sl; mem rf "i32.store")
-        // THE TYPE TABLE (PLAN-TYPEINFO stage 3): tid -> descriptor index, and
-        // the flat descriptor data — the indirection that lets an object name
-        // its own TYPE rather than its shape pattern. Emitted HERE, after the
-        // `$fpreg` loop: these are fpprt arrays, and allocating one before its
-        // element type is registered has nothing to allocate from.
+        // THE TYPE TABLE (PLAN-TYPEINFO stage 3): the descriptor pool, and the
+        // tid -> descriptor map that resolves an object's header to its TYPE
+        // rather than to its shape pattern. Both are FIXED STATIC arrays in
+        // fpprt-wasm-shim.c, like the witness pool: a descriptor is identified
+        // by its ADDRESS, so it must never move, and it is metadata the
+        // collector has no business tracing. The static memory starts zeroed,
+        // so only nonzero words are written.
         //
-        // Both arrays come back zeroed, so only NONZERO words are written. A
-        // descriptor is mostly zeros and at self-host scale that is megabytes
-        // of skipped stores.
-        // UNCONDITIONAL: the class-id read goes through these arrays, so a
-        // program that happens to map no tid still needs them present — the
-        // reserved zero record at index 0 is what an unmapped shape reads, and
-        // it answers class-id 0, exactly as the empty tid->cid table did.
-        (
-            ic rf gcIntTid; ic rf st.TidNext; callf rf "$fpallocn"; ls rf "$t"
-            gg rf "$roots"; ic rf (4 * st.TiIdxSlot); ins rf "i32.add"; lg rf "$t"; mem rf "i32.store"
-            for tid, ix in tiPairs do
-                if ix <> 0 then
-                    lg rf "$t"; ic rf (8 + 4 * tid); ins rf "i32.add"; ic rf ix; mem rf "i32.store"
-            ic rf gcIntTid; ic rf (List.length tiData); callf rf "$fpallocn"; ls rf "$t"
-            gg rf "$roots"; ic rf (4 * st.TiDataSlot); ins rf "i32.add"; lg rf "$t"; mem rf "i32.store"
-            tiData |> List.iteri (fun i w ->
-                if w <> 0 then (lg rf "$t"; ic rf (8 + 4 * i); ins rf "i32.add"; ic rf w; mem rf "i32.store")))
+        // A word tagged as a POINTER holds a descriptor's word index here and
+        // becomes `$ti + 4*index` at startup; index 0 stays the null address 0.
+        if List.length tiData >= FPPRT_WASM_NTYPEINFO then
+            err st ("the type descriptors do not fit: " + string (List.length tiData)
+                    + " words >= FPPRT_WASM_NTYPEINFO (" + string FPPRT_WASM_NTYPEINFO
+                    + ") — raise it in runtime/fpprt-wasm-shim.c and rebuild the reactors")
+        tiData |> List.iteri (fun i (isPtr, w) ->
+            if w <> 0 then
+                gg rf "$ti"; ic rf (4 * i); ins rf "i32.add"
+                (if isPtr then (gg rf "$ti"; ic rf (4 * w); ins rf "i32.add") else ic rf w)
+                mem rf "i32.store")
+        for tid, ix in tiPairs do
+            if tid >= FPPRT_WASM_NTIDS then
+                err st ("too many shapes for the tid->type table: tid " + string tid
+                        + " >= FPPRT_WASM_NTIDS (" + string FPPRT_WASM_NTIDS
+                        + ") — raise it in runtime/fpprt-wasm-shim.c and rebuild the reactors")
+            if ix <> 0 then
+                gg rf "$tiidx"; ic rf (4 * tid); ins rf "i32.add"
+                gg rf "$ti"; ic rf (4 * ix); ins rf "i32.add"
+                mem rf "i32.store"
         if System.Environment.GetEnvironmentVariable "FPP_TIDUMP" = "1" then
             eprintfn "TIDUMP %d tids mapped, %d descriptor words" (List.length tiPairs) (List.length tiData)
             for tid, ix in tiPairs do
                 if ix <> 0 then
+                    let wordAt k = let (_, v) = List.item (ix + k) tiData in v
                     eprintfn "TIDUMP tid %d -> ti %d (cid %d, size %d, kind %d, nfields %d, nargs %d)"
-                        tid ix (List.item (ix + TypeInfo.TIW_CID) tiData) (List.item (ix + TypeInfo.TIW_SIZE) tiData)
-                        (List.item (ix + TypeInfo.TIW_KIND) tiData) (List.item (ix + TypeInfo.TIW_NFIELDS) tiData)
-                        (List.item (ix + TypeInfo.TIW_NARGS) tiData)
+                        tid ix (wordAt TypeInfo.TIW_CID) (wordAt TypeInfo.TIW_SIZE)
+                        (wordAt TypeInfo.TIW_KIND) (wordAt TypeInfo.TIW_NFIELDS)
+                        (wordAt TypeInfo.TIW_NARGS)
         // FPP_TICHECK=1: derive every type through the SINGLE source
         // (Backend/TypeInfo) and compare it against the tables that answer the
         // same questions today. Stage 1 of PLAN-TYPEINFO.md: nothing consumes

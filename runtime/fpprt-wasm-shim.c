@@ -83,18 +83,32 @@ uint32_t fpprt_env_byte(uint32_t i) {
   return g_env_val ? (uint32_t)(uint8_t)g_env_val[i] : 0u;
 }
 
-/* tid -> class-id table for the wasm-linear backend: the object header holds
- * (tid<<1)|1 for the collector, but type tests and vtable dispatch want the
- * language class-id. This fixed static table (raw ints, never scanned as
- * pointers) maps one to the other; the mutator fills it at startup. */
-/* one entry per interned SHAPE. A large program interns thousands (the
+/* tid -> TYPE DESCRIPTOR table for the wasm-linear backend: the object header
+ * holds (tid<<1)|1 for the collector, and this maps that to the address of the
+ * type's descriptor in the pool below. It replaces a tid -> class-id table:
+ * the class id is now one FIELD of the descriptor rather than its own side
+ * table, which is the point of PLAN-TYPEINFO — one source per type, not one
+ * table per question about it.
+ *
+ * One entry per interned SHAPE. A large program interns thousands (the
  * adaptive port passes 4100), and writing past the end silently corrupted
- * whatever followed while the shapes that fell off the end read class-id 0 —
+ * whatever followed while the shapes that fell off the end read descriptor 0 —
  * a vtable dispatch through the wrong row. The mutator refuses to emit a
  * program with more shapes than this. */
 #define FPPRT_WASM_NTIDS 65536
-static uint32_t g_tid2cid[FPPRT_WASM_NTIDS];
-uint32_t fpprt_tid2cid_base(void) { return (uint32_t)(uintptr_t)g_tid2cid; }
+static uint32_t g_ti_of_tid[FPPRT_WASM_NTIDS];
+uint32_t fpprt_wasm_tiidx_base(void) { return (uint32_t)(uintptr_t)g_ti_of_tid; }
+
+/* THE TYPE DESCRIPTORS themselves: a flat pool of words, one record per type,
+ * written by the mutator at startup and never again. STATIC rather than a
+ * collected array, for the same reason the witness pool below is: a descriptor
+ * is identified by its ADDRESS, threaded into generic code and stored inside
+ * other descriptors, and an address only stays valid if the thing never moves.
+ * It is also metadata, not data — the collector has no business tracing it.
+ * The whole self-hosting compiler needs ~10k words. */
+#define FPPRT_WASM_NTYPEINFO 262144
+static uint32_t g_typeinfo[FPPRT_WASM_NTYPEINFO];
+uint32_t fpprt_wasm_typeinfo_base(void) { return (uint32_t)(uintptr_t)g_typeinfo; }
 
 /* ref-offset maps for FK_STRUCT shapes: a flat pool of uint32 byte-offsets. A
  * shape registered as FK_STRUCT points its `refoffs` at a slice here; the

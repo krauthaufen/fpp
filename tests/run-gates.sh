@@ -17,6 +17,20 @@ root=$(cd "$here/.." && pwd)
 logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
 jobs=$(nproc 2>/dev/null || echo 4)
 
+# The unit gates run `dotnet run --no-build`, so they use the TEST project's
+# own copy of Fpp.Compiler.dll. Build only src/ and that copy stays behind —
+# the unit suite then reports green for the PREVIOUS compiler while every other
+# gate tests the new one. Caught for real: a runtime ABI change passed 40 gates
+# and the stale copy's artifact failed to instantiate against the new reactor.
+tdll="$root/tests/Fpp.Tests/bin/Release/net10.0/Fpp.Compiler.dll"
+sdll="$root/src/Fpp.Compiler/bin/Release/net10.0/Fpp.Compiler.dll"
+if [ -f "$sdll" ] && [ -f "$tdll" ] && [ "$sdll" -nt "$tdll" ]; then
+  echo "STALE: tests/Fpp.Tests has an older Fpp.Compiler.dll than src/." >&2
+  echo "  the unit gates would test the previous compiler — build it first:" >&2
+  echo "  dotnet build $root/tests/Fpp.Tests/Fpp.Tests.fsproj -c Release" >&2
+  exit 2
+fi
+
 full=0
 only=()
 for a in "$@"; do
