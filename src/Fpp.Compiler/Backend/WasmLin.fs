@@ -5303,11 +5303,36 @@ let private podRefOffsWith (resolve : LayRes) (layout : Dict<string, int * strin
 /// by the comparers, the walkers and the FPP_TICHECK cross-check alike. Kept
 /// in a single place on purpose: a second construction is a second answer, and
 /// two answers is the disease TypeInfo exists to cure.
+/// The descriptor reads `RecPod` DIRECTLY and must keep doing so. The lazy
+/// accessor `podOf` falls back to `podSynth`, which MUTATES — it writes the
+/// synthesized layout into RecPod — so deriving a descriptor would CREATE
+/// layout entries as a side effect, in an order that depends on which types a
+/// pass happens to ask about first. Measured: routing the descriptor through
+/// it broke the self-host fixpoint (stage-0 and stage-1 differed before the
+/// first function) while changing no answer — the 87 StructTuple disagreements
+/// stayed 87, because podSynth refuses exactly those types anyway.
+///
+/// So "reading a lazily-populated table directly" is a real hazard here, and
+/// calling the accessor is a worse one. What the descriptor needs is a PURE
+/// view of the layout; see PLAN-TYPEINFO.md.
+
 let private typeInfoEnvOf (st : St) : TypeInfo.LayoutEnv =
-    { Layout = (fun n -> match dictTryFind st.RecPod n with
-                         | Some (m, size, _) ->
-                             Some (dictPairs m |> List.map (fun (f, (o, t)) -> (f, o, t)), size)
-                         | None -> None)
+    // PURE, and covering both sources. `RecPod` is filled EAGERLY for declared
+    // records, so reading it is fine; only StructTuple names are synthesized
+    // lazily, and for those the structural field list plus `layoutDeclWith`
+    // gives the same answer without calling the synthesizer — which MUTATES
+    // (it writes into RecPod), and routing derivation through it made the
+    // result order-dependent and broke the self-host fixpoint.
+    { Layout =
+        (fun n ->
+            match dictTryFind st.RecPod n with
+            | Some (m, size, _) -> Some (dictPairs m |> List.map (fun (f, (o, t)) -> (f, o, t)), size)
+            | None ->
+                match layInlineFields (fun k -> dictTryFind st.RecFieldTys k) 0 n with
+                | Some fs ->
+                    let (m, size, _) = layoutDeclWith (fun k -> dictTryFind st.RecFieldTys k) fs
+                    Some (dictPairs m |> List.map (fun (f, (o, t)) -> (f, o, t)), size)
+                | None -> None)
       FieldTypes = (fun n -> dictTryFind st.RecFieldTypes n)
       UnionCases = (fun n ->
             match dictTryFind st.UnionFlat n with

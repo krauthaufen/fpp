@@ -125,6 +125,38 @@ cannot see.
    id from the descriptor; `classify`'s stamp decision reads `kind`.
 8. **Later, optional:** drop descriptors provably unused.
 
+## Two questions that look like one (measured 2026-09-13)
+
+"Is this type laid out inline?" is asked in six places through
+`layInlineFields`, and the descriptor was expected to absorb them. It cannot,
+yet: `layInlineFields` answers the STRUCTURAL question (does it have an inline
+field list), while `podOf`/`podSynth` answer the POD question (are its leaves
+scalar enough to lay flat) and REFUSE a tuple whose elements are all
+references. Measured on the adaptive port: 181 types asked, **87 disagree**,
+every one a `StructTuple` with ref or opaque elements.
+
+So the descriptor must carry BOTH before those sites can move: `Kind = KStruct`
+for inline-shaped, and a separate fact for pod-ness. Migrating them on the
+assumption that one predicate implies the other would have been a silent
+representation change in six places.
+
+A related trap, and a sharper one than it first looked: `RecPod` is populated
+LAZILY (`podSynth` synthesizes a struct tuple's layout on first ask), so
+reading the table directly answers "not synthesized yet" as "not inline".
+The obvious fix — route the descriptor through the `podOf` accessor — is
+WORSE, and was reverted: `podSynth` MUTATES, writing the synthesized layout
+into RecPod, so deriving a descriptor would CREATE layout entries as a side
+effect, in an order depending on which types a pass asks about first. It broke
+the self-host fixpoint (stage-0 and stage-1 differing before the first
+function) while changing no answer at all — the 87 StructTuple disagreements
+stayed 87, because podSynth refuses exactly those types.
+
+What the descriptor needs is a PURE view of the layout: either the lazy
+synthesis runs to completion BEFORE any descriptor is derived, or the
+derivation computes the layout itself from declared fields rather than reading
+a cache. That choice belongs with the keystone stage, since the same purity
+question governs tracing and allocation reading the descriptor.
+
 ## The invariant to defend afterwards
 
 No hand-written predicate over type NAMES may decide a representation, and no
