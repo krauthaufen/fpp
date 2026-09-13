@@ -171,3 +171,24 @@ module TypeInfo =
 
     let derive (env : LayoutEnv) (scalar : string -> ScalarDesc option) (name : string) : T =
         deriveWith env scalar 8 name
+
+    /// The leaf list for an AD-HOC layout — a union case's payload, a
+    /// synthesized tuple — that has no type name to look up. Same splice as
+    /// `derive` uses, exposed so no caller writes a second one: the descriptor
+    /// the runtime walks and the field list the comparers walk have to be the
+    /// SAME derivation or they drift, which is the whole disease.
+    let fieldsOfLayout (env : LayoutEnv) (layout : (string * int * string) list) : Slot list =
+        let rec slotsOf (fuel : int) (off : int) (ty : string) : Slot list =
+            if fuel <= 0 then [ { Offset = off; Ty = ty } ]
+            else
+                match env.Layout ty with
+                | Some (m, _) when not (List.isEmpty m) ->
+                    m
+                    |> List.map (fun (_, o, t) -> (o, t))
+                    |> List.sortBy fst
+                    |> List.collect (fun (o, t) -> slotsOf (fuel - 1) (off + o - env.Header) t)
+                | _ -> [ { Offset = off; Ty = ty } ]
+        layout
+        |> List.map (fun (_, o, t) -> (o, t))
+        |> List.sortBy fst
+        |> List.collect (fun (o, t) -> slotsOf 8 o t)

@@ -5380,16 +5380,14 @@ let private podTid (st : St) (key : string) (layout : Dict<string, int * string>
         else gcTidRef st key size refs
     // the field descriptor, recorded once per shape: offsets in layout order
     if not known then
-        // a nested inline struct contributes ITS leaves, so the walkers compare
-        // and hash the values a nested field holds rather than raw words
+        // the SAME splice the comparers walk (TypeInfo.fieldsOfLayout): a
+        // nested inline struct contributes ITS leaves, so the descriptor the
+        // runtime walks and the field list the comparers walk are one
+        // derivation. They used to be two, which is how they came to disagree.
         let entries =
-            dictPairs layout
-            |> List.collect (fun (_, v) ->
-                let (off, ty) = v
-                match layInlineFields (layResOf st) 0 ty with
-                | Some inner -> layLeavesAt (layResOf st) 1 off inner |> List.map (fun (o, t) -> o, descKindOf t)
-                | None -> [ off, descKindOf ty ])
-            |> List.sortWith (fun (a, _) (b, _) -> if a < b then 0 - 1 elif a > b then 1 else 0)
+            TypeInfo.fieldsOfLayout (typeInfoEnvOf st)
+                (dictPairs layout |> List.map (fun (f, (o, t)) -> (f, o, t)))
+            |> List.map (fun (sl : TypeInfo.Slot) -> sl.Offset, descKindOf sl.Ty)
         vecAdd st.TidDesc (t, entries)
         if System.Environment.GetEnvironmentVariable "FPP_DESCDBG" = "1" then
             eprintfn "DESC %s tid=%d size=%d entries=[%s]" key t size
