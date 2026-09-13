@@ -47,10 +47,23 @@ module TypeInfo =
           CmpKind : int
           /// dispatch identity; 0 when the type declares none
           Cid : int
-          /// every field, in OFFSET order, with a nested struct's leaves
-          /// SPLICED IN — this is what tracing, equality, hash and compare all
-          /// walk, so they cannot disagree about what the type contains
+          /// the HEAP form: what an allocated object of this type actually
+          /// contains, in offset order. This is what tracing, equality, hash
+          /// and compare walk, because it is what they are handed a pointer
+          /// to. For an ordinary record that is ONE WORD PER FIELD — a float
+          /// field is a pointer to a box, a [<Struct>] field a pointer to its
+          /// object — which is NOT the same as the inline form below.
           Fields : Slot list
+          /// the INLINE form: the same type laid out flat, a nested struct's
+          /// leaves spliced in, used when it is embedded by value (a field of
+          /// another struct, a POD array element, a by-value parameter).
+          /// Empty when the type has no inline layout.
+          ///
+          /// THE TWO ARE DIFFERENT AND BOTH ARE REAL. `{ Ff : float; Pf : V3 }`
+          /// is 2 words on the heap and 36 bytes inline. Conflating them is how
+          /// stage 1 first derived it: the inline leaves were handed to walkers
+          /// that were looking at a heap object.
+          InlineFields : Slot list
           /// the generic arguments, so a body holding this descriptor can
           /// answer for its type parameters with nothing threaded to it
           Args : string list
@@ -60,7 +73,7 @@ module TypeInfo =
 
     let opaque (n : string) : T =
         { Name = n; Size = 0; Align = 4; Kind = KOpaque; ScalarKind = 0; CmpKind = 5
-          Cid = 0; Fields = []; Args = []; Cases = [] }
+          Cid = 0; Fields = []; InlineFields = []; Args = []; Cases = [] }
 
     /// The layout facts the derivation needs, supplied by whoever owns them.
     /// Passed in rather than reached for, so this module depends on LAYOUT and
@@ -148,10 +161,12 @@ module TypeInfo =
             match env.FieldTypes name with
             | Some fs ->
                 { base0 with
-                    Size = (match lay with Some (_, sz) -> sz | None -> 4 * List.length fs)
-                    Kind = (match lay with Some _ -> KStruct | None -> KRecord)
+                    // the HEAP object is one word per declared field
+                    Size = 4 * List.length fs
+                    Kind = KRecord
                     Cid = env.Cid name; Args = env.Args name
-                    Fields = fieldsFrom fs lay }
+                    Fields = fs |> List.mapi (fun i (_, t) -> { Offset = 4 * i; Ty = t })
+                    InlineFields = (match lay with Some _ -> fieldsFrom fs lay | None -> []) }
             | None -> { base0 with Cid = env.Cid name; Args = env.Args name }
 
     let derive (env : Env) (scalar : string -> ScalarDesc option) (name : string) : T =

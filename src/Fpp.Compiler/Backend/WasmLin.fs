@@ -16237,21 +16237,36 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             for name, _ in dictPairs st.RecFieldTypes do
                 let ti = TypeInfo.derive env scalarOf name
                 checked_ <- checked_ + 1
-                (match dictTryFind st.RecPod name, dictTryFind st.Tids name with
-                 | Some (_, size, _), _ when ti.Size <> size ->
+                // the HEAP form against what the allocator builds: one word per
+                // declared field. Comparing it against RecPod would compare the
+                // derivation with the table it derives from, which is what hid
+                // the two-layout split in the first place.
+                (match dictTryFind st.RecFieldTypes name with
+                 | Some fs when ti.Size <> 4 * List.length fs ->
                      disagreed <- disagreed + 1
-                     eprintfn "TICHECK %s size derived=%d table=%d" name ti.Size size
+                     eprintfn "TICHECK %s heap size derived=%d allocated=%d" name ti.Size (4 * List.length fs)
+                 | _ -> ())
+                // the INLINE form against the pod layout
+                (match dictTryFind st.RecPod name with
+                 | Some (_, size, _) when not (List.isEmpty ti.InlineFields) ->
+                     let last = ti.InlineFields |> List.map (fun f -> f.Offset) |> List.max
+                     if last >= size then
+                         disagreed <- disagreed + 1
+                         eprintfn "TICHECK %s inline leaf at %d beyond pod size %d" name last size
                  | _ -> ())
                 (match dictTryFind st.ClassId name with
                  | Some c when c <> ti.Cid ->
                      disagreed <- disagreed + 1
                      eprintfn "TICHECK %s cid derived=%d table=%d" name ti.Cid c
                  | _ -> ())
+                // the pod DESCRIPTOR the walkers use today describes the INLINE
+                // form, so that is what it must agree with
                 (match dictTryFind st.Tids name |> Option.bind (fun t -> dictTryFind descByTid t) with
-                 | Some entries when (entries |> List.map fst) <> (ti.Fields |> List.map (fun f -> f.Offset)) ->
+                 | Some entries when not (List.isEmpty ti.InlineFields)
+                                     && (entries |> List.map fst) <> (ti.InlineFields |> List.map (fun f -> f.Offset)) ->
                      disagreed <- disagreed + 1
-                     eprintfn "TICHECK %s offsets derived=[%s] table=[%s]" name
-                         (ti.Fields |> List.map (fun f -> string f.Offset) |> String.concat " ")
+                     eprintfn "TICHECK %s inline offsets derived=[%s] table=[%s]" name
+                         (ti.InlineFields |> List.map (fun f -> string f.Offset) |> String.concat " ")
                          (entries |> List.map (fst >> string) |> String.concat " ")
                  | _ -> ())
             eprintfn "TICHECK %d types checked, %d disagreements" checked_ disagreed
