@@ -16187,6 +16187,74 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             gg rf "$roots"; ic rf (4 * st.VtSlot); ins rf "i32.add"; lg rf "$t"; mem rf "i32.store"
             vtRows |> Array.iteri (fun i w ->
                 if w <> 0 then (lg rf "$t"; ic rf (8 + 4 * i); ins rf "i32.add"; ic rf w; mem rf "i32.store"))
+        // FPP_TICHECK=1: derive every type through the SINGLE source
+        // (Backend/TypeInfo) and compare it against the tables that answer the
+        // same questions today. Stage 1 of PLAN-TYPEINFO.md: nothing consumes
+        // the descriptor yet, so this is the evidence that it AGREES before
+        // anything starts trusting it. A disagreement here is a bug in the
+        // derivation OR in the table — both are worth knowing before the
+        // tables are deleted.
+        if System.Environment.GetEnvironmentVariable "FPP_TICHECK" = "1" then
+            let env : TypeInfo.Env =
+                { Layout = (fun n -> match dictTryFind st.RecPod n with
+                                     | Some (m, size, _) -> Some (m :> System.Collections.Generic.IDictionary<string, int * string>, size)
+                                     | None -> None)
+                  FieldTypes = (fun n -> dictTryFind st.RecFieldTypes n)
+                  UnionCases = (fun n ->
+                        match dictTryFind st.UnionFlat n with
+                        | Some cases ->
+                            Some (cases |> List.map (fun (cn, _) ->
+                                    cn, (match dictTryFind st.RecFieldTypes cn with Some fs -> fs | None -> [])))
+                        | None -> None)
+                  Cid = (fun n -> match dictTryFind st.ClassId n with Some c -> c | None -> 0)
+                  ScalarWidth = (fun n -> match storLTy n with
+                                          | Some (F64, _) -> Some (8, true)
+                                          | Some (I64, _) -> Some (8, true)
+                                          | Some (I16, _) -> Some (2, false)
+                                          | Some (I8, _) -> Some (1, false)
+                                          | Some _ -> Some (4, false)
+                                          | None -> None)
+                  Args = (fun n ->
+                        let i = n.IndexOf "$<"
+                        if i <= 0 || not (n.EndsWith ">") then []
+                        else (n.Substring (i + 2, n.Length - i - 3)).Split '.' |> Array.toList) }
+            let scalarOf (n : string) : TypeInfo.ScalarDesc option =
+                match storLTy n with
+                | None -> None
+                | Some (lt, _) ->
+                    let bytes = match lt with F64 | I64 -> 8 | I16 -> 2 | I8 -> 1 | _ -> 4
+                    let isFloat = (n = "float" || n = "double" || n = "float32" || n = "single" || n = "float16")
+                    let signed = not (n.StartsWith "u" || n = "byte" || n = "char" || n = "bool")
+                    Some { TypeInfo.Bytes = bytes; TypeInfo.Signed = signed
+                           TypeInfo.Float = isFloat; TypeInfo.BoxKind = scalarKindOf n }
+            let mutable checked_ = 0
+            let mutable disagreed = 0
+            // the descriptor's field OFFSETS must match the pod descriptor the
+            // walkers use today, wherever one exists
+            let descByTid = dictNew<int, (int * int) list> ()
+            for tid, entries in vecToList st.TidDesc do
+                if (dictTryFind descByTid tid).IsNone then dictSet descByTid tid entries
+            for name, _ in dictPairs st.RecFieldTypes do
+                let ti = TypeInfo.derive env scalarOf name
+                checked_ <- checked_ + 1
+                (match dictTryFind st.RecPod name, dictTryFind st.Tids name with
+                 | Some (_, size, _), _ when ti.Size <> size ->
+                     disagreed <- disagreed + 1
+                     eprintfn "TICHECK %s size derived=%d table=%d" name ti.Size size
+                 | _ -> ())
+                (match dictTryFind st.ClassId name with
+                 | Some c when c <> ti.Cid ->
+                     disagreed <- disagreed + 1
+                     eprintfn "TICHECK %s cid derived=%d table=%d" name ti.Cid c
+                 | _ -> ())
+                (match dictTryFind st.Tids name |> Option.bind (fun t -> dictTryFind descByTid t) with
+                 | Some entries when (entries |> List.map fst) <> (ti.Fields |> List.map (fun f -> f.Offset)) ->
+                     disagreed <- disagreed + 1
+                     eprintfn "TICHECK %s offsets derived=[%s] table=[%s]" name
+                         (ti.Fields |> List.map (fun f -> string f.Offset) |> String.concat " ")
+                         (entries |> List.map (fst >> string) |> String.concat " ")
+                 | _ -> ())
+            eprintfn "TICHECK %d types checked, %d disagreements" checked_ disagreed
         // tid -> field DESCRIPTOR: an index into the flat data array (0 = the
         // shape has none, walk it as words). Both are fpprt int arrays whose
         // data starts past the [tag][len] header.

@@ -81,6 +81,27 @@ Two rules hold it together:
    parameter. A site that cannot supply one is a BUG, not a fallback — the
    uniform witness is exactly the best-effort that has now bitten twice.
 
+## Stage order: IDENTITY FIRST (corrected 2026-09-13)
+
+The first draft put the walkers before the identity, and that is wrong —
+measured. The derivation already produces the RIGHT field list for the record
+that `=` gets wrong: `{ Ff : float; Pf : V3 }` derives as
+`[4:float 16:float 24:float 32:float]`, 36 bytes, the struct's three leaves
+spliced in. The information is correct and available. What is missing is that
+THE OBJECT DOES NOT POINT AT ITS TYPE'S DESCRIPTOR: `tid` is interned per
+shape-PATTERN (`s:cid:n:raw:rrs`), so the walker looks up by an identity that
+is not the type. The failing record even HAS a per-type class id (130) and a
+pod layout (36 bytes) — neither reaches the object.
+
+So no walker can be fixed before allocation carries the type. Identity moves
+ahead of the consumers, and the old stages 3/4 follow it.
+
+A LIMIT OF THE STAGE-1 CROSS-CHECK, worth stating: it compares the derivation
+against `RecPod`/`ClassId`/the pod descriptor — tables it derives FROM. It
+proves the derivation is faithful to the declared layout; it does NOT prove
+the allocator uses that layout. The two-layout split above is exactly what it
+cannot see.
+
 ## Stages, each ending green (self-host byte-exact + all gates)
 
 1. **Define TypeInfo and derive it.** The derivation function plus the global
@@ -89,12 +110,14 @@ Two rules hold it together:
 2. **Collapse the witness into it.** A witness pointer becomes a TypeInfo
    pointer (its first words keep today's offsets so the runtime read at +8 is
    untouched). Deletes the witness pool.
-3. **Equality, hash and compare read `fields*`.** Deletes the walker's
+3. **Allocation takes a TypeInfo\*** — the object carries its TYPE, not a
+   pattern. Deletes tid interning by pattern and the `$t2c` side table. This
+   is the keystone: every later stage is a lookup through the object.
+4. **Equality, hash and compare read `fields*`.** Deletes the walker's
    heuristic and `CmpShape`. Acceptance: the struct-field matrix, and a
    HashSet of distinct values keeping them distinct.
-4. **Tracing reads `fields*`.** Deletes the refoffs pool and the FK_TAGGED /
+5. **Tracing reads `fields*`.** Deletes the refoffs pool and the FK_TAGGED /
    FK_STRUCT split. Acceptance: the five heap GC repros, semi shakeout.
-5. **Allocation takes a TypeInfo\*.** Deletes tid interning by pattern.
 6. **Mandatory descriptors.** Delete the uniform fallback; fix every site it
    was hiding, the union family included — a union's cases share a cid, so its
    descriptor carries `cases*` rather than the object carrying slots.
