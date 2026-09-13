@@ -64,6 +64,69 @@ module TypeInfo =
           /// off the descriptor rather than off the object
           Cases : (string * Slot list) list }
 
+    /// `Kind` as it is written into the emitted record. The runtime branches on
+    /// this number, so the mapping lives HERE with the type it encodes — not as
+    /// a second table in the emitter that could drift from the cases above.
+    let kindCode (k : TyKind) : int =
+        match k with
+        | KScalar -> 0
+        | KWide -> 1
+        | KRef -> 2
+        | KRecord -> 3
+        | KStruct -> 4
+        | KUnion -> 5
+        | KArray -> 6
+        | KClosure -> 7
+        | KOpaque -> 8
+
+    // ---------------------------------------------------------------------
+    // The EMITTED record. One descriptor per type, laid out as a run of words
+    // in a single flat array; a "TypeInfo*" is the WORD INDEX of its first
+    // word in that array, not a machine address — the array is a collected
+    // object held in a root slot, so a raw address would go stale the moment
+    // it moved, while an index survives. Index 0 is reserved as "no type".
+    //
+    // Offsets are WORD indices into the record. They are declared here, beside
+    // the type they encode, so the emitter and every reader agree by
+    // construction; adding a fact later is appending a word and bumping
+    // `TI_WORDS`, with no change at any use site.
+    //
+    // The first five words deliberately mirror today's 20-byte value witness
+    // (size, align, refMask, cmpKind, tid). A witness pointer can then BECOME
+    // a descriptor pointer without moving the runtime's existing reads — that
+    // is stage 2 of the plan, and this layout is what makes it a rename rather
+    // than a migration. Nothing reads the refMask word through a descriptor
+    // yet.
+    // ---------------------------------------------------------------------
+    let TIW_SIZE = 0
+    let TIW_ALIGN = 1
+    let TIW_REFMASK = 2
+    let TIW_CMPKIND = 3
+    let TIW_TID = 4
+    let TIW_KIND = 5
+    let TIW_SCALARKIND = 6
+    let TIW_CID = 7
+    /// root slot of the interned name string (0 = unnamed)
+    let TIW_NAME = 8
+    let TIW_NFIELDS = 9
+    /// word index of a `[off0; ti0; off1; ti1; …]` run (0 = no fields)
+    let TIW_FIELDS = 10
+    let TIW_NARGS = 11
+    /// word index of a `[ti0; ti1; …]` run (0 = no generic arguments)
+    let TIW_ARGS = 12
+    let TI_WORDS = 13
+
+    /// the witness ABI's ref-mask, derived from the kind rather than listed:
+    /// a scalar rides a raw word, anything heap-shaped is a pointer, and a
+    /// type we could not derive is UNKNOWN (2) — the sentinel the allocator
+    /// already reads as "be conservative".
+    let refMaskOfKind (k : TyKind) : int =
+        match k with
+        | KScalar -> 0
+        | KWide -> 0
+        | KOpaque -> 2
+        | _ -> 1
+
     let opaque (n : string) : T =
         { Name = n; Size = 0; Align = 4; Kind = KOpaque; ScalarKind = 0; CmpKind = 5
           Cid = 0; Fields = []; Args = []; Cases = [] }

@@ -125,6 +125,74 @@ cannot see.
    id from the descriptor; `classify`'s stamp decision reads `kind`.
 8. **Later, optional:** drop descriptors provably unused.
 
+## The target model (settled 2026-09-13)
+
+* **A class carries a pointer to its TypeInfo, and the TypeInfo carries the
+  vtable.** Not a class id that indexes a matrix: the descriptor is the type,
+  and dispatch is a load through it. `vtRows` (`cid * NSlots + slot`) becomes
+  a per-descriptor method table.
+* **A struct does NOT carry the pointer** — it is its bytes, inline, and
+  nothing else. Where a struct's type is needed, it comes from CONTEXT: the
+  static type in specialised code, or a descriptor passed alongside for a
+  generic parameter. This is why specialisation matters to the design rather
+  than only to performance — it is what keeps the plumbing rare.
+* **A union is inheritance.** Each case becomes a type inheriting the union's
+  base, with its own descriptor and its own field table; the Tag stays (a
+  match is a tag test, not a chain of type tests), and a nullary case is a
+  singleton rather than an allocation. This removes the last thing an object
+  had to carry that was not its type: today the cases share one cid and the
+  per-case field tables hang off the side.
+* **Threading is the exception, not the rule.** Concrete code knows its types
+  statically; specialised generic code knows them after monomorphisation. What
+  is genuinely left is GADTs and existentials, generic values behind a function
+  boundary, and reflection-shaped queries — few enough to pass a descriptor
+  explicitly and honest about which those are.
+
+### The header, and the scan contract
+
+The object header is `(tid * 2) + 1`. That low bit is a TAG, not padding: the
+collector's scanners read odd as "not a pointer, skip". A real descriptor
+ADDRESS is even, so writing one into the header would make every header look
+traceable. Changing that is contained — it is one contract, in the scanners —
+but it is a change, and it belongs to whichever stage rewrites the header
+rather than being discovered by a collector crash afterwards.
+
+Stage 3 below therefore did NOT rewrite the header. It put the indirection in
+first — header -> tid -> descriptor — which buys the whole identity without
+touching the scan contract, and leaves the header rewrite as a later,
+separable step whose only benefit is one load.
+
+## What stage 3 actually did
+
+`buildTypeInfo` emits ONE descriptor per TYPE into a flat array, plus a
+`tid -> descriptor` index. A descriptor "pointer" is the WORD INDEX of its
+first word, not an address — the data lives in a collected array, so an
+address would go stale the moment it moved, and indexes are what the existing
+field-descriptor table already uses for the same reason.
+
+The record's first five words deliberately mirror today's 20-byte value
+witness (size, align, refMask, cmpKind, tid), so stage 2 — a witness pointer
+BECOMING a descriptor pointer — is a rename at the runtime's existing reads
+rather than a migration.
+
+The first consumer is the CLASS ID: `lowHeaderCid` and the six inline
+`$t2c` lookups now read `cid` out of the descriptor. That is deliberately the
+most-exercised path in the system — every dispatch, every type test, every
+union match in every gate — so the evidence that the identity is TOTAL and
+CORRECT is the whole test suite, not a new test. It costs one load more than
+the dedicated table did; if that ever measures, the answer is a fixed static
+home for the descriptor data, not a second table.
+
+Two traps it walked into, both worth keeping:
+
+* index 0 must be a whole ZERO RECORD, not a single zero word. With one word,
+  an unmapped shape reading `cid` at index 0 would have read word 7 of the
+  first real descriptor — answering with another type's class id.
+* the descriptor arrays are fpprt arrays, so they must be emitted AFTER the
+  `$fpreg` type registrations; and their type NAMES must be interned BEFORE
+  `$sp` is baked from `RootNext`, or the name slots land inside the shadow
+  stack and the first push overwrites them.
+
 ## Two questions that look like one (measured 2026-09-13)
 
 "Is this type laid out inline?" is asked in six places through
