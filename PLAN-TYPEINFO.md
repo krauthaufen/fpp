@@ -127,8 +127,20 @@ cannot see.
    pointer as a double. Those fall to the word walk, exactly as they did when
    they had no descriptor. `Inline` is also the second fact the plan said the
    descriptor would need before the six `isInline` predicates can migrate.
-5. **Tracing reads `fields*`.** Deletes the refoffs pool and the FK_TAGGED /
-   FK_STRUCT split. Acceptance: the five heap GC repros, semi shakeout.
+5. **HALF DONE.** The collector's REF MAP is now derived from the same field
+   list the comparers walk — the second splice is deleted. That was the part
+   that mattered: the collector and the comparers disagreeing about what an
+   object contains is the shape of every heap-GC regression this arc began
+   with, and they were two independent derivations.
+
+   Verified equal on all 40 pod shapes of the self-hosting compiler BEFORE the
+   switch — and that comparison is what found the bug that made them differ
+   (below).
+
+   Still open: the refoffs POOL and the FK_TAGGED/FK_STRUCT split live in the
+   shared runtime, and moving the tracer onto descriptors means the tracer
+   reads the descriptor pool. Contained now that the C backend is dead, but it
+   is a runtime change, not a compile-time one.
 6. **Mandatory descriptors.** Delete the uniform fallback; fix every site it
    was hiding, the union family included — a union's cases share a cid, so its
    descriptor carries `cases*` rather than the object carrying slots.
@@ -250,6 +262,23 @@ fields are laid out flat inside its object and the value is still a pointer.
 Deriving by-valueness from the pod layout made every such record claim a
 44-byte value form; the derivation now asks the compiler's own
 `layInlineFields`, through a `ByValue` member on the layout environment.
+
+## The splice asked the wrong question (2026-09-14)
+
+Deriving a type's leaves, a field was spliced inline whenever its type HAD A
+FLAT LAYOUT. A plain record has one and is still held by POINTER, so a holder
+grew the pointee's offsets at its own: `LowCtx` derived 95 leaf offsets
+including all 63 of `St`'s. The comparer then read fields that are not in the
+object.
+
+It had been live since the descriptor's first consumer and no gate saw it,
+because the two things that would disagree were computed twice and only one of
+them was wrong. The ref-map cross-check — written to justify DELETING the
+second derivation — printed it immediately: 5 of 40 shapes disagreed.
+
+What decides is whether the field is held BY VALUE, which is the same
+distinction that made 30 witnesses look wrong. Repro in the `structfieldeq`
+suite: without the fix it fails 2 of 14.
 
 ## Two questions that look like one (measured 2026-09-13)
 

@@ -5340,17 +5340,6 @@ let private layoutDeclWith (resolve : LayRes) (fs : (string * string) list) : Di
     (m, size, (if firstRef < 0 then size / 4 else firstRef / 4))
 
 /// the byte offsets of an inline layout's reference LEAVES, ascending
-let private podRefOffsWith (resolve : LayRes) (layout : Dict<string, int * string>) : int list =
-    dictPairs layout
-    |> List.collect (fun (_, v) ->
-        let (off, ty) = v
-        match layInlineFields resolve 0 ty with
-        | Some inner ->
-            layLeavesAt resolve 1 off inner
-            |> List.choose (fun (o, t) -> if (storLTy t).IsNone then Some o else None)
-        | None -> if (storLTy ty).IsNone then [ off ] else [])
-    |> List.sortWith (fun (a : int) (b : int) -> if a < b then 0 - 1 elif a > b then 1 else 0)
-
 /// The ONE construction of TypeInfo's view onto this backend's tables — used
 /// by the comparers, the walkers and the FPP_TICHECK cross-check alike. Kept
 /// in a single place on purpose: a second construction is a second answer, and
@@ -5411,6 +5400,22 @@ let private typeInfoEnvOf (st : St) : TypeInfo.LayoutEnv =
       Header = HDR }
 
 let private typeInfoScalarOf (_st : St) (n : string) : TypeInfo.ScalarDesc option = scalarDescOf n
+
+/// THE COLLECTOR'S REF MAP: the byte offsets of an inline layout's POINTER
+/// words. Derived from the same field list the comparers walk, not from a
+/// second splice of its own — the collector and the comparers disagreeing
+/// about what an object contains is the shape of every heap-GC regression this
+/// arc began with. A slot is a pointer exactly when it has no load kind, which
+/// is to say it is not a scalar with an inline storage form.
+///
+/// Verified equal to the splice it replaced on every pod shape of the
+/// self-hosting compiler before the switch (FPP_TICHECK, 40 of 40) — and that
+/// comparison is what turned up the bug that made them differ.
+let private podRefOffsOf (st : St) (layout : Dict<string, int * string>) : int list =
+    TypeInfo.fieldsOfLayout (typeInfoEnvOf st)
+        (dictPairs layout |> List.map (fun (f, (o, t)) -> (f, o, t)))
+    |> List.filter (fun (sl : TypeInfo.Slot) -> TypeInfo.loadKindOf (scalarDescOf sl.Ty) = 0)
+    |> List.map (fun (sl : TypeInfo.Slot) -> sl.Offset)
 
 /// the (offset, leaf type) pairs an inline layout is MADE of, ascending: what
 /// a bulk copy of the value moves. A nested struct field expands to its own
@@ -5624,7 +5629,7 @@ let private layResOf (st : St) : LayRes = fun n -> dictTryFind st.RecFieldTys n
 /// SUFFIX — declaration order puts them wherever the author wrote them —
 /// carries the explicit ref-offset map instead.
 let private podTid (st : St) (key : string) (layout : Dict<string, int * string>) (size : int) (firstRefWord : int) : int =
-    let refs = podRefOffsWith (layResOf st) layout
+    let refs = podRefOffsOf st layout
     let suffix = List.init (size / 4 - firstRefWord) (fun k -> 4 * (firstRefWord + k))
     let known = (dictTryFind st.Tids key).IsSome
     let t =

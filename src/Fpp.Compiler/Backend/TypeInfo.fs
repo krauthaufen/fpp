@@ -281,8 +281,16 @@ module TypeInfo =
         // a field contributes its own LEAVES when it is laid out inline, so a
         // walker never has to know that a struct field is several words. This
         // is the splice that the old field-index walk got wrong.
+        // A field contributes its LEAVES only when it is held BY VALUE. Asking
+        // "does this field's type have a flat layout" instead spliced a
+        // POINTER field as though the pointee were inline — a holder grew the
+        // pointee's offsets at its own, so the comparer read fields that are
+        // not in the object and the ref map named slots that do not exist.
+        // Caught by the FPP_TICHECK ref-map comparison; repro in the
+        // structfieldeq suite.
         let rec slotsOf (fuel : int) (off : int) (ty : string) : Slot list =
             if fuel <= 0 then [ { Offset = off; Ty = ty } ]
+            elif (env.ByValue ty).IsNone then [ { Offset = off; Ty = ty } ]
             else
                 match env.Layout ty with
                 | Some (m, _) when not (List.isEmpty m) ->
@@ -370,8 +378,16 @@ module TypeInfo =
     /// the runtime walks and the field list the comparers walk have to be the
     /// SAME derivation or they drift, which is the whole disease.
     let fieldsOfLayout (env : LayoutEnv) (layout : (string * int * string) list) : Slot list =
+        // A field contributes its LEAVES only when it is held BY VALUE. Asking
+        // "does this field's type have a flat layout" instead spliced a
+        // POINTER field as though the pointee were inline — a holder grew the
+        // pointee's offsets at its own, so the comparer read fields that are
+        // not in the object and the ref map named slots that do not exist.
+        // Caught by the FPP_TICHECK ref-map comparison; repro in the
+        // structfieldeq suite.
         let rec slotsOf (fuel : int) (off : int) (ty : string) : Slot list =
             if fuel <= 0 then [ { Offset = off; Ty = ty } ]
+            elif (env.ByValue ty).IsNone then [ { Offset = off; Ty = ty } ]
             else
                 match env.Layout ty with
                 | Some (m, _) when not (List.isEmpty m) ->
