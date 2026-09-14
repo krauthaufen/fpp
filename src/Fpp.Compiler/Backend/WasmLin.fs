@@ -7861,7 +7861,16 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         (match refKindOfElemC ctx h with
          | RKGen ->
              (match tyVarIdOfExpr h |> Option.bind (fun vid -> dictTryFind ctx.Witness vid) with
-              | Some wreg -> lowGenericCons ctx (LLoad (W, LGet (wReg wreg), 8)) (coreToLowE ctx h) (coreToLowE ctx t)
+              | Some wreg -> lowGenericCons ctx (Some (LLoad (W, LGet (wReg wreg), 8))) (coreToLowE ctx h) (coreToLowE ctx t)
+              // NO WITNESS: the head decides for itself. This used to build the
+              // scanned shape — 61 of the self-host's remaining scanned
+              // construction sites, every one of them a cons cell.
+              //
+              // GC ONLY. The runtime-shape cons roots its head across the
+              // tail's evaluation, and rooting is `$roots`/`$sp` — globals the
+              // STANDALONE module does not declare. Nothing moves there, so
+              // the scanned shape costs nothing anyway.
+              | None when gc -> lowGenericCons ctx None (coreToLowE ctx h) (coreToLowE ctx t)
               | None -> lowObjR ctx CID_LIST 0 [ coreToLowE ctx h; coreToLowE ctx t ] (Some [ RKGen; RKRef ]) [])
          | k -> lowObjR ctx CID_LIST 0 [ coreToLowE ctx h; coreToLowE ctx t ] (Some [ k; RKRef ]) [])
     // list append: `a @ b` rebuilds a's spine onto b. Without this it fell to the
@@ -10990,7 +10999,17 @@ and private lowObj (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) :
 // (refMask 0) uses CONS_RAW and is stored directly (an unboxed int, never
 // shadow-stacked); a REF head uses CONS_REF and is rooted across the alloc. The
 // tail is a list pointer, rooted in both. Head/tail are evaluated ONCE.
-and private lowGenericCons (ctx : LowCtx) (refMask : LExpr) (hExpr : LExpr) (tExpr : LExpr) : LExpr =
+/// A cons cell whose head's ref-ness is only known at runtime. `refMask` is
+/// the element witness's mask when one is in scope — and NONE when there is no
+/// witness at all, in which case the HEAD ITSELF answers.
+///
+/// A generic slot holds a uniform word: a TAGGED scalar (odd) or a heap
+/// pointer (even). That is a complete description, so testing the low bit at
+/// construction time picks a precise shape — CONS_RAW or CONS_REF — where the
+/// alternative was the scanned form, which the collector walks word by word.
+/// Sound because a cons cell's head is immutable: the word cannot later become
+/// the other kind.
+and private lowGenericCons (ctx : LowCtx) (refMask : LExpr option) (hExpr : LExpr) (tExpr : LExpr) : LExpr =
     if System.Environment.GetEnvironmentVariable "FPP_GENCONS" = "1" then
         eprintfn "GENCONS in %s" curFnDbg
     let b = freshTmp ctx
@@ -11028,8 +11047,15 @@ and private lowGenericCons (ctx : LowCtx) (refMask : LExpr) (hExpr : LExpr) (tEx
                 let t = [ LIf (LPrim (EqW, [ LCall ("$fpdbglive", [ LGet (wReg reg) ]); LConstW 0 ]), [ LTrap ], []) ]
                 if guarded then [ LIf (LPrim (EqW, [ LGet (wReg mreg); LConstW 0 ]), [], t) ] else t
         else fun _ _ -> []
-    LDo ([ LSet (wReg mreg, refMask)
-           LSet (wReg ht, hExpr) ]
+    let seed =
+        match refMask with
+        | Some m -> [ LSet (wReg mreg, m); LSet (wReg ht, hExpr) ]
+        // no witness: the head's own tag decides. Even (a pointer) -> 1, odd
+        // (a tagged scalar) -> 0, which is what `mreg` means below.
+        | None ->
+            [ LSet (wReg ht, hExpr)
+              LSet (wReg mreg, LPrim (XorW, [ LPrim (AndW, [ LGet (wReg ht); LConstW 1 ]); LConstW 1 ])) ]
+    LDo (seed
          @ chk true ht
          @ [ LIf (LPrim (EqW, [ LGet (wReg mreg); LConstW 0 ]),
                   [ LSet (wReg tt, tExpr) ],
@@ -11375,7 +11401,10 @@ and private lowList (ctx : LowCtx) (xs : Expr list) : LExpr =
         (match refKindOfElemC ctx x with
          | RKGen ->
              (match tyVarIdOfExpr x |> Option.bind (fun vid -> dictTryFind ctx.Witness vid) with
-              | Some wreg -> lowGenericCons ctx (LLoad (W, LGet (wReg wreg), 8)) (coreToLowE ctx x) (lowList ctx rest)
+              | Some wreg -> lowGenericCons ctx (Some (LLoad (W, LGet (wReg wreg), 8))) (coreToLowE ctx x) (lowList ctx rest)
+              // no witness: the element's own tag decides — see lowGenericCons
+              // (GC only; the standalone module has no root table)
+              | None when gc -> lowGenericCons ctx None (coreToLowE ctx x) (lowList ctx rest)
               | None -> lowObjR ctx CID_LIST 0 [ coreToLowE ctx x; lowList ctx rest ] (Some [ RKGen; RKRef ]) [])
          | k -> lowObjR ctx CID_LIST 0 [ coreToLowE ctx x; lowList ctx rest ] (Some [ k; RKRef ]) [])
 
@@ -11926,7 +11955,29 @@ and private structCopyMark (st : St) (sch : Scheme) (rhs : Expr) : Expr =
 and private lowSlotInit (ctx : LowCtx) (v : VarId) (sch : Scheme) (rhs : Expr) : LExpr =
     let k = key v
     if (dictTryFind ctx.LSt.CellVars k).IsSome then
-        let ck = match refKindOfTy sch.Body with RKGen -> refKindOfExpr rhs | kk -> kk
+        // THE ANONYMOUS `?` IS NOT A REFERENCE TYPE — it is no type at all. A
+        // `let mutable` desugar records none, and `refKindOfTy` saw a TCon that
+        // is not a raw scalar NAME and answered "pointer", so the cell took the
+        // SCANNED shape and a raw int went into it. The collector then follows
+        // that int as a pointer, at the next collection, in another function
+        // entirely: `BADFIELD tid=cell kind=tagged val=0x64`.
+        //
+        // With no declared type the INITIALISER decides, which is sound for the
+        // same reason it is at `lowLetBind`: the binder has one type, so every
+        // later assignment to it has the initialiser's kind.
+        let ck =
+            match prune sch.Body with
+            | TCon ("?", _) -> refKindOfExpr rhs
+            | _ -> match refKindOfTy sch.Body with RKGen -> refKindOfExpr rhs | kk -> kk
+        // A SCANNED CELL HOLDING A RAW SCALAR is the crash the collector's
+        // BADFIELD check reports, hours later and somewhere else. The cell's
+        // kind comes from its DECLARED type; if the initialiser is a raw
+        // scalar and the declared type says "pointer", they disagree here,
+        // where the function is still named.
+        (if System.Environment.GetEnvironmentVariable "FPP_CELLCHK" = "1"
+            && ck = RKRef && refKindOfExpr rhs = RKRaw then
+            eprintfn "CELLMISMATCH in %s: declared=%s says REF, initialiser is RAW (%s)"
+                curFnDbg (typeString (prune sch.Body)) (rawScalarNameOfExpr rhs))
         dictSet ctx.LSt.CellKind k ck
         // a still-generic cell with the element WITNESS in scope selects its
         // tid at runtime: raw 'a -> unscanned cell$s, ref 'a -> scanned cell
@@ -16991,7 +17042,9 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
              eprintfn "TIDUMP   of the tagged: %d are a resolved shape (no refs, or a ref SUFFIX), %d are UNRESOLVED slots"
                  suffixish unresolved
              eprintfn "TIDUMP   scan SITES by cause: %d unresolved-generic, %d not-concrete, %d >6 generic slots, %d runtime-unknown guard"
-                 tagWhyUnresolvedGen tagWhyNotConcrete tagWhyTooManyGen tagWhyGenGuard)
+                 tagWhyUnresolvedGen tagWhyNotConcrete tagWhyTooManyGen tagWhyGenGuard
+             eprintfn "TIDUMP   monomorphisation: %d stamped, %d canonical-at-a-TYPE-VARIABLE (where a scalar must be tagged), %d canonical-at-a-reference (never carries one)"
+                 Fpp.Core.Link.classifyStamp Fpp.Core.Link.classifyCanonVar Fpp.Core.Link.classifyCanonRef)
             eprintfn "TIDUMP vtable matrix = %d cids x %d slots = %d words" nCid st.NSlots (nCid * st.NSlots)
             (let seen = dictNew<string, int> ()
              for c in 0 .. nCid - 1 do

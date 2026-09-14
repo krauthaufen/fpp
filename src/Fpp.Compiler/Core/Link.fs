@@ -23,6 +23,15 @@ type Classification =
 /// tagged word and the tagged fallback is correct, so the two never disagree.
 let intStampNarrow = true
 
+/// WHERE A SCALAR CAN STILL RIDE UNSPECIALISED CODE, counted. A `#id`
+/// instantiation is generic code calling generic code at its OWN type
+/// variable: nothing there names the type, so the slot is a uniform word and a
+/// scalar in it must be tagged. The other Canon case — a concrete REFERENCE
+/// argument — shares one body on purpose and never carries a scalar.
+let mutable classifyCanonVar = 0
+let mutable classifyCanonRef = 0
+let mutable classifyStamp = 0
+
 let classify (stampScalars : bool) (isStructName : string -> bool) (inst : string list) : Classification =
     // "#id" = instantiated at the enclosing binding's type variable. In the
     // UNSTAMPED generic body that is exactly the canonical (uniform) case;
@@ -61,9 +70,11 @@ let classify (stampScalars : bool) (isStructName : string -> bool) (inst : strin
              | Some sd -> sd.Bytes = 8 || (sd.Float && sd.Stored)
              | None -> false)
             || (intStampNarrow && (t = "int")))
-    if inst |> List.exists (fun t -> t = "" || t.StartsWith "#") then Canon
-    elif inst |> List.exists (fun t -> isStructName t || boxedScalar t) then Stamp inst
-    else Canon
+    if inst |> List.exists (fun t -> t = "" || t.StartsWith "#") then
+        (classifyCanonVar <- classifyCanonVar + 1; Canon)
+    elif inst |> List.exists (fun t -> isStructName t || boxedScalar t) then
+        (classifyStamp <- classifyStamp + 1; Stamp inst)
+    else (classifyCanonRef <- classifyCanonRef + 1; Canon)
 
 /// substitute a symbolic element/type name ("#id") with the concrete one
 /// An arithmetic prim carries the operand TYPE when it is not one of the

@@ -56,6 +56,10 @@ static inline int fpprt_rootcheck_(void) {
 
 struct fpprt_header { uintptr_t tag; };
 
+/* census of what the TAGGED walk meets (see gc_trace_object) */
+extern uint64_t fpprt_tagged_seen_;
+extern uint64_t fpprt_tagged_ptr_;
+
 #define GC_EMBEDDER_EPHEMERON_HEADER struct fpprt_header header;
 #define GC_EMBEDDER_FINALIZER_HEADER struct fpprt_header header;
 
@@ -199,9 +203,14 @@ static inline size_t gc_trace_object(struct gc_ref ref,
           abort();
         }
 #endif
-      for (uint32_t i = t->nrefs; i < n; i++)
-        if (w[i] && !(w[i] & 1))
-          visit(gc_edge(&w[i]), heap, trace_data);
+      for (uint32_t i = t->nrefs; i < n; i++) {
+        /* DOES A TAGGED SCALAR EVER ACTUALLY TURN UP? The scanned form exists
+         * to carry one: a slot that may hold an odd tagged word instead of a
+         * pointer. Count what the walk actually meets, so the question "can we
+         * drop tagged scalars" is answered by measurement. */
+        if (w[i] & 1) fpprt_tagged_seen_++;
+        else if (w[i]) { fpprt_tagged_ptr_++; visit(gc_edge(&w[i]), heap, trace_data); }
+      }
     }
     return t->size;
   case FPPRT_EMB_KIND_REF_ARRAY: {

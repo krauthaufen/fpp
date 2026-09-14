@@ -89,6 +89,13 @@ static void idh_on_restarting_mutators_(void *data) {
 }
 
 static int gc_log_ = -1;
+/* How many ODD (tagged-scalar) words has the tagged object walk actually met,
+ * against how many pointers? The scanned form exists to carry a tagged scalar;
+ * if one never turns up, the form is carrying nothing. Reported with
+ * FPP_GC_LOG=1 at every collection. */
+uint64_t fpprt_tagged_seen_ = 0;
+uint64_t fpprt_tagged_ptr_ = 0;
+
 static unsigned gc_count_ = 0;
 static void log_prepare_gc_(void *data, enum gc_collection_kind kind,
                             uint64_t counter) {
@@ -98,8 +105,10 @@ static void log_prepare_gc_(void *data, enum gc_collection_kind kind,
   }
   gc_count_++;
   if (gc_log_ && (gc_count_ & 0xf) == 0)
-    fprintf(stderr, "[gc %u allocated=%llu MB]\n", gc_count_,
-            (unsigned long long)(counter >> 20));
+    fprintf(stderr, "[gc %u allocated=%llu MB tagged-words-met=%llu ptr-words=%llu]\n",
+            gc_count_, (unsigned long long)(counter >> 20),
+            (unsigned long long)fpprt_tagged_seen_,
+            (unsigned long long)fpprt_tagged_ptr_);
 }
 #ifdef FPP_GC_CENSUS
 size_t fpprt_census_[4096];
