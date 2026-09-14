@@ -124,6 +124,9 @@ type private St =
       /// stubbing its callers — enough for the compiler to RUN the pipeline
       /// (readTextRaw null → None; a real host env is the self-host follow-up).
       Externs : Dict<string, bool>
+      /// a user `extern let`'s wasm signature, so the call can be a real
+      /// IMPORT instead of a stub that evaluates its arguments and answers 0
+      ExternSig : Dict<string, string list * string>
       /// arities `(1 + argc)` used by interface dispatches (`EIfaceCall`). Each
       /// needs its `$lfn<n>` call_indirect type declared — and a dispatch can
       /// need an arity NO top-level function has (a 0-arg member like `Current`
@@ -1244,13 +1247,29 @@ let private rtDeclsLin (m : Mod) : unit =
             importFn m "jsxl" nm fnm
                 (pks |> List.filter (fun k -> k <> "u") |> List.map vt)
                 (if rk = "u" then [] else [ vt rk ])
-    // plain user externs: module "env", raw ABI, registered whenever declared
-    // (an unreferenced extern is DCE-safe: nothing calls it, but the import
-    // only exists when the program declared it, so wasmtime programs without
-    // externs stay import-free)
+    // Plain user externs: a raw-ABI import, registered whenever declared (an
+    // unreferenced extern is DCE-safe: nothing calls it, but the import only
+    // exists when the program declared it, so programs without externs stay
+    // import-free).
+    //
+    // The module they come from is "env" — a host the runner supplies, which
+    // for a hand-written one can import fpprt's memory and read the heap.
+    //
+    // FPP_EXTERN_MODULE names a different one. C interop means the C side
+    // reads and writes the F++ heap through the pointers it is handed, so both
+    // sides must share ONE linear memory; the practical way to get that from
+    // emscripten is to compile the C INTO the fpprt reactor, which `--gc`
+    // merges in — and then these imports have to name "fpprt" to find it.
+    // A separate module would be given a memory of its own, and every pointer
+    // handed across would name somebody else's bytes.
+    let externModule =
+        match System.Environment.GetEnvironmentVariable "FPP_EXTERN_MODULE" with
+        | null -> "env"
+        | "" -> "env"
+        | m2 -> m2
     for _, (fnm, nm, pks, rk) in dictPairs envSigs do
         let vt k = if k = "d" then "f64" else "i32"
-        importFn m "env" nm fnm
+        importFn m externModule nm fnm
             (pks |> List.filter (fun k -> k <> "u") |> List.map vt)
             (if rk = "u" then [] else [ vt rk ])
     // GC mode imports fpprt's memory + API (all imports must precede declared
@@ -7383,9 +7402,16 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                  // needed the receiver to be address-taken AND the member to
                  // be inlined, which is why it appeared the day inlining
                  // became the default.
+                 // ... and NEVER for a BY-VALUE STRUCT. Naming the source's
+                 // slot is aliasing, and `let q = r` on a struct COPIES — a
+                 // later `r.Name <- …` must not be visible through `q`. The
+                 // assignment guards above do not catch it, because a FIELD
+                 // write is not an assignment to the variable, and for a
+                 // reference type that distinction is exactly right.
                  | Some a when not (assignsTo (key v) body) && not (assignsTo (key sv) body)
                                && (dictTryFind ctx.LSt.CellVars (key v)).IsNone
-                               && (dictTryFind ctx.LSt.CellVars (key sv)).IsNone -> Some a
+                               && (dictTryFind ctx.LSt.CellVars (key sv)).IsNone
+                               && (structCopyTyOf ctx.LSt sch rhs).IsNone -> Some a
                  | _ -> None)
             | _ -> None
         match aliasOf with
@@ -9031,6 +9057,8 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
     // the root slot its name string lives in. The name is just the first thing
     // asked of it; the fields, the class id and the generic arguments are in
     // the same record.
+    | EApp (EUnknown n, [ src ]) when n.StartsWith "$structcopy:" ->
+        lowStructCopyE ctx (n.Substring 12) src
     | EUnknown n when n.StartsWith "$typename:" ->
         let tn = n.Substring 10
         // the witness route exists only under GC — there is no root table, no
@@ -11614,8 +11642,7 @@ and private lowVarStore (ctx : LowCtx) (k : string) : LExpr =
 ///
 /// The copy is the one a nested-field read already performs: the leaves out
 /// into a fresh instance.
-and private structCopyTyOf (ctx : LowCtx) (sch : Scheme) (rhs : Expr) : string option =
-    let st = ctx.LSt
+and private structCopyTyOf (st : St) (sch : Scheme) (rhs : Expr) : string option =
     let isCopyable (n : string) =
         n <> "" && (dictTryFind st.RecFieldTys n).IsSome && (structAbiOf st n).IsNone
         && (podOf st n).IsSome
@@ -11641,18 +11668,29 @@ and private structCopyTyOf (ctx : LowCtx) (sch : Scheme) (rhs : Expr) : string o
     if isCopyable a then Some a
     else (let b = fromRhs () in if isCopyable b then Some b else None)
 
+/// the COPY itself: the struct's leaves out into a fresh instance
+and private lowStructCopyE (ctx : LowCtx) (tn : string) (src : Expr) : LExpr =
+    let (layout, _, _) = optGet (podOf ctx.LSt tn)
+    let br = freshTmp ctx
+    let items =
+        podLayoutLeaves ctx.LSt layout |> List.map (fun (ioff, ity) ->
+            let (isty, vty, isRef) = podLeafTy ity
+            (ioff, isty, vty, isRef, LLoad (isty, LGet (wReg br), ioff)))
+    LDo ([ LSet (wReg br, coreToLowE ctx src) ], lowPodBuild ctx tn items)
+
 /// the value a binder receives: a struct is COPIED, everything else is itself
 and private lowBindValue (ctx : LowCtx) (sch : Scheme) (rhs : Expr) : LExpr =
-    match structCopyTyOf ctx sch rhs with
-    | Some tn ->
-        let (layout, _, _) = optGet (podOf ctx.LSt tn)
-        let br = freshTmp ctx
-        let items =
-            podLayoutLeaves ctx.LSt layout |> List.map (fun (ioff, ity) ->
-                let (isty, vty, isRef) = podLeafTy ity
-                (ioff, isty, vty, isRef, LLoad (isty, LGet (wReg br), ioff)))
-        LDo ([ LSet (wReg br, coreToLowE ctx rhs) ], lowPodBuild ctx tn items)
+    match structCopyTyOf ctx.LSt sch rhs with
+    | Some tn -> lowStructCopyE ctx tn rhs
     | None -> coreToLowE ctx rhs
+
+/// A MODULE-LEVEL binder wants the same copy, and its initialiser is lowered
+/// through a different path entirely — so the request travels as a marker the
+/// expression lowering understands, rather than as a fourth copy of the rule.
+and private structCopyMark (st : St) (sch : Scheme) (rhs : Expr) : Expr =
+    match structCopyTyOf st sch rhs with
+    | Some tn -> EApp (EUnknown ("$structcopy:" + tn), [ rhs ])
+    | None -> rhs
 
 and private lowSlotInit (ctx : LowCtx) (v : VarId) (sch : Scheme) (rhs : Expr) : LExpr =
     let k = key v
@@ -14542,7 +14580,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     tblIdx m "$novt" |> ignore
     let st =
         { M = m; Errors = vecNew (); GapSink = None; Warnings = vecNew (); StmtInits = dictNew ()
-          Funcs = dictNew (); FuncSig = dictNew (); FuncWitness = dictNew (); SlotWitness = dictNew (); SlotWitN = dictNew (); SlotWitIdx = dictNew (); Witnesses = dictNew (); TiReqData = vecNew (); TiReqNext = TypeInfo.TI_WORDS; TypeIds = dictNew (); TypeIdNext = 1; Globals = dictNew (); Externs = dictNew (); IfaceArities = dictNew ()
+          Funcs = dictNew (); FuncSig = dictNew (); FuncWitness = dictNew (); SlotWitness = dictNew (); SlotWitN = dictNew (); SlotWitIdx = dictNew (); Witnesses = dictNew (); TiReqData = vecNew (); TiReqNext = TypeInfo.TI_WORDS; TypeIds = dictNew (); TypeIdNext = 1; Globals = dictNew (); Externs = dictNew (); ExternSig = dictNew (); IfaceArities = dictNew ()
           Consts = dictNew (); ConstNext = CONST_BASE; ConstData = bytesNew ()
           LamName = refMapNew shallowLamHash; TailApp = refMapNew shallowLamHash; Lams = vecNew ()
           Captures = dictNew (); CaptureTys = dictNew (); BinderTys = dictNew (); LamCapTys = dictNew (); LamWits = dictNew ()
@@ -15353,7 +15391,40 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 st.RootNext <- slot + 1
                 dictSet st.GlobalSlot (key v) slot
                 dictSet gcGlobalSlots (gl v) slot
-        | DExtern (v, _) -> dictSet st.Externs v.Name true
+        | DExtern (v, sch) ->
+            dictSet st.Externs v.Name true
+            // A REAL C FUNCTION, not a stub. Its arguments and result map to
+            // wasm value types and the call becomes an IMPORT — so an extern
+            // with no implementation is a link error at instantiation, instead
+            // of the silent 0 it used to answer. "" is the unit type: no
+            // parameter, or no result.
+            let wty (t : Type) : string =
+                match prune t with
+                | TCon ("unit", _) -> ""
+                | TCon (n, _) ->
+                    (match TypeInfo.primitiveOf n with
+                     | Some sd ->
+                         if sd.Float then (if sd.Bytes = 8 then "f64" else "f32")
+                         elif sd.Bytes = 8 then "i64"
+                         else "i32"
+                     | None -> "i32")
+                | _ -> "i32"
+            let ps = vecNew<string> ()
+            let mutable cur = prune sch.Body
+            let mutable isFn = false
+            let mutable more = true
+            while more do
+                match cur with
+                | TFun (a, r) ->
+                    isFn <- true
+                    let w = wty a
+                    (if w <> "" then vecAdd ps w)
+                    cur <- prune r
+                | _ -> more <- false
+            if isFn then dictSet st.ExternSig v.Name (vecToList ps, wty cur)
+            if System.Environment.GetEnvironmentVariable "FPP_EXTDUMP" = "1" then
+                eprintfn "EXTDUMP %s isFn=%b sig=(%s)->%s" v.Name isFn
+                    (String.concat "," (vecToList ps)) (wty cur)
         | _ -> ()
     // ---- THE SLOT WITNESS ABI ----
     // A generic vtable member's OWN type parameters (`HashSet.Map`'s `'b`,
@@ -16459,7 +16530,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             // an ANNOTATED binding widens: `let x : obj = 1` keeps the rhs's
             // own int type, so the value has to be boxed on the way into the
             // slot the annotation declared
-            let rhs = coerceToResult vsch 0 rhs0
+            let rhs = structCopyMark st vsch (coerceToResult vsch 0 rhs0)
             let structG = dictTryFind globalStructTy (gl v)
             let initSig =
                 match dictTryFind globalScalarTy (gl v) with

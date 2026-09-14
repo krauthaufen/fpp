@@ -46,10 +46,21 @@ gates=()
 for g in "$here"/tooling/cback/*-gate.sh; do
   gates+=("$(basename "$g" .sh)|$g")
 done
-# the language gates PORTED off the C backend: same sources, same fsi-pinned
-# expectations, run through lowir on both collectors
+# THE LANGUAGE GATES RUN ON LOWIR. They used to run only through the C
+# backend, which was the only thing watching by-value struct semantics — and
+# porting them found four defects it had been quietly getting right. Same
+# sources, same fsi-pinned expectations, both collectors.
+#
+# Two C-backend gates remain, each for a feature lowir does not have yet:
+# `gcuniq` asserts in-place reuse of a unique buffer (lowir copies), and
+# `pinnable` needs `fixed` (`$fixaddr` is unimplemented there). The native
+# gates — mobile, parallel — went with the native target.
 gates+=("gstruct-lowir-gate|$here/tooling/gstruct-lowir-gate.sh")
 gates+=("byref-lowir-gate|$here/tooling/byref-lowir-gate.sh")
+gates+=("mstruct-lowir-gate|$here/tooling/mstruct-lowir-gate.sh")
+gates+=("structcorners-lowir-gate|$here/tooling/structcorners-lowir-gate.sh")
+gates+=("podarr-lowir-gate|$here/tooling/podarr-lowir-gate.sh")
+gates+=("interop-lowir-gate|$here/tooling/interop-lowir-gate.sh")
 gates+=("hkt-gate|$here/tooling/hkt-gate.sh")
 gates+=("classconst-gate|$here/tooling/classconst-gate.sh")
 gates+=("typewitness-gate|$here/tooling/typewitness-gate.sh")
