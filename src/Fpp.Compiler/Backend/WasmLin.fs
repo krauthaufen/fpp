@@ -104,13 +104,18 @@ type private St =
       /// interned value-witness tables: a "size:align:refMask" key -> its BYTE
       /// offset in the static g_witnesses pool. Deduped, emitted at startup.
       Witnesses : Dict<string, int>
-      WitnessData : Vec<int * int * int * int * int * int>   // (offset, size, align, refMask, cmpKind, typeId)
+      /// A witness is a DESCRIPTOR of the representation in a slot, so each
+      /// distinct one reserves a record in the type pool: (word index, size,
+      /// align, refMask, cmpKind, typeId). The first four are the SITE's —
+      /// what is actually in that slot — and everything else is copied from
+      /// the type's own descriptor when the pool is emitted.
+      TiReqData : Vec<int * int * int * int * int * int>
       /// a stable id per TYPE NAME, so a witness says WHICH type it is and not
       /// merely how it is represented. 0 is "not known here" — the residue the
       /// uniform fallbacks leave, and countable because of it.
       TypeIds : Dict<string, int>
       mutable TypeIdNext : int
-      mutable WitnessCur : int
+      mutable TiReqNext : int
       /// top-level non-lambda bindings: a mutable global each
       Globals : Dict<string, bool>       // "path:offset" -> unit
       /// `extern` host imports (readTextRaw, preludeSourceRaw, …). WasmLin has
@@ -561,7 +566,6 @@ let private importFpprt (m : Mod) : unit =
     importFn m "fpprt" "fpprt_wasm_tiidx_base" "$tiidxbase" [] [ "i32" ]
     importFn m "fpprt" "fpprt_wasm_typeinfo_base" "$tibase" [] [ "i32" ]
     importFn m "fpprt" "fpprt_wasm_refoffs_base" "$refoffsbase" [] [ "i32" ]
-    importFn m "fpprt" "fpprt_wasm_witness_base" "$witnessbase" [] [ "i32" ]
     importFn m "fpprt" "fpprt_tid_scans" "$tidscans" [ "i32"; "i32" ] [ "i32" ]
     // deterministic cleanup: watch an object, drain its tag once dead,
     // force a collection (GC.OnCleanup / GC.Collect / Js.watch)
@@ -5176,20 +5180,35 @@ let private zeroOfTy (ty : LTy) : LExpr =
     | _ -> LConstW 0
 
 /// the descriptor code for a field of this declared type. 0 is a REFERENCE
+/// what a PRIMITIVE name is, as facts rather than as a verdict. Every question
+/// about a scalar — its width, how it orders, what a box of it is — is answered
+/// from here, so there is one place where a name decides anything.
+///
+/// `char` is here even though it has no inline STORAGE type: it is a signed
+/// 4-byte value, and leaving it out made the descriptor call it opaque while
+/// the witness beside it correctly said "raw word, ordered as an int".
+let private scalarDescOf (n : string) : TypeInfo.ScalarDesc option =
+    let isEnum = (dictTryFind enumTypeSet n).IsSome
+    // UNSIGNED is a closed list, not a name prefix. A `u`-prefixed rule also
+    // caught any ENUM whose name starts with one, which would have loaded and
+    // ordered it as a u32.
+    let unsigned = (n = "uint32" || n = "unativeint" || n = "byte" || n = "uint16" || n = "uint64")
+    match storLTy n with
+    | None -> if n = "char" then Some { TypeInfo.Bytes = 4; TypeInfo.Signed = true
+                                        TypeInfo.Float = false; TypeInfo.BoxKind = scalarKindOf n
+                                        TypeInfo.Enum = false; TypeInfo.Stored = false }
+              else None
+    | Some (lt, _) ->
+        let bytes = match lt with F64 | I64 -> 8 | I16 -> 2 | I8 -> 1 | _ -> 4
+        let isFloat = (n = "float" || n = "double" || n = "float32" || n = "single" || n = "float16")
+        Some { TypeInfo.Bytes = bytes; TypeInfo.Signed = not unsigned
+               TypeInfo.Float = isFloat; TypeInfo.BoxKind = scalarKindOf n
+               TypeInfo.Enum = isEnum; TypeInfo.Stored = true }
+
 /// (the walkers recurse); everything else names a width and a signedness, so
 /// an inline slot is compared, tested and hashed as the value it holds rather
 /// than as raw words.
-let private descKindOf (ty : string) : int =
-    match storLTy ty with
-    | None -> 0
-    | Some (F64, _) -> 3
-    | Some (I64, _) -> if ty = "uint64" then 5 else 4
-    | Some (I16, _) -> if ty = "uint16" then 8 else 7
-    | Some (I8, _) -> if ty = "byte" then 10 else 9
-    | Some _ ->
-        if ty = "float32" || ty = "single" then 6
-        elif ty = "uint32" || ty = "unativeint" then 2
-        else 1
+let private descKindOf (ty : string) : int = TypeInfo.loadKindOf (scalarDescOf ty)
 // resolve an array-element KIND through the newtype collapse: a collapsed
 // single-field record IS its field, so `F1[]` (F1 = { V : float32 }) stores
 // PACKED float32 — which is what lets Array.pin + zero-copy views alias real
@@ -5376,31 +5395,11 @@ let private typeInfoEnvOf (st : St) : TypeInfo.LayoutEnv =
             let i = n.IndexOf "$<"
             if i <= 0 || not (n.EndsWith ">") then []
             else (n.Substring (i + 2, n.Length - i - 3)).Split '.' |> Array.toList)
+      ByValue = (fun n ->
+            match layInlineFields (fun k -> dictTryFind st.RecFieldTys k) 0 n with
+            | Some _ -> Some (laySizeAlign (fun k -> dictTryFind st.RecFieldTys k) 0 n)
+            | None -> None)
       Header = HDR }
-
-/// what a PRIMITIVE name is, as facts rather than as a verdict. Every question
-/// about a scalar — its width, how it orders, what a box of it is — is answered
-/// from here, so there is one place where a name decides anything.
-///
-/// `char` is here even though it has no inline STORAGE type: it is a signed
-/// 4-byte value, and leaving it out made the descriptor call it opaque while
-/// the witness beside it correctly said "raw word, ordered as an int".
-let private scalarDescOf (n : string) : TypeInfo.ScalarDesc option =
-    let isEnum = (dictTryFind enumTypeSet n).IsSome
-    match storLTy n with
-    | None -> if n = "char" then Some { TypeInfo.Bytes = 4; TypeInfo.Signed = true
-                                        TypeInfo.Float = false; TypeInfo.BoxKind = scalarKindOf n
-                                        TypeInfo.Enum = false }
-              else None
-    | Some (lt, _) ->
-        let bytes = match lt with F64 | I64 -> 8 | I16 -> 2 | I8 -> 1 | _ -> 4
-        let isFloat = (n = "float" || n = "double" || n = "float32" || n = "single" || n = "float16")
-        // `bool` is SIGNED here. It reads as unsigned only if you go by the
-        // name, and the ordering table has always put it with the ints.
-        let signed = not (n.StartsWith "u" || n = "byte")
-        Some { TypeInfo.Bytes = bytes; TypeInfo.Signed = signed
-               TypeInfo.Float = isFloat; TypeInfo.BoxKind = scalarKindOf n
-               TypeInfo.Enum = isEnum }
 
 let private typeInfoScalarOf (_st : St) (n : string) : TypeInfo.ScalarDesc option = scalarDescOf n
 
@@ -5456,7 +5455,12 @@ let private buildTypeInfo (st : St) (internName : string -> int) (typeId : strin
     // field. With one word, `cid` at index 0 would have read word 7 of the
     // first real descriptor — an unmapped shape would have answered with some
     // other type's class id.
-    blank () |> ignore
+    //
+    // The records after it are the ones WITNESS SITES already reserved while
+    // functions were being emitted: their addresses are baked into the code,
+    // so their indices are fixed and only their CONTENTS are written here,
+    // once every layout is final.
+    for _j in 0 .. st.TiReqNext - 1 do vecAdd data (false, 0)
     // ...except its NAME: a witness with no type answers "obj", which is what
     // entry 0 of the old type-name table said. Keeping that answer here is
     // what lets `typeName` read one mechanism with no special case.
@@ -5484,8 +5488,12 @@ let private buildTypeInfo (st : St) (internName : string -> int) (typeId : strin
             let argKids = ti.Args |> List.map (fun a -> (true, tiOf (depth + 1) a))
             let fieldRun = runOf fieldKids
             let argRun = runOf argKids
-            lit (idx + TypeInfo.TIW_SIZE) ti.Size
-            lit (idx + TypeInfo.TIW_ALIGN) ti.Align
+            // words 0/1 are the VALUE form — this is the value witness the
+            // generic ABI reads; the object's own footprint gets its own words
+            lit (idx + TypeInfo.TIW_SIZE) ti.ValSize
+            lit (idx + TypeInfo.TIW_ALIGN) ti.ValAlign
+            lit (idx + TypeInfo.TIW_OBJSIZE) ti.Size
+            lit (idx + TypeInfo.TIW_OBJALIGN) ti.Align
             lit (idx + TypeInfo.TIW_REFMASK) (TypeInfo.refMaskOfKind ti.Kind)
             lit (idx + TypeInfo.TIW_CMPKIND) ti.CmpKind
             // the NAME id, at the offset a value witness carries it: this is
@@ -5543,6 +5551,44 @@ let private buildTypeInfo (st : St) (internName : string -> int) (typeId : strin
     // its type's fields and arguments through it. `TypeIds` is exactly the set
     // of names some witness was interned for.
     for nm, _ in dictPairs st.TypeIds do tiOf 0 nm |> ignore
+    // FILL THE WITNESS RECORDS. The first four words are the SITE's — what is
+    // in that slot — and every other word is the TYPE's, copied from its own
+    // descriptor. So a generic body reading its parameter's witness reads a
+    // full type: its fields, its generic arguments, its name.
+    let nameOfTyId = dictNew<int, string> ()
+    for nm, i in dictPairs st.TypeIds do
+        if (dictTryFind nameOfTyId i).IsNone then dictSet nameOfTyId i nm
+    for i, size, align, refMask, cmpKind, tyId in vecToList st.TiReqData do
+        lit (i + TypeInfo.TIW_SIZE) size
+        lit (i + TypeInfo.TIW_ALIGN) align
+        lit (i + TypeInfo.TIW_REFMASK) refMask
+        lit (i + TypeInfo.TIW_CMPKIND) cmpKind
+        let nm = match dictTryFind nameOfTyId tyId with Some n -> n | None -> ""
+        if nm = "" then
+            // a witness the compiler could not name: it still answers "obj",
+            // which is what type-id 0 used to mean
+            lit (i + TypeInfo.TIW_NAME) (internName "obj")
+            lit (i + TypeInfo.TIW_KIND) (TypeInfo.kindCode TypeInfo.KOpaque)
+        else
+            let src = tiOf 0 nm
+            let copy (w : int) = lit (i + w) (let (_, v) = vecGet data (src + w) in v)
+            let copyPtr (w : int) = ptr (i + w) (let (_, v) = vecGet data (src + w) in v)
+            copy TypeInfo.TIW_TYID
+            copy TypeInfo.TIW_KIND
+            copy TypeInfo.TIW_SCALARKIND
+            copy TypeInfo.TIW_NAME
+            copy TypeInfo.TIW_NFIELDS
+            copy TypeInfo.TIW_NARGS
+            copy TypeInfo.TIW_OBJSIZE
+            copy TypeInfo.TIW_OBJALIGN
+            copyPtr TypeInfo.TIW_FIELDS
+            copyPtr TypeInfo.TIW_ARGS
+            // a BOXED scalar in this slot is a box, and a box has its own class
+            // id — the one `:?` already tests against. The type's own cid would
+            // describe something that is not what the slot holds.
+            let k = scalarKindOf nm
+            let cid = let (_, v) = vecGet data (src + TypeInfo.TIW_CID) in v
+            lit (i + TypeInfo.TIW_CID) (if refMask = 1 && k > 0 then CID_BOX_BASE + k else cid)
     vecToList pairs, vecToList data, idxOf
 
 /// how one LEAF of an inline layout is moved: (storage type, register type,
@@ -6168,18 +6214,21 @@ let private typeIdOf (st : St) (nm : string) : int =
 let private witnessPtrRMKT (st : St) (size : int) (align : int) (refMask : int) (cmpKind : int) (tyName : string) : LExpr =
     let tid = typeIdOf st tyName
     let k = string size + ":" + string align + ":" + string refMask + ":" + string cmpKind + ":" + string tid
-    let off =
+    let idx =
         match dictTryFind st.Witnesses k with
         | Some o -> o
         | None ->
-            let o = st.WitnessCur
-            // 20 bytes: the first four words keep their offsets, so the
-            // runtime's refMask read at +8 is untouched
-            st.WitnessCur <- o + 20
+            // reserve a whole DESCRIPTOR, not a 20-byte witness record. The
+            // separate witness pool is gone: a witness was always describing a
+            // type — the one actually in that slot — and a boxed float or a
+            // boxed struct is a type with its own class id, not a footnote to
+            // one.
+            let o = st.TiReqNext
+            st.TiReqNext <- o + TypeInfo.TI_WORDS
             dictSet st.Witnesses k o
-            vecAdd st.WitnessData (o, size, align, refMask, cmpKind, tid)
+            vecAdd st.TiReqData (o, size, align, refMask, cmpKind, tid)
             o
-    LPrim (AddW, [ LGetGlobal "$witnesses"; LConstW off ])
+    LPrim (AddW, [ LGetGlobal "$ti"; LConstW (4 * idx) ])
 
 let private witnessPtrRMK (st : St) (size : int) (align : int) (refMask : int) (cmpKind : int) : LExpr =
     witnessPtrRMKT st size align refMask cmpKind ""
@@ -8921,10 +8970,10 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
     // witness this body was handed carries it, which is the whole point of
     // passing witnesses that say what the type is.
     // `typeName<T> ()` — the type's NAME. Concrete: the string constant. A type
-    // PARAMETER: the witness points at the type's DESCRIPTOR, and the
-    // descriptor holds the root slot its name string lives in. This is what
-    // makes a witness "what it is" rather than only "how it is laid out" — and
-    // now the name is just the first thing asked of it.
+    // PARAMETER: the witness IS the type's descriptor, and the descriptor holds
+    // the root slot its name string lives in. The name is just the first thing
+    // asked of it; the fields, the class id and the generic arguments are in
+    // the same record.
     | EUnknown n when n.StartsWith "$typename:" ->
         let tn = n.Substring 10
         // the witness route exists only under GC — there is no root table, no
@@ -8935,8 +8984,9 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         if gc && tn.Length > 1 && tn.[0] = '#' then
             match dictTryFind ctx.Witness (int (tn.Substring 1)) with
             | Some r ->
-                let desc = LLoad (W, LGet (wReg r), 16)
-                let slot = LLoad (W, desc, 4 * TypeInfo.TIW_NAME)
+                // the witness IS the descriptor — no indirection through a
+                // type id, and none through a pointer to one either
+                let slot = LLoad (W, LGet (wReg r), 4 * TypeInfo.TIW_NAME)
                 LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LPrim (MulW, [ slot; LConstW 4 ]) ]), 0)
             | None -> lowStrConstRaw ctx.LSt "obj"
         elif tn.Length > 1 && tn.[0] = '#' then lowStrConstRaw ctx.LSt "obj"
@@ -14370,7 +14420,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     tblIdx m "$novt" |> ignore
     let st =
         { M = m; Errors = vecNew (); GapSink = None; Warnings = vecNew (); StmtInits = dictNew ()
-          Funcs = dictNew (); FuncSig = dictNew (); FuncWitness = dictNew (); SlotWitness = dictNew (); SlotWitN = dictNew (); SlotWitIdx = dictNew (); Witnesses = dictNew (); WitnessData = vecNew (); WitnessCur = 0; TypeIds = dictNew (); TypeIdNext = 1; Globals = dictNew (); Externs = dictNew (); IfaceArities = dictNew ()
+          Funcs = dictNew (); FuncSig = dictNew (); FuncWitness = dictNew (); SlotWitness = dictNew (); SlotWitN = dictNew (); SlotWitIdx = dictNew (); Witnesses = dictNew (); TiReqData = vecNew (); TiReqNext = TypeInfo.TI_WORDS; TypeIds = dictNew (); TypeIdNext = 1; Globals = dictNew (); Externs = dictNew (); IfaceArities = dictNew ()
           Consts = dictNew (); ConstNext = CONST_BASE; ConstData = bytesNew ()
           LamName = refMapNew shallowLamHash; TailApp = refMapNew shallowLamHash; Lams = vecNew ()
           Captures = dictNew (); CaptureTys = dictNew (); BinderTys = dictNew (); LamCapTys = dictNew (); LamWits = dictNew ()
@@ -15922,7 +15972,6 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     // where the collector's bump pointer and its limit live
     if gc then globalI32Mut m "$ahp" 0
     if gc then globalI32Mut m "$alim" 0
-    if gc then globalI32Mut m "$witnesses" 0
     // callbacks/cleanups (GC): the next free slot in the cbBase root area,
     // and the freelist of recycled one-shot cleanup slots (odd-tagged links
     // threaded through the free slots themselves — odd, so the root scanner
@@ -16382,41 +16431,11 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         // point the two TYPE globals at their static pools
         callf rf "$tiidxbase"; gs rf "$tiidx"
         callf rf "$tibase"; gs rf "$ti"
-        // value-witness pool: point $witnesses at it and write each interned
-        // {size,align,refMask} triple (static metadata the generic ABI passes).
-        callf rf "$witnessbase"; gs rf "$witnesses"
-        // PLAN-TYPEINFO stage 2. The witness's last word used to be a type-NAME
-        // id, good for one question. It is now a POINTER TO THE TYPE'S
-        // DESCRIPTOR, so a generic body can ask its type parameter anything the
-        // descriptor holds — its fields, its class id, ITS OWN GENERIC
-        // ARGUMENTS — with nothing extra threaded to the site.
-        //
-        // The other four words stay the witness's own, and that is not a
-        // leftover: they describe THE SLOT (how wide the value is here, whether
-        // it is traceable), while the descriptor describes THE TYPE. Measured
-        // on the self-hosting compiler, 30 of 51 named witnesses disagree with
-        // their descriptor's size — every one a reference passed as one word
-        // against an object of 12, 20, 44 bytes. Folding the two together, as
-        // this stage was first written, would have been a silent
-        // representation change at every generic call.
-        let nameOfTyId = dictNew<int, string> ()
-        for nm, i in dictPairs st.TypeIds do
-            if (dictTryFind nameOfTyId i).IsNone then dictSet nameOfTyId i nm
-        for off, size, align, refMask, cmpKind, tyId in vecToList st.WitnessData do
-            gg rf "$witnesses"; ic rf off; ins rf "i32.add"; ic rf size; mem rf "i32.store"
-            gg rf "$witnesses"; ic rf (off + 4); ins rf "i32.add"; ic rf align; mem rf "i32.store"
-            gg rf "$witnesses"; ic rf (off + 8); ins rf "i32.add"; ic rf refMask; mem rf "i32.store"
-            gg rf "$witnesses"; ic rf (off + 12); ins rf "i32.add"; ic rf cmpKind; mem rf "i32.store"
-            // a witness whose type has no descriptor points at the reserved
-            // zero record, which answers "obj" — the same answer the old
-            // type-id 0 gave, through the same mechanism as every other type
-            let dix =
-                match dictTryFind nameOfTyId tyId with
-                | Some nm -> (match dictTryFind tiOfName nm with Some i -> i | None -> 0)
-                | None -> 0
-            gg rf "$witnesses"; ic rf (off + 16); ins rf "i32.add"
-            gg rf "$ti"; ic rf (4 * dix); ins rf "i32.add"
-            mem rf "i32.store"
+        // THE WITNESS POOL IS GONE. A witness was always describing a type —
+        // the one actually in that slot — so each is now a DESCRIPTOR, filled
+        // with the site's representation in its first four words and the
+        // type's own facts in the rest. One pool, one record shape, one way to
+        // ask what something is.
         // register every shape's fpprt type. A FK_STRUCT shape with a ref-map
         // writes its byte-offsets into the static g_refoffs pool (a compile-time
         // cursor packs them contiguously) and passes (nrefs, &pool[cursor]);
@@ -16549,18 +16568,29 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 if (dictTryFind nameOfTyId i).IsNone then dictSet nameOfTyId i nm
             let mutable wcmp = 0
             let mutable wbad = 0
-            for _off, size, align, refMask, cmpKind, tyId in vecToList st.WitnessData do
+            for _off, size, align, refMask, cmpKind, tyId in vecToList st.TiReqData do
                 match dictTryFind nameOfTyId tyId with
                 | Some nm ->
                     let ti = TypeInfo.derive env scalarOf nm
                     let dRef = TypeInfo.refMaskOfKind ti.Kind
                     wcmp <- wcmp + 1
-                    if ti.Size <> size || ti.Align <> align || dRef <> refMask || ti.CmpKind <> cmpKind then
+                    if ti.ValSize <> size || ti.ValAlign <> align || dRef <> refMask || ti.CmpKind <> cmpKind then
                         wbad <- wbad + 1
                         eprintfn "TICHECK witness %s wit=(%d,%d,%d,%d) desc=(%d,%d,%d,%d)"
-                            nm size align refMask cmpKind ti.Size ti.Align dRef ti.CmpKind
+                            nm size align refMask cmpKind ti.ValSize ti.ValAlign dRef ti.CmpKind
                 | None -> ()
             eprintfn "TICHECK %d named witnesses compared, %d disagree with their descriptor" wcmp wbad
+            // WHAT SHAPES DO WITNESSES ACTUALLY TAKE? If every interned witness
+            // is the VALUE FORM of some type, then a witness can simply BE that
+            // type's descriptor and the pool disappears. Each distinct tuple is
+            // printed with a count and whether it names a type.
+            let shapes = dictNew<string, int> ()
+            for _off, size, align, refMask, cmpKind, tyId in vecToList st.TiReqData do
+                let named = (match dictTryFind nameOfTyId tyId with Some _ -> "named" | None -> "anon")
+                let k = string size + "/" + string align + "/ref" + string refMask + "/cmp" + string cmpKind + " " + named
+                dictSet shapes k (match dictTryFind shapes k with Some n -> n + 1 | None -> 1)
+            for k, n in dictPairs shapes do
+                eprintfn "TISHAPE %s x%d" k n
         // tid -> field DESCRIPTOR: an index into the flat data array (0 = the
         // shape has none, walk it as words). Both are fpprt int arrays whose
         // data starts past the [tag][len] header.
@@ -16729,7 +16759,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         for k, v in (dictPairs witScan |> List.sortBy (fun (_, v) -> 0 - v)) do eprintfn "WITSCANFN %d %s" v k)
     (if System.Environment.GetEnvironmentVariable "FPP_WITSCAN" = "1" then
         eprintfn "WITUNKNOWN emitted = 0 (uniform fallbacks = %d of %d witness arguments)" witUniformCount witArgCount
-        let ws = vecToList st.WitnessData
+        let ws = vecToList st.TiReqData
         let known = ws |> List.filter (fun (_, _, _, _, _, t) -> t <> 0) |> List.length
         eprintfn "WITTYPES %d witnesses, %d carry a type id, %d do not" (List.length ws) known (List.length ws - known))
     linWarnings <- vecToList st.Warnings

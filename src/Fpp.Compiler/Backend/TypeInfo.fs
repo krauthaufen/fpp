@@ -38,8 +38,21 @@ module TypeInfo =
 
     type T =
         { Name : string
+          /// the OBJECT form: what a heap instance of this type occupies.
           Size : int
           Align : int
+          /// the VALUE form: what a SLOT holding this type holds. For a
+          /// reference that is one word, however large the object is; for an
+          /// unboxed scalar or an inline struct it is the value's own bytes.
+          ///
+          /// Keeping both is what lets a value witness simply BE a descriptor.
+          /// They were conflated, and the conflation is exactly why witness and
+          /// descriptor looked incompatible: 30 of 51 named witnesses in the
+          /// self-hosting compiler "disagreed" with their descriptor's size,
+          /// every one a reference passed as one word against an object of
+          /// 12, 20, 44 bytes. Two facts, not a contradiction.
+          ValSize : int
+          ValAlign : int
           Kind : TyKind
           /// the box class id contribution — 0 when this is not a boxable scalar
           ScalarKind : int
@@ -93,13 +106,24 @@ module TypeInfo =
     // construction; adding a fact later is appending a word and bumping
     // `TI_WORDS`, with no change at any use site.
     //
-    // The first five words deliberately mirror today's 20-byte value witness
-    // (size, align, refMask, cmpKind, tyId). A witness pointer can then BECOME
-    // a descriptor pointer without moving the runtime's existing reads — that
-    // is stage 2 of the plan, and this layout is what makes it a rename rather
-    // than a migration. Nothing reads the refMask word through a descriptor
-    // yet.
+    // THE FIRST FOUR WORDS ARE A VALUE WITNESS — size, align, refMask,
+    // cmpKind, at the offsets the generic ABI already reads. That is not a
+    // coincidence to be preserved by hand: a witness answers "what is in this
+    // slot", which is one of the things a type knows, so a witness IS a
+    // descriptor of the representation in that slot.
+    //
+    // It looked otherwise at first, because word 0 held the OBJECT size: 30 of
+    // 51 named witnesses in the self-hosting compiler "disagreed", every one a
+    // reference passed as one word against an object of 12, 20, 44 bytes. Two
+    // facts wearing one name. Measured across the whole compiler there are
+    // five distinct witness shapes and ALL of them are one machine word — a
+    // reference, a raw scalar, or the unknown fallback — so nothing a witness
+    // says is beyond a descriptor's reach. `float` behind an unstamped
+    // parameter is not float-the-type in that slot; it is a BOX, which is a
+    // type of its own with its own class id.
     // ---------------------------------------------------------------------
+    /// the VALUE form — what a SLOT of this type holds. Word 0 and 1 because
+    /// that is where a value witness carries them, and a witness IS this.
     let TIW_SIZE = 0
     let TIW_ALIGN = 1
     let TIW_REFMASK = 2
@@ -119,7 +143,11 @@ module TypeInfo =
     let TIW_NARGS = 11
     /// word index of a `[ti0; ti1; …]` run (0 = no generic arguments)
     let TIW_ARGS = 12
-    let TI_WORDS = 13
+    /// the OBJECT form — the heap footprint. Distinct from word 0: a class is
+    /// one word in a slot and 44 bytes on the heap.
+    let TIW_OBJSIZE = 13
+    let TIW_OBJALIGN = 14
+    let TI_WORDS = 15
 
     /// the witness ABI's ref-mask, derived from the kind rather than listed:
     /// a scalar rides a raw word, anything heap-shaped is a pointer, and a
@@ -133,7 +161,8 @@ module TypeInfo =
         | _ -> 1
 
     let opaque (n : string) : T =
-        { Name = n; Size = 0; Align = 4; Kind = KOpaque; ScalarKind = 0; CmpKind = 5
+        { Name = n; Size = 0; Align = 4; ValSize = 4; ValAlign = 4
+          Kind = KOpaque; ScalarKind = 0; CmpKind = 5
           Cid = 0; Fields = []; Args = []; Cases = [] }
 
     /// The layout facts the derivation needs, supplied by whoever owns them.
@@ -157,6 +186,13 @@ module TypeInfo =
           ScalarWidth : string -> (int * bool) option
           /// generic arguments parsed out of an instantiated name
           Args : string -> string list
+          /// (size, align) when a value of this type is passed BY VALUE —
+          /// None when it is a reference. NOT the same question as "does it
+          /// have a flat field layout": a plain record's fields are laid out
+          /// flat inside its object and the value is still a pointer. Getting
+          /// those two confused is what made a 44-byte class look like a
+          /// 44-byte value.
+          ByValue : string -> (int * int) option
           /// bytes before an object's first field (the header), subtracted when
           /// a nested struct's leaves are spliced into its holder
           Header : int }
@@ -169,7 +205,13 @@ module TypeInfo =
         { Bytes : int; Signed : bool; Float : bool; BoxKind : int
           /// an enum rides an int but does NOT order as one — it compares
           /// structurally, the way the name table always said
-          Enum : bool }
+          Enum : bool
+          /// does it have an INLINE STORAGE form? `char` is a 4-byte signed
+          /// scalar VALUE and still has none: a char field of a record is a
+          /// uniform word. The two questions look like one and are not — a
+          /// walker that loaded it as a raw i32 would compare a tagged word
+          /// as a number.
+          Stored : bool }
 
     /// THE ordering class — what `compare` must do with a value of this type.
     /// COMPUTED from what the scalar is rather than listed per name, and the
@@ -181,6 +223,24 @@ module TypeInfo =
     /// structurally rather than as a float (5, not 2), and an enum compares
     /// structurally rather than as its underlying int. Both are behaviour, and
     /// changing behaviour is not what unifying a source is for.
+    /// HOW A SLOT IS LOADED — the width and signedness a walker must use to
+    /// read a value of this type out of an inline layout. 0 means "not a
+    /// scalar": one uniform word, which the walkers recurse into.
+    ///
+    /// Same rule as `cmpOf`: computed from what the scalar is, and the only
+    /// source — `descKindOf` reads this rather than carrying its own table of
+    /// names. The numbers are the runtime's existing encoding.
+    let loadKindOf (s : ScalarDesc option) : int =
+        match s with
+        | None -> 0
+        | Some s when not s.Stored -> 0
+        | Some s ->
+            if s.Float then (if s.Bytes = 8 then 3 else 6)
+            elif s.Bytes = 8 then (if s.Signed then 4 else 5)
+            elif s.Bytes = 2 then (if s.Signed then 7 else 8)
+            elif s.Bytes = 1 then (if s.Signed then 9 else 10)
+            else (if s.Signed then 1 else 2)
+
     let cmpOf (s : ScalarDesc) : int =
         if s.Enum then 5
         elif s.Float then (if s.Bytes = 8 then 2 else 5)
@@ -198,6 +258,7 @@ module TypeInfo =
         | Some s ->
             { base0 with
                 Size = s.Bytes; Align = s.Bytes
+                ValSize = s.Bytes; ValAlign = s.Bytes
                 Kind = (if s.Bytes > 4 then KWide else KScalar)
                 ScalarKind = s.BoxKind; CmpKind = cmpOf s
                 Cid = env.Cid name; Args = env.Args name }
@@ -236,15 +297,24 @@ module TypeInfo =
         match env.UnionCases name with
         | Some cases ->
             { base0 with
-                Kind = KUnion; Cid = env.Cid name; Args = env.Args name
+                Kind = KUnion; ValSize = 4; ValAlign = 4
+                Cid = env.Cid name; Args = env.Args name
                 Cases = cases |> List.map (fun (cn, cfs) -> cn, fieldsFrom cfs (env.Layout cn)) }
         | None ->
             let lay = env.Layout name
             match env.FieldTypes name with
             | Some fs ->
+                let size = (match lay with Some (_, sz) -> sz | None -> 4 * List.length fs)
+                // BY VALUE or BY REFERENCE is the compiler's own answer, not a
+                // guess from "does it have a flat layout" — that reading made
+                // every pod-laid-out record look like a value type, and its
+                // witness say 44 bytes where the ABI passes one word.
+                let (kind, vs, va) =
+                    match env.ByValue name with
+                    | Some (bs, ba) -> (KStruct, bs, ba)
+                    | None -> (KRecord, 4, 4)
                 { base0 with
-                    Size = (match lay with Some (_, sz) -> sz | None -> 4 * List.length fs)
-                    Kind = (match lay with Some _ -> KStruct | None -> KRecord)
+                    Size = size; Kind = kind; ValSize = vs; ValAlign = va
                     Cid = env.Cid name; Args = env.Args name
                     Fields = fieldsFrom fs lay }
             | None ->
@@ -264,7 +334,8 @@ module TypeInfo =
                 if isVar then { base0 with Cid = env.Cid name; Args = env.Args name }
                 else
                     { base0 with
-                        Size = 4; Align = 4; Kind = KRef; CmpKind = 5
+                        Size = 4; Align = 4; ValSize = 4; ValAlign = 4
+                        Kind = KRef; CmpKind = 5
                         Cid = env.Cid name; Args = env.Args name }
 
     let derive (env : LayoutEnv) (scalar : string -> ScalarDesc option) (name : string) : T =

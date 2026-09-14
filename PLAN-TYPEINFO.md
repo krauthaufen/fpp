@@ -107,9 +107,9 @@ cannot see.
 1. **Define TypeInfo and derive it.** The derivation function plus the global
    table. Nothing consumes it yet; the existing tid/witness/cid tables are
    generated FROM it, so output is byte-identical.
-2. **DONE (corrected).** The witness POINTS AT a descriptor instead of
-   carrying a type-name id — it does not become one; see the section below for
-   why, and what it cost to find out. Deleted the type-name table.
+2. **DONE.** A witness IS a descriptor — of the representation in that slot.
+   Deleted the witness pool and the type-name table. See below for the two
+   facts that had to be separated first.
 3. **DONE.** An object resolves to its TYPE: header -> tid -> descriptor.
    Deleted the tid->class-id table (the class id is a field of the descriptor)
    and moved the descriptors into static runtime memory, where an address is
@@ -194,55 +194,52 @@ Two traps it walked into, both worth keeping:
   `$sp` is baked from `RootNext`, or the name slots land inside the shadow
   stack and the first push overwrites them.
 
-## Stage 2 was wrong, and the cross-check proved it (2026-09-14)
+## A witness IS a TypeInfo — and what it took to see that (2026-09-14)
 
-The plan said: "a witness pointer becomes a TypeInfo pointer (its first words
-keep today's offsets so the runtime read at +8 is untouched)". That is a
-rename only if the two agree. They do not.
+The plan's "a generic parameter receives the `TypeInfo*` — that IS the witness"
+was a MISSION STATEMENT, not an observation, and the first attempt at stage 2
+did not reach it: it kept the witness's own record and only made its last word
+point at a descriptor. The reason looked solid. A `FPP_TICHECK` pass comparing
+every named witness against its type's descriptor found **30 of 51 disagree**
+on the self-hosting compiler, every one the same way — witness size 4,
+descriptor size 12, 20, 44.
 
-A `FPP_TICHECK` pass now compares every NAMED witness against the descriptor
-derived for the same type. On the self-hosting compiler, **30 of 51 disagree**,
-and every one the same way: the witness says size 4, the descriptor says 12,
-20, 24, 44. On a smaller program the same check named `float`: witness
-`(4,4,ref,float)`, descriptor `(8,8,raw,float)`.
+That was not two incompatible records. It was ONE FIELD CARRYING TWO FACTS:
 
-Because they answer different questions:
+* the **value form** — what a SLOT of this type holds. A reference is one word
+  however large the object is.
+* the **object form** — the heap footprint.
 
-* the **witness** describes THE SLOT — how wide this value is where it is
-  being passed, and whether that word is traceable. A reference is one word; a
-  float behind an unstamped generic parameter is a BOX, also one word.
-* the **descriptor** describes THE TYPE — the object's own size and layout.
+Word 0 held the object form, so every reference "disagreed" with itself. Split
+them (`ValSize`/`ValAlign` beside `Size`/`Align`) and the disagreements fall to
+**2 on the whole compiler**, both type VARIABLES where the witness is guessing
+"probably a pointer" — the uniform fallback of stage 6, not a structural
+mismatch.
 
-They coincide only for an unboxed scalar. Folding them together would have
-been a silent representation change at every generic call — precisely the
-class of bug this plan exists to remove.
+Two more measurements settled the rest:
 
-So stage 2 became: **the witness's last word stops being a type-NAME id and
-becomes a POINTER TO THE DESCRIPTOR.** The witness keeps its four slot words,
-which are genuinely site facts, and gains everything a type knows — fields,
-class id, and its own generic arguments. That is the stated goal ("every place
-can know what its generic args are at runtime") reached without threading
-anything new to a single site.
+* across the whole compiler there are **five distinct witness shapes, all one
+  machine word** — a reference, a raw scalar, or the unknown fallback. Nothing
+  a witness says is beyond a descriptor's reach.
+* the apparent counter-example, `float` with witness `(4,4,ref,float)` against
+  descriptor `(8,8,raw,float)`, is not float-the-type in that slot. It is a
+  BOX — a type of its own, with its own class id, which `:?` already tests
+  against. Same for a by-value struct passed generically.
 
-It also deleted the type-NAME table outright: `typeName` was its only reader,
-and it now reads the name slot out of the descriptor. A witness with no type
-points at the reserved zero record, whose name is "obj" — the same answer
-type-id 0 used to give, through the same mechanism as every other type.
+So a witness is a descriptor OF THE REPRESENTATION IN THAT SLOT, and the
+separate pool is gone: `g_witnesses` is deleted from the runtime, and each
+distinct witness now reserves a record in the type pool whose first four words
+are the site's representation and whose every other word — kind, class id,
+name, fields, generic arguments, object size — is copied from the type's own
+descriptor. A generic body reading its parameter's witness is reading a full
+type.
 
-The check found three honest bugs on the way, all of which would have become
-real the moment a walker trusted the descriptor:
-
-* `bool` derived cmpKind 1 (unsigned) against the compiler's own table's 0.
-  `cmpKindOfName` is now a READER of `TypeInfo.cmpOf` rather than a second
-  table of names — verified to reproduce the old answers for every name it
-  listed, including the two that look like oversights and were deliberately
-  preserved (a 4-byte float and an enum both compare structurally).
-* `char` derived as OPAQUE, because it has no inline storage type. It is a
-  signed 4-byte value, which the witness beside it always knew.
-* `string`, `obj` and arrays derived as OPAQUE with the conservative
-  "unknown" ref-mask, making the descriptor the LESS informed of the two.
-  Anything not declared and not a scalar is now a reference — one traceable
-  word — unless its name names a type VARIABLE.
+One confusion of mine fell out of the same check, and it is worth keeping:
+**"has a flat field layout" is not "is passed by value".** A plain record's
+fields are laid out flat inside its object and the value is still a pointer.
+Deriving by-valueness from the pod layout made every such record claim a
+44-byte value form; the derivation now asks the compiler's own
+`layInlineFields`, through a `ByValue` member on the layout environment.
 
 ## Two questions that look like one (measured 2026-09-13)
 

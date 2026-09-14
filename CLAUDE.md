@@ -2514,17 +2514,30 @@ Two ways in, and no third:
 * **from an object** — the header holds `(tid << 1) | 1`, and `$tiidx[tid]` is
   its descriptor. That is where the class id comes from now (`lowHeaderCid`);
   there is no tid->cid table any more.
-* **from a witness** — a witness's last word (+16) POINTS AT the descriptor of
-  its type parameter, so a generic body can ask for its type's fields, class
-  id and generic arguments without anything extra being threaded to the site.
+* **from a witness** — a witness IS a descriptor. There is no separate witness
+  pool; the generic ABI passes a descriptor pointer, and its first four words
+  (size, align, refMask, cmpKind) are what the ABI always read at those
+  offsets.
 
-A witness's other four words are NOT the descriptor's, and that is deliberate:
-they describe THE SLOT (how wide this value is here, whether the word is
-traceable), while the descriptor describes THE TYPE. Measured, 30 of 51 named
-witnesses in the self-host disagree with their descriptor's size — every one a
-reference passed as one word against an object of 12/20/44 bytes, and `float`
-behind an unstamped generic parameter is a BOX. Merging them is a silent
-representation change at every generic call.
+A witness describes the representation IN THAT SLOT, which is why the record
+carries two sizes. `TIW_SIZE` is the VALUE form — what a slot holds, one word
+for any reference — and `TIW_OBJSIZE` is the heap footprint. Conflating them is
+what made witness and descriptor look like different things: 30 of 51 named
+witnesses in the self-host "disagreed" with their descriptor's size, every one
+a reference passed as one word against an object of 12/20/44 bytes. Split, the
+whole compiler has 2 disagreements left, both type variables where the witness
+is guessing.
+
+`float` behind an unstamped generic parameter is not float-the-type in that
+slot — it is a BOX, which is a type with its own class id. A witness record is
+filled with the site's representation in those four words and with the TYPE's
+own facts (kind, class id, name, fields, generic arguments) in the rest.
+
+Two questions that read like one, and are not: "has a flat field layout" is not
+"is passed by value" (a plain record is flat inside its object and still a
+pointer — ask `LayoutEnv.ByValue`), and "is a scalar value" is not "has an
+inline storage form" (`char` is a signed 4-byte value with no storage type, so
+a char field is a uniform word — `ScalarDesc.Stored`).
 
 `FPP_TICHECK=1` prints both comparisons — the derivation against the layout
 tables, and every named witness against its descriptor. `FPP_TIDUMP=1` dumps

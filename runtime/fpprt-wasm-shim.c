@@ -101,11 +101,11 @@ uint32_t fpprt_wasm_tiidx_base(void) { return (uint32_t)(uintptr_t)g_ti_of_tid; 
 
 /* THE TYPE DESCRIPTORS themselves: a flat pool of words, one record per type,
  * written by the mutator at startup and never again. STATIC rather than a
- * collected array, for the same reason the witness pool below is: a descriptor
- * is identified by its ADDRESS, threaded into generic code and stored inside
+ * collected array: a descriptor is identified by its ADDRESS, threaded into
+ * generic code as the value witness for a type parameter and stored inside
  * other descriptors, and an address only stays valid if the thing never moves.
  * It is also metadata, not data — the collector has no business tracing it.
- * The whole self-hosting compiler needs ~10k words. */
+ * The whole self-hosting compiler needs ~12k words. */
 #define FPPRT_WASM_NTYPEINFO 262144
 static uint32_t g_typeinfo[FPPRT_WASM_NTYPEINFO];
 uint32_t fpprt_wasm_typeinfo_base(void) { return (uint32_t)(uintptr_t)g_typeinfo; }
@@ -119,15 +119,9 @@ uint32_t fpprt_wasm_typeinfo_base(void) { return (uint32_t)(uintptr_t)g_typeinfo
 static uint32_t g_refoffs[FPPRT_WASM_NREFOFFS];
 uint32_t fpprt_wasm_refoffs_base(void) { return (uint32_t)(uintptr_t)g_refoffs; }
 
-/* value-witness tables for the generic ABI: a flat pool of {size,align,refMask}
- * triples. A generic function receives a POINTER into here per type parameter
- * (a concrete type's witness is a compile-time constant interned once); a
- * generic aggregate reads the element witness's refMask to pick its FK_STRUCT
- * scan map. Static, never moves — witness pointers thread through the call
- * graph as plain args and must stay valid across a moving collection. */
-#define FPPRT_WASM_NWITNESS 12288
-static uint32_t g_witnesses[FPPRT_WASM_NWITNESS];
-uint32_t fpprt_wasm_witness_base(void) { return (uint32_t)(uintptr_t)g_witnesses; }
+/* (the separate value-witness pool lived here. A witness was always describing
+ * a type — the one actually in the slot — so each is now a descriptor in the
+ * pool above, and the generic ABI passes a descriptor pointer.) */
 
 /* Does the collector SCAN byte-offset `off` of an object of type `tid`?
  * The mutator asks this for a pattern binder whose static type it cannot
