@@ -51,16 +51,21 @@ done
 # porting them found four defects it had been quietly getting right. Same
 # sources, same fsi-pinned expectations, both collectors.
 #
-# Two C-backend gates remain, each for a feature lowir does not have yet:
-# `gcuniq` asserts in-place reuse of a unique buffer (lowir copies), and
-# `pinnable` needs `fixed` (`$fixaddr` is unimplemented there). The native
-# gates — mobile, parallel — went with the native target.
+# The native gates — mobile, parallel, gcuniq — went with the native target.
+# gcuniq asserts a uniqueness query its own header calls native-only: the
+# conservative answer ("copied") is correct everywhere else.
+#
+# Two gates still build C, and neither is about native as a TARGET: ifdef
+# checks that `#if JS` / `#if NATIVE` keep their code apart (it needs a second
+# target to compare), and pkg-gate compiles a restored package natively as one
+# of its legs.
 gates+=("gstruct-lowir-gate|$here/tooling/gstruct-lowir-gate.sh")
 gates+=("byref-lowir-gate|$here/tooling/byref-lowir-gate.sh")
 gates+=("mstruct-lowir-gate|$here/tooling/mstruct-lowir-gate.sh")
 gates+=("structcorners-lowir-gate|$here/tooling/structcorners-lowir-gate.sh")
 gates+=("podarr-lowir-gate|$here/tooling/podarr-lowir-gate.sh")
 gates+=("interop-lowir-gate|$here/tooling/interop-lowir-gate.sh")
+gates+=("pinnable-lowir-gate|$here/tooling/pinnable-lowir-gate.sh")
 gates+=("hkt-gate|$here/tooling/hkt-gate.sh")
 gates+=("classconst-gate|$here/tooling/classconst-gate.sh")
 gates+=("typewitness-gate|$here/tooling/typewitness-gate.sh")

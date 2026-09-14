@@ -9057,6 +9057,68 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
     // the root slot its name string lives in. The name is just the first thing
     // asked of it; the fields, the class id and the generic arguments are in
     // the same record.
+    // `fixed &target` — THE LOCATION'S ADDRESS, pointer-wide. The whole-value
+    // forms (`fixed arr`, `fixed str`) already go through Array.pin; this is
+    // the `&` one, which was unimplemented here and stubbed the binding it
+    // appeared in, silently.
+    | EApp (EUnknown "$fixaddr", [ tgt ]) ->
+        (match tgt with
+         // an ELEMENT of a pod array: pin the array (a collection moves it)
+         // and point at the element's bytes IN PLACE, so C writes land in the
+         // array itself
+         | EIndex (ek, arr, i) when (podArrOf ctx.LSt ek).IsSome ->
+             let (_, stride) = optGet (podArrOf ctx.LSt ek)
+             let ar = freshTmp ctx
+             let ir = freshTmp ctx
+             LDo ([ LSet (wReg ar, coreToLowE ctx arr); LSet (wReg ir, coreToLowE ctx i) ]
+                  @ (if gc then [ LCallVoidS ("$fppin", [ LGet (wReg ar) ]) ] else []),
+                  LPrim (AddW, [ LGet (wReg ar)
+                                 LPrim (AddW, [ LConstW ARRHDR
+                                                LPrim (MulW, [ LGet (wReg ir); LConstW stride ]) ]) ]))
+         // A BY-VALUE STRUCT LOCAL HAS NO ADDRESS: its fields are registers,
+         // which is the point of the by-value ABI. So it BOUNCES through a
+         // pinned heap temp — the address C gets is that temp's first field,
+         // and `$fixfree` copies the leaves back into the registers at scope
+         // exit. (The C backend hands over `&local` directly; it has a real
+         // stack slot to point at.)
+         | (EVar (sv, _) | EVarI (sv, _, _)) when (dictTryFind ctx.StructVars (key sv)).IsSome ->
+             let (tn, fmap) = optGet (dictTryFind ctx.StructVars (key sv))
+             let fields = optGet (structAbiOf ctx.LSt tn)
+             let items =
+                 fields |> List.map (fun (fn, off, vty, kind) ->
+                     let (sty, _) = optGet (storLTy kind)
+                     (off, sty, vty, false,
+                      LGet { Id = (match dictTryFind fmap fn with Some r -> r | None -> 0); RTy = vty }))
+             let br = freshTmp ctx
+             LDo ([ LSet (wReg br, lowPodBuild ctx tn items) ]
+                  @ (if gc then [ LCallVoidS ("$fppin", [ LGet (wReg br) ]) ] else []),
+                  LPrim (AddW, [ LGet (wReg br); LConstW HDR ]))
+         | _ ->
+             vecAdd ctx.LSt.Warnings ("wasm-linear: `fixed &` on an unsupported target in " + curFnDbg)
+             LDo ([ LEval (coreToLowE ctx tgt); LTrap ], lowInt 0))
+    // scope exit for `fixed &target`: unpin, and copy a bounced struct back
+    | EApp (EUnknown "$fixfree", [ tgt; pe ]) ->
+        (match tgt with
+         | EIndex (ek, arr, _) when (podArrOf ctx.LSt ek).IsSome ->
+             if gc then
+                 let ar = freshTmp ctx
+                 LDo ([ LSet (wReg ar, coreToLowE ctx arr)
+                        LEval (coreToLowE ctx pe)
+                        LCallVoidS ("$fppunpin", [ LGet (wReg ar) ]) ], lowInt 0)
+             else LDo ([ LEval (coreToLowE ctx pe) ], lowInt 0)
+         | (EVar (sv, _) | EVarI (sv, _, _)) when (dictTryFind ctx.StructVars (key sv)).IsSome ->
+             let (tn, fmap) = optGet (dictTryFind ctx.StructVars (key sv))
+             let fields = optGet (structAbiOf ctx.LSt tn)
+             let pr = freshTmp ctx
+             // the address points at the first FIELD; the object starts a
+             // header earlier
+             LDo ([ LSet (wReg pr, LPrim (SubW, [ coreToLowE ctx pe; LConstW HDR ])) ]
+                  @ (fields |> List.map (fun (fn, off, vty, kind) ->
+                        let (sty, _) = optGet (storLTy kind)
+                        LSet ({ Id = (match dictTryFind fmap fn with Some r -> r | None -> 0); RTy = vty },
+                              LLoad (sty, LGet (wReg pr), off))))
+                  @ (if gc then [ LCallVoidS ("$fppunpin", [ LGet (wReg pr) ]) ] else []), lowInt 0)
+         | _ -> LDo ([ LEval (coreToLowE ctx pe) ], lowInt 0))
     | EApp (EUnknown n, [ src ]) when n.StartsWith "$structcopy:" ->
         lowStructCopyE ctx (n.Substring 12) src
     | EUnknown n when n.StartsWith "$typename:" ->
