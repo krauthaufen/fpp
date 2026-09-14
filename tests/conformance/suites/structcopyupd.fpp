@@ -138,4 +138,42 @@ let gcopy2 () =
     string a.Gv + " " + string b.Gv
 eq "and at another instantiation" (gcopy2 ()) "2 7"
 
+// A STRUCT FIELD OF A RECORD IS MUTATED IN PLACE.
+//
+// The nested-chain READ summed the offsets and loaded from the object; the
+// WRITE had no such case, so it lowered the receiver `h.P` as a VALUE — and
+// reading a nested struct field COPIES its leaves into a fresh instance — so
+// the store went into that temporary and the object never changed. The reads
+// were right all along, which is what made it look like the write happened.
+[<Struct>]
+type QV = { mutable Qx : int; mutable Qy : int }
+type Holder = { mutable Hp : QV; Htag : int }
+
+let inplace () =
+    let h = { Hp = { Qx = 1; Qy = 2 }; Htag = 9 }
+    h.Hp.Qx <- 42
+    string h.Hp.Qx + " " + string h.Hp.Qy
+eq "a struct field mutates in place" (inplace ()) "42 2"
+
+let afterCopyUpdate () =
+    let h = { Hp = { Qx = 1; Qy = 2 }; Htag = 9 }
+    h.Hp.Qx <- 42
+    let h2 = { h with Htag = 10 }
+    h2.Hp.Qx <- 77
+    string h.Hp.Qx + " " + string h2.Hp.Qx
+eq "and the copy-update keeps them apart" (afterCopyUpdate ()) "42 77"
+
+// A STRUCT WITH A REFERENCE FIELD CANNOT RIDE REGISTERS AND IS STILL A STRUCT:
+// binding one COPIES it. It used to copy the pointer.
+[<Struct>]
+type SR = { mutable Sk : int; mutable Ss : string }
+
+let refFieldCopy () =
+    let arr : SR[] = Array.zeroCreate 2
+    arr.[1] <- { Sk = 5; Ss = "orig" }
+    let mutable w = arr.[1]
+    w.Ss <- "changed"
+    arr.[1].Ss + " " + w.Ss
+eq "a struct with a ref field copies on binding" (refFieldCopy ()) "orig changed"
+
 printfn "DONE tests=%d failures=%d" ntests failures

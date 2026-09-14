@@ -46,6 +46,10 @@ gates=()
 for g in "$here"/tooling/cback/*-gate.sh; do
   gates+=("$(basename "$g" .sh)|$g")
 done
+# the language gates PORTED off the C backend: same sources, same fsi-pinned
+# expectations, run through lowir on both collectors
+gates+=("gstruct-lowir-gate|$here/tooling/gstruct-lowir-gate.sh")
+gates+=("byref-lowir-gate|$here/tooling/byref-lowir-gate.sh")
 gates+=("hkt-gate|$here/tooling/hkt-gate.sh")
 gates+=("classconst-gate|$here/tooling/classconst-gate.sh")
 gates+=("typewitness-gate|$here/tooling/typewitness-gate.sh")

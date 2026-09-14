@@ -8631,6 +8631,27 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
              let vty = vecGet ctx.RegTys r
              LDo ([ LSet ({ Id = r; RTy = vty }, storUnbox kind (coreToLowE ctx value)) ], lowInt 0)
          | None -> err st ("wasm-linear: no field " + fname + " to set on a by-value struct"); lowInt 0)
+    // THE WRITE TWIN of the nested-chain READ below. `h.P.X <- v` where `P` is
+    // a struct field laid out INLINE is one store at the summed offset.
+    //
+    // Without it the receiver `h.P` was lowered as a VALUE — and reading a
+    // nested struct field COPIES its leaves into a fresh instance, which is
+    // what a struct read means — so the store went into that temporary and the
+    // object never changed. `h.P.X <- 42` then read back 1, and a copy-update
+    // of the holder aliased. The reads were right all along, which is what made
+    // it look like the write had happened.
+    | EFieldSet (EField (_, _, _) as tgt, fname, owner, v) when
+            (match podChain st (EField (tgt, fname, owner)) with
+             | Some (_, _, ty) -> (storLTy ty).IsSome
+             | None -> false) ->
+        let (b, off, kind) = optGet (podChain st (EField (tgt, fname, owner)))
+        let (sty, _) = optGet (storLTy kind)
+        let vty = storValTy sty
+        let fv = freshTmpT ctx vty
+        let rr = freshTmp ctx
+        LDo ([ LSet ({ Id = fv; RTy = vty }, storUnbox kind (coreToLowE ctx v))
+               LSet (wReg rr, coreToLowE ctx b)
+               LStore (sty, LGet (wReg rr), off, LGet { Id = fv; RTy = vty }) ], lowInt 0)
     | EFieldSet (r, fname, owner, v) when (podOf st owner).IsSome ->
         let (layout, _, _) = optGet (podOf st owner)
         let (off, kind) = optGet (dictTryFind layout fname)
@@ -11582,6 +11603,57 @@ and private lowVarStore (ctx : LowCtx) (k : string) : LExpr =
 // var the CELL itself (the heap box around the rhs — its pointer is what the
 // slot roots and reads dereference), else the rhs value. Mirrors lowLetBind's
 // cell-kind resolution.
+/// A STRUCT THE REGISTERS CANNOT HOLD IS STILL A STRUCT.
+///
+/// `structAbiOf` refuses a struct with a REFERENCE field — those cannot ride
+/// the by-value ABI, which passes leaves in registers. But refusing that ABI
+/// is not the same as being a reference type, and the binding then copied the
+/// POINTER: `let q = r` aliased for `{ Name : string; K : int }`, and mutating
+/// `r` afterwards changed `q`. Reading one out of an array aliased the element.
+/// F# copies, and so did the C backend — which is why only its gates saw this.
+///
+/// The copy is the one a nested-field read already performs: the leaves out
+/// into a fresh instance.
+and private structCopyTyOf (ctx : LowCtx) (sch : Scheme) (rhs : Expr) : string option =
+    let st = ctx.LSt
+    let isCopyable (n : string) =
+        n <> "" && (dictTryFind st.RecFieldTys n).IsSome && (structAbiOf st n).IsNone
+        && (podOf st n).IsSome
+    let ofTy (t : Type) = match prune t with TCon (_, _) -> typeConName (prune t) | _ -> ""
+    // the binder's own type first — but a `let` with no annotation carries the
+    // anonymous `?`, so the RIGHT-HAND SIDE has to name it: an array index
+    // carries its element type, and a variable has its recorded binder type.
+    let fromRhs () =
+        match rhs with
+        | EIndex (ek, _, _) -> ek
+        | EVar (sv, s2) | EVarI (sv, s2, _) ->
+            let a = ofTy s2.Body
+            if a <> "" then a
+            else (match dictTryFind st.BinderTys (key sv) with Some t -> ofTy t | None -> "")
+        | EField (_, fname, owner) ->
+            (match dictTryFind st.RecFieldTypes owner with
+             | Some fs -> (match fs |> List.tryPick (fun (n2, t2) -> if n2 = fname then Some t2 else None) with
+                           | Some t2 -> t2
+                           | None -> "")
+             | None -> "")
+        | _ -> ""
+    let a = ofTy sch.Body
+    if isCopyable a then Some a
+    else (let b = fromRhs () in if isCopyable b then Some b else None)
+
+/// the value a binder receives: a struct is COPIED, everything else is itself
+and private lowBindValue (ctx : LowCtx) (sch : Scheme) (rhs : Expr) : LExpr =
+    match structCopyTyOf ctx sch rhs with
+    | Some tn ->
+        let (layout, _, _) = optGet (podOf ctx.LSt tn)
+        let br = freshTmp ctx
+        let items =
+            podLayoutLeaves ctx.LSt layout |> List.map (fun (ioff, ity) ->
+                let (isty, vty, isRef) = podLeafTy ity
+                (ioff, isty, vty, isRef, LLoad (isty, LGet (wReg br), ioff)))
+        LDo ([ LSet (wReg br, coreToLowE ctx rhs) ], lowPodBuild ctx tn items)
+    | None -> coreToLowE ctx rhs
+
 and private lowSlotInit (ctx : LowCtx) (v : VarId) (sch : Scheme) (rhs : Expr) : LExpr =
     let k = key v
     if (dictTryFind ctx.LSt.CellVars k).IsSome then
@@ -11595,7 +11667,7 @@ and private lowSlotInit (ctx : LowCtx) (v : VarId) (sch : Scheme) (rhs : Expr) :
         match ck, (match prune sch.Body with TVar tv -> dictTryFind ctx.Witness tv.Id | _ -> None) with
         | RKGen, Some wreg when gc -> lowMkCellW ctx (LGet (wReg wreg)) (coreToLowE ctx rhs)
         | _ -> lowMkCell ctx ck (coreToLowE ctx rhs)
-    else coreToLowE ctx rhs
+    else lowBindValue ctx sch rhs
 
 // bind a local `let`: a monomorphic scalar rides unboxed in a typed local
 // (recorded in VarScalar, read/captured through a re-box), everything else a
@@ -11876,6 +11948,15 @@ and private lowLetBind (ctx : LowCtx) (v : VarId) (sch : Scheme) (rhs : Expr) : 
             (match rhs with
              | ERecord (rn, _) when (structAbiOf st rn).IsSome -> Some rn
              | _ -> None)
+    // A STRUCT THE REGISTERS CANNOT HOLD IS STILL A STRUCT. `structAbiOf`
+    // refuses a struct with a reference field — those cannot ride the by-value
+    // ABI — but refusing the ABI is not the same as being a reference, and the
+    // binding fell through to copying the POINTER. So `let q = r` aliased for
+    // `{ Name : string; K : int }`, and mutating `r` afterwards changed `q`.
+    // Same for reading one out of an array. F# copies; so does the C backend.
+    //
+    // The copy is the one the nested-field read already does: the leaves out
+    // into a fresh instance.
     match (if isCell then None else (match structTn with Some _ -> None | None -> scalarLTy sch.Body)) with
     | _ when not isCell && structTn.IsSome ->
         // a BY-VALUE struct local lives in field registers
