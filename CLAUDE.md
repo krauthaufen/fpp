@@ -2539,6 +2539,14 @@ pointer — ask `LayoutEnv.ByValue`), and "is a scalar value" is not "has an
 inline storage form" (`char` is a signed 4-byte value with no storage type, so
 a char field is a uniform word — `ScalarDesc.Stored`).
 
+`TypeInfo.primitiveOf` is the one table of what a PRIMITIVE NAME means, and it
+sits above Analysis so inference reads it too — `storLTy`, `scalarKindOf`,
+`cmpKindOfName`, `loadKindOf` and the printf checker are all readers. ALIASES
+ARE THE SAME TYPE: int/int32, float/double, float32/single. A new list of
+primitive names anywhere is a regression; add a FIELD to `ScalarDesc` instead.
+`Numeric` is the model — `bool` and `char` ride an int and are still not
+numbers, which is what `%d` needs to know and what its own list got wrong.
+
 `FPP_TICHECK=1` prints both comparisons — the derivation against the layout
 tables, and every named witness against its descriptor. `FPP_TIDUMP=1` dumps
 the table. When adding a fact, add a WORD to the record in TypeInfo.fs and

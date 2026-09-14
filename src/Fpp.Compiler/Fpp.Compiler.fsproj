@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <Compile Include="Prelude.fs" />
+    <Compile Include="TypeInfo.fs" />
     <EmbeddedResource Include="../../stdlib/prelude.fpp" LogicalName="prelude.fpp" />
     <Compile Include="Syntax/Tokens.fs" />
     <Compile Include="Syntax/Lexer.fs" />
@@ -30,7 +31,6 @@
     <Compile Include="Backend/WasmBinary.fs" />
     <Compile Include="Backend/StrLit.fs" />
     <Compile Include="Backend/EmitBin.fs" />
-    <Compile Include="Backend/TypeInfo.fs" />
     <Compile Include="Backend/WasmLin.fs" />
     <Compile Include="Backend/CEmit.fs" />
     <Compile Include="Query.fs" />

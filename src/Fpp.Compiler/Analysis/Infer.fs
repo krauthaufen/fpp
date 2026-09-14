@@ -1,5 +1,6 @@
 module Fpp.Analysis.Infer
 
+open Fpp
 open Fpp.Prelude
 open Fpp.Syntax
 open Fpp.Analysis
@@ -9909,13 +9910,17 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     // parameter of the enclosing binding, decided per instantiation.
     for off, c, ty in vecToList numHoleSites do
         match prune ty with
+        // WHAT A PRIMITIVE IS comes from the one table, not from a list kept
+        // here. The list had never been told the spellings the rest of the
+        // compiler knows, so `%d` rejected `int32` and `unativeint` and `%f`
+        // rejected `double` — all three of which F# accepts, because they are
+        // the same types under different names. `bool` and `char` ride an int
+        // and are still not numbers, which is what `Numeric` says.
         | TCon (tn, _) when
-              (if c = 'f' || c = 'e' || c = 'E' || c = 'g' || c = 'G' then
-                  not (List.contains tn [ "float"; "float32"; "float16" ])
-               else
-                  not (List.contains tn
-                          [ "int"; "int64"; "uint32"; "uint64"; "int16"
-                            "uint16"; "byte"; "sbyte"; "nativeint" ])) ->
+              (let wantsFloat = (c = 'f' || c = 'e' || c = 'E' || c = 'g' || c = 'G')
+               match TypeInfo.primitiveOf tn with
+               | Some s -> if wantsFloat then not s.Float else not (s.Numeric && not s.Float)
+               | None -> true) ->
             vecAdd diags
                 (off,
                  "%" + string c + " expects "

@@ -18,6 +18,7 @@ module Fpp.Backend.WasmLin
 // a real collector drops into later. Anything outside the slice is
 // reported, not silently mis-emitted.
 
+open Fpp
 open Fpp.Prelude
 open Fpp.Analysis.Types
 open Fpp.Core.Ir
@@ -652,17 +653,7 @@ let private boxedScalarName (n : string) : bool =
 /// `box true :?> int` handed back 1 where F# throws, and `1 :> obj` compared
 /// EQUAL to `true :> obj`. 0 means "not one of these".
 let private scalarKindOf (n : string) : int =
-    match n with
-    | "int" | "int32" -> 1
-    | "bool" -> 2
-    | "char" -> 3
-    | "byte" -> 4
-    | "sbyte" -> 5
-    | "int16" -> 6
-    | "uint16" -> 7
-    | "uint32" -> 8
-    | "nativeint" | "unativeint" -> 9
-    | _ -> 0
+    match TypeInfo.primitiveOf n with Some s -> s.BoxKind | None -> 0
 
 let private rawScalarName (n : string) : bool =
     match n with
@@ -5010,17 +5001,21 @@ let private lReg (id : int) : LReg = { Id = id; RTy = I64 }
 // raw scalar prefix (records) / a FK_SCALAR_ARRAY (arrays), which the collector
 // skips. float32 stores its 4-byte f32 bits in an i32 slot.
 let private storLTy (k : string) : (LTy * int) option =
-    match k with
-    | "float" | "double" -> Some (F64, 8)
-    | "int64" | "uint64" -> Some (I64, 8)
-    // a real f32, not the four bits of one: loading through i32 forces every
-    // element through a general register and back into an FP one, where
-    // `f32.load` lands it there directly (13% on the vertex benchmark)
-    | "float32" | "single" -> Some (F32, 4)
-    | "int" | "int32" | "uint32" | "nativeint" | "unativeint" | "bool" -> Some (W, 4)
-    | "int16" | "uint16" -> Some (I16, 2)
-    | "byte" | "sbyte" -> Some (I8, 1)
-    | _ -> if (dictTryFind enumTypeSet k).IsSome then Some (W, 4) else None
+    // DERIVED from the one primitive table, not a second list of names: the
+    // machine type follows from the width and the floatness, and a type with
+    // no inline storage form (char, float16) has none here either. An ENUM
+    // rides an int.
+    match TypeInfo.primitiveOf k with
+    | Some s when s.Stored ->
+        let lt =
+            if s.Float then (if s.Bytes = 8 then F64 else F32)
+            elif s.Bytes = 8 then I64
+            elif s.Bytes = 2 then I16
+            elif s.Bytes = 1 then I8
+            else W
+        Some (lt, s.Bytes)
+    | Some _ -> None
+    | None -> if (dictTryFind enumTypeSet k).IsSome then Some (W, 4) else None
 // the machine type a pre-store element value rides in before it hits its slot:
 // f64/i64 stay wide; a packed narrow int or f32-bits is just an i32 word.
 let private storValTy (sty : LTy) : LTy = match sty with F64 -> F64 | I64 -> I64 | F32 -> F32 | _ -> W
@@ -5187,30 +5182,18 @@ let private zeroOfTy (ty : LTy) : LExpr =
     | _ -> LConstW 0
 
 /// the descriptor code for a field of this declared type. 0 is a REFERENCE
-/// what a PRIMITIVE name is, as facts rather than as a verdict. Every question
-/// about a scalar — its width, how it orders, what a box of it is — is answered
-/// from here, so there is one place where a name decides anything.
-///
-/// `char` is here even though it has no inline STORAGE type: it is a signed
-/// 4-byte value, and leaving it out made the descriptor call it opaque while
-/// the witness beside it correctly said "raw word, ordered as an int".
+/// what a NAME is, as facts rather than as a verdict: the language's primitive
+/// table, plus the one thing only the backend knows — that this name is an
+/// ENUM, which rides an int and still compares structurally.
 let private scalarDescOf (n : string) : TypeInfo.ScalarDesc option =
-    let isEnum = (dictTryFind enumTypeSet n).IsSome
-    // UNSIGNED is a closed list, not a name prefix. A `u`-prefixed rule also
-    // caught any ENUM whose name starts with one, which would have loaded and
-    // ordered it as a u32.
-    let unsigned = (n = "uint32" || n = "unativeint" || n = "byte" || n = "uint16" || n = "uint64")
-    match storLTy n with
-    | None -> if n = "char" then Some { TypeInfo.Bytes = 4; TypeInfo.Signed = true
-                                        TypeInfo.Float = false; TypeInfo.BoxKind = scalarKindOf n
-                                        TypeInfo.Enum = false; TypeInfo.Stored = false }
-              else None
-    | Some (lt, _) ->
-        let bytes = match lt with F64 | I64 -> 8 | I16 -> 2 | I8 -> 1 | _ -> 4
-        let isFloat = (n = "float" || n = "double" || n = "float32" || n = "single" || n = "float16")
-        Some { TypeInfo.Bytes = bytes; TypeInfo.Signed = not unsigned
-               TypeInfo.Float = isFloat; TypeInfo.BoxKind = scalarKindOf n
-               TypeInfo.Enum = isEnum; TypeInfo.Stored = true }
+    match TypeInfo.primitiveOf n with
+    | Some s -> Some s
+    | None ->
+        if (dictTryFind enumTypeSet n).IsSome then
+            Some { TypeInfo.Bytes = 4; TypeInfo.Signed = true; TypeInfo.Float = false
+                   TypeInfo.BoxKind = 0; TypeInfo.Enum = true; TypeInfo.Stored = true
+                   TypeInfo.Numeric = true }
+        else None
 
 /// (the walkers recurse); everything else names a width and a signedness, so
 /// an inline slot is compared, tested and hashed as the value it holds rather

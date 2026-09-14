@@ -1,4 +1,4 @@
-namespace Fpp.Backend
+namespace Fpp
 
 /// ONE runtime answer to "what type is this?".
 ///
@@ -233,7 +233,47 @@ module TypeInfo =
           /// uniform word. The two questions look like one and are not — a
           /// walker that loaded it as a raw i32 would compare a tagged word
           /// as a number.
-          Stored : bool }
+          Stored : bool
+          /// is it ARITHMETIC? `bool` and `char` ride an int and are not
+          /// numbers — `%d` takes neither, and F# agrees.
+          Numeric : bool }
+
+    /// THE PRIMITIVE TYPES, by the names the language spells them with.
+    ///
+    /// One table, read by everything that needs to know what a primitive is —
+    /// the printf checker in inference as much as the backend's storage,
+    /// ordering and boxing decisions. It replaces a handful of hand-written
+    /// name lists that had drifted apart: `%d` rejected `int32` and
+    /// `unativeint` and `%f` rejected `double`, all three of which F# accepts,
+    /// because the list in the format checker had never been told the
+    /// spellings the rest of the compiler knows.
+    ///
+    /// ALIASES ARE THE SAME TYPE, not near-misses: int/int32, float/double,
+    /// float32/single, and the native-width pair.
+    let primitiveOf (n : string) : ScalarDesc option =
+        let mk bytes signed isFloat numeric stored boxKind =
+            Some { Bytes = bytes; Signed = signed; Float = isFloat; BoxKind = boxKind
+                   Enum = false; Stored = stored; Numeric = numeric }
+        match n with
+        | "int" | "int32" -> mk 4 true false true true 1
+        | "uint32" -> mk 4 false false true true 8
+        | "nativeint" -> mk 4 true false true true 9
+        | "unativeint" -> mk 4 false false true true 9
+        | "int16" -> mk 2 true false true true 6
+        | "uint16" -> mk 2 false false true true 7
+        | "sbyte" -> mk 1 true false true true 5
+        | "byte" -> mk 1 false false true true 4
+        | "int64" -> mk 8 true false true true 0
+        | "uint64" -> mk 8 false false true true 0
+        | "float" | "double" -> mk 8 true true true true 0
+        | "float32" | "single" -> mk 4 true true true true 0
+        // half floats have no inline storage form
+        | "float16" -> mk 2 true true true false 0
+        | "bool" -> mk 4 true false false true 2
+        // a signed 4-byte VALUE with no inline storage form: a char field of a
+        // record is a uniform word, not a raw i32
+        | "char" -> mk 4 true false false false 3
+        | _ -> None
 
     /// THE ordering class — what `compare` must do with a value of this type.
     /// COMPUTED from what the scalar is rather than listed per name, and the

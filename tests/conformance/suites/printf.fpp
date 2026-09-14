@@ -77,4 +77,15 @@ test "p2" (fo 15 = "17")
 let fd = sprintf "%d-%d"
 test "p3" (fd 1 2 = "1-2")
 
+// A HOLE TAKES THE TYPE, NOT ONE SPELLING OF IT. `int32` IS `int` and
+// `double` IS `float`; the format checker kept its own list of names and had
+// never been told the aliases the rest of the compiler knows, so it rejected
+// programs F# accepts.
+let i32 : int32 = 3
+let dbl : double = 1.5
+let sgl : single = 2.5f
+test "alias int32" (sprintf "%d" i32 = "3")
+test "alias double" (sprintf "%f" dbl = "1.500000")
+test "alias single" (sprintf "%f" sgl = "2.500000")
+
 printfn "DONE tests=%d failures=%d" ntests failures
