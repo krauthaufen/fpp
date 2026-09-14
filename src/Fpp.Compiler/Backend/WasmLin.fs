@@ -6372,6 +6372,15 @@ let private witnessPtr (st : St) (t : Type) : LExpr =
 /// that carries no scheme of its own falls back to (see `witFromArgs`).
 let private defSchemeOf = dictNew<string, Scheme> ()
 let mutable private witUniformCount = 0
+/// why a shape ends up SCANNED rather than precisely mapped, counted per
+/// cause so the work to remove the scan can be aimed
+let mutable private tagWhyUnresolvedGen = 0
+let mutable private tagWhyTooManyGen = 0
+let mutable private tagWhyNotConcrete = 0
+let mutable private tagWhyGenGuard = 0
+/// class id -> the name that declared it, for reading a type's own field list
+/// back at a construction site
+let mutable private classNameOfCid : Dict<int, string> = dictNew ()
 /// every witness ARGUMENT a call site emits, resolved or not — the denominator
 /// the fallback count only means something against
 let mutable private witArgCount = 0
@@ -11032,11 +11041,47 @@ and private lowGenericCons (ctx : LowCtx) (refMask : LExpr) (hExpr : LExpr) (tEx
 // kind is statically known). A fully-concrete shape registers FK_STRUCT with a
 // ref-map: raw scalar slots are stored inline and NEVER pushed to the shadow
 // stack, so an unboxed int in a tuple/union is invisible to the collector.
-and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) (refKinds : RefKind list option) (genWits : (int * LExpr) list) : LExpr =
+and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) (refKinds0 : RefKind list option) (genWits : (int * LExpr) list) : LExpr =
     let n = List.length slots
     let b = freshTmp ctx
     let st = ctx.LSt
     let witOf i = genWits |> List.tryPick (fun (j, w) -> if j = i then Some w else None)
+    // THE DECLARED TYPE ANSWERS FOR ITS OWN SLOTS. A slot's ref-ness was taken
+    // from the EXPRESSION stored into it, and an expression whose type the
+    // backend could not read classified RKGen — which puts the whole object on
+    // the scanned form. But the field's DECLARED type already says what lives
+    // there, for every field that is not a bare type variable, and that is a
+    // fact about the type rather than about one construction site.
+    //
+    // This is what a precise collector needs: a scanned shape is one the
+    // compiler could not describe, and most of them could be described all
+    // along.
+    let refKinds =
+        match refKinds0 with
+        | None -> None
+        | Some ks when List.length ks <> n -> Some ks
+        | Some ks ->
+            if not (List.exists (fun k -> k = RKGen) ks) then Some ks
+            else
+                let declared =
+                    match dictTryFind classNameOfCid cid with
+                    | Some nm ->
+                        (match dictTryFind st.RecFieldTypes nm with
+                         | Some fs -> fs |> List.map (fun (_, ty) -> ty)
+                         | None -> [])
+                    | None -> []
+                // the payload may carry a leading TAG word (a union case), so
+                // the declared fields line up with the LAST `List.length
+                // declared` slots
+                let off = n - List.length declared
+                Some (ks |> List.mapi (fun i k ->
+                    if k <> RKGen || i < off then k
+                    else
+                        match List.tryItem (i - off) declared with
+                        | Some ty when ty <> "" && not (ty.StartsWith "'") && not (ty.StartsWith "#")
+                                       && not (ty.StartsWith "?") ->
+                            if rawReprName ty then RKRaw else RKRef
+                        | _ -> k))
     // generic slots that a witness resolves at runtime (RKGen with a witness in
     // scope); an RKGen slot with NO witness leaves the whole object on the safe
     // tagged form (its scalars must be tagged, the pre-raw-int fallback)
@@ -11119,6 +11164,7 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         // conservative collector, so a raw scalar in an unresolved slot is safe.
         // Building it PRECISE with a default `ref` witness scanned that raw
         // scalar and the collector chased it (int-valued maps trapped at scale).
+        (if g > 6 then tagWhyTooManyGen <- tagWhyTooManyGen + 1 else tagWhyGenGuard <- tagWhyGenGuard + 1)
         let taggedTid = gcTid st ("s:" + string cid + ":" + string n + ":" + string raw) (HDR + 4 * n) FK_TAGGED (1 + raw)
         (if cid >= CID_FIRST_USER || cid = CID_LIST then vecAdd st.TidCid (taggedTid, cid))
         let anyUnknownExpr =
@@ -11204,7 +11250,21 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
             if concrete then
                 let refOffs = [ 0 .. n - 1 ] |> List.filter isRefSlot |> List.map (fun i -> HDR + 4 * i)
                 gcTidRef st sk (HDR + 4 * n) refOffs
-            else gcTid st sk (HDR + 4 * n) FK_TAGGED (1 + raw)
+            else
+                (if List.isEmpty genIdx then tagWhyNotConcrete <- tagWhyNotConcrete + 1
+                 else tagWhyUnresolvedGen <- tagWhyUnresolvedGen + 1)
+                (if System.Environment.GetEnvironmentVariable "FPP_SCANWHY" = "1" then
+                    let what =
+                        if cid = CID_TUPLE then "tuple"
+                        elif cid = CID_LIST then "list"
+                        elif cid < CID_FIRST_USER then "builtin:" + string cid
+                        else (match dictTryFind classNameOfCid cid with Some nm -> nm | None -> "cid:" + string cid)
+                    let kinds =
+                        match refKinds with
+                        | Some ks -> ks |> List.map (fun k -> match k with RKRef -> "r" | RKRaw -> "s" | RKGen -> "g") |> String.concat ""
+                        | None -> "-"
+                    eprintfn "SCANWHY %s n=%d kinds=%s in %s" what n kinds curFnDbg)
+                gcTid st sk (HDR + 4 * n) FK_TAGGED (1 + raw)
         // built-in cids skip the tid->cid table, EXCEPT CID_LIST: $isBuiltinSeq
         // recovers a cons cell's class-id from it, so every FK_STRUCT cons variant
         // must map back to CID_LIST.
@@ -12590,7 +12650,12 @@ and private divGuarded (ctx : LowCtx) (isLong : bool) (op : LOp) (ta : LExpr) (t
 and private lowFailure (ctx : LowCtx) (msg : LExpr) : LExpr =
     ctx.LSt.UsesExn <- true
     match dictTryFind ctx.LSt.UnionTag "Failure" with
-    | Some tag -> lowObj ctx (cidCase ctx.LSt "Failure") 1 [ LConstW tag; msg ]
+    // THE SHAPE IS KNOWN: a raw tag word and a string. Built through the
+    // kind-less entry it was the single biggest source of SCANNED objects in
+    // the compiler — 246 of its 311 scanned construction sites — because a
+    // shape with no ref-kinds falls to the tagged form, which the collector
+    // walks word by word instead of following a map.
+    | Some tag -> lowObjR ctx (cidCase ctx.LSt "Failure") 1 [ LConstW tag; msg ] (Some [ RKRaw; RKRef ]) []
     | None -> msg
 
 // a RAW i32 (0/1): is `v` a heap object whose class-id header is one of those
@@ -15657,6 +15722,9 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     // mismatch here would hand an impl a witness meant for another position —
     // silently, since every witness is one word — so the rule is agreement or
     // nothing.
+    classNameOfCid <- dictNew ()
+    for nm, c in dictPairs st.ClassId do
+        if (dictTryFind classNameOfCid c).IsNone then dictSet classNameOfCid c nm
     if gc then
         let methodQuant = dictNew<string, Var list> ()
         let methodQuantIdx = dictNew<string, int list> ()
@@ -16894,6 +16962,36 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 mem rf "i32.store"
         if System.Environment.GetEnvironmentVariable "FPP_TIDUMP" = "1" then
             eprintfn "TIDUMP %d tids mapped, %d descriptor words" (List.length tiPairs) (List.length tiData)
+            // HOW MUCH IS STILL SCANNED BY TAG? FK_STRUCT carries an explicit
+            // ref map; FK_TAGGED means "walk the payload and follow the even
+            // words", which is what a shape gets when a slot's ref-ness could
+            // not be resolved.
+            (let mutable nStruct = 0
+             let mutable nTagged = 0
+             let mutable nArr = 0
+             let mutable taggedWords = 0
+             for _t, size, kind, _start in vecToList st.TidRegs do
+                 if kind = FK_STRUCT then nStruct <- nStruct + 1
+                 elif kind = FK_TAGGED then (nTagged <- nTagged + 1; taggedWords <- taggedWords + size / 4)
+                 else nArr <- nArr + 1
+             eprintfn "TIDUMP shapes: %d precise (FK_STRUCT), %d scan-by-tag (FK_TAGGED, %d payload words), %d arrays"
+                 nStruct nTagged taggedWords nArr
+             // ...and WHY each tagged shape is tagged. A key with a ref-PATTERN
+             // tail names a shape whose every slot was resolved; a bare
+             // `s:cid:n:raw` is the fallback, where a slot's ref-ness was not.
+             let tidKind = dictNew<int, int> ()
+             for t, _size, kind, _start in vecToList st.TidRegs do dictSet tidKind t kind
+             let mutable suffixish = 0
+             let mutable unresolved = 0
+             for k, t in dictPairs st.Tids do
+                 if (match dictTryFind tidKind t with Some kk -> kk = FK_TAGGED | None -> false) then
+                     let fields = k.Split ':' |> Array.toList
+                     if k.StartsWith "s:" && List.length fields = 4 then unresolved <- unresolved + 1
+                     else suffixish <- suffixish + 1
+             eprintfn "TIDUMP   of the tagged: %d are a resolved shape (no refs, or a ref SUFFIX), %d are UNRESOLVED slots"
+                 suffixish unresolved
+             eprintfn "TIDUMP   scan SITES by cause: %d unresolved-generic, %d not-concrete, %d >6 generic slots, %d runtime-unknown guard"
+                 tagWhyUnresolvedGen tagWhyNotConcrete tagWhyTooManyGen tagWhyGenGuard)
             eprintfn "TIDUMP vtable matrix = %d cids x %d slots = %d words" nCid st.NSlots (nCid * st.NSlots)
             (let seen = dictNew<string, int> ()
              for c in 0 .. nCid - 1 do
