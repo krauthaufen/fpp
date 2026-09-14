@@ -67,6 +67,29 @@ follow it as a pointer. With `FPP_CELLDBG=1` the tid names its builder
 a generic class whose cell shape is picked from the witness for `'Key`. At
 runtime that witness said "pointer" for a raw int.
 
+THE DIAGNOSIS, chased to the boundary:
+
+* the cell is created in the CANONICAL `Node` constructor, witness-kinded and
+  SCANNED — correct, because canonical slots hold uniform words;
+* a STAMPED CLONE (`$g1319282514`, whose offset is in the 800M stamp zone)
+  assigns a statically RAW value into that same cell (`FPP_CELLCHK=1` names
+  it).
+
+Both halves are locally right. Canonical code stores tagged-or-pointer;
+stamped code stores raw; the OBJECT IS SHARED between them, and a cell's shape
+can only satisfy one of the two. Tagging at the write would break the stamped
+code's reads. The fix is that a stamped clone must not share a cell whose
+shape was decided by canonical code — which is the same sentence as "an int
+should never ride unspecialised generic code", seen from the other end.
+
+Three fixes were tried against it and MEASURED not to be it, which is worth
+recording so they are not tried again: stamping every scalar (not it), turning
+int-stamping off (not it), and reconciling the layout-based witness ref-mask
+with the name-based one (a real inconsistency — `layByName` calls an enum a
+pointer — but `WITRAWMASK` counts ZERO occurrences in the corpus, so it is
+theoretical and was left as a counter rather than an unproven change to the GC
+ABI).
+
 TWO THINGS MADE IT INVISIBLE:
 
 * **the adaptive gate runs at a 128 MB heap, where the suite never collects.**

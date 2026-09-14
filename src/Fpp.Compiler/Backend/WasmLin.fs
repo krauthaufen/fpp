@@ -6343,9 +6343,27 @@ let private witnessPtrRM (st : St) (size : int) (align : int) (refMask : int) : 
     witnessPtrRMK st size align refMask (if refMask = 0 then 0 else 5)
 
 // a concrete type's witness from its layout.
+/// how often the LAYOUT-based witness calls a raw representation a pointer,
+/// where the NAME-based one calls it raw (see witnessPtr)
+let mutable private witRawMaskDisagree = 0
+
 let private witnessPtr (st : St) (t : Type) : LExpr =
     let l = layoutOf st t
     let kind = match prune t with TCon (n, _) -> cmpKindOfName n | _ -> (if int l.RefMask = 0 then 0 else 5)
+    // TWO DERIVATIONS OF ONE FACT, counted rather than reconciled. This path
+    // takes the ref-mask from the LAYOUT, and `layByName` answers "one
+    // pointer" for any name that is neither a primitive nor a struct record —
+    // an ENUM among them, whose value is a raw int. The name-based path
+    // (`witnessArgOfName`) asks `rawReprName` and answers raw. A witness that
+    // calls a raw word a pointer is how a scanned slot comes to hold one.
+    //
+    // COUNTED AND NOT CHANGED: no program in the corpus reaches it, so there is
+    // no failing case to justify the change — and an unproven fix to the GC ABI
+    // is how this class of bug arrives in the first place.
+    (match prune t with
+     | TCon (n, _) when rawReprName (layStripGen n) && int l.RefMask <> 0 ->
+         witRawMaskDisagree <- witRawMaskDisagree + 1
+     | _ -> ())
     witnessPtrRMKT st l.Size l.Align (int l.RefMask) kind (match prune t with TCon (n, _) -> n | _ -> "")
 
 // the witness a call must pass for one type-arg NAME (from EVarI.inst):
@@ -10923,6 +10941,18 @@ and private coreToLowS (ctx : LowCtx) (e : Expr) : LStmt list =
         let (tn, _) = optGet (dictTryFind ctx.StructVars (key v))
         lowStructBind ctx (key v) tn rhs
     | EAssign (v, rhs) when (dictTryFind ctx.LSt.CellVars (key v)).IsSome ->
+        // A SCANNED CELL ASSIGNED A RAW SCALAR is the same crash as a
+        // mis-created one, arriving later: the cell's kind was fixed when it
+        // was built, and nothing checks what is stored into it afterwards.
+        (if System.Environment.GetEnvironmentVariable "FPP_CELLCHK" = "1" then
+            match dictTryFind ctx.LSt.CellKind (key v), refKindOfExpr rhs with
+            | Some RKRef, RKRaw ->
+                eprintfn "CELLASSIGN in %s: cell is SCANNED, assigned a RAW %s"
+                    curFnDbg (rawScalarNameOfExpr rhs)
+            | Some RKGen, RKRaw ->
+                eprintfn "CELLASSIGN in %s: cell is WITNESS-KINDED, assigned a RAW %s"
+                    curFnDbg (rawScalarNameOfExpr rhs)
+            | _ -> ())
         // a captured mutable: store into its cell (shared with the closure).
         // The VALUE is evaluated first — it can allocate and move the cell —
         // and the cell pointer is read after (a Slotted read sees the GC-updated
@@ -12356,7 +12386,13 @@ and private lowMkCellW (ctx : LowCtx) (witExpr : LExpr) (v : LExpr) : LExpr =
         [ LSet (wReg b, lowAllocSized ctx tidS (HDR + 4))
           LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ]
     let refBuild =
-        gcPushStmts (LGet (wReg t))
+        // FPP_CONSCHECK=1: the witness said this cell holds a POINTER. If the
+        // value is an even word that is not a live object, it is a raw scalar
+        // and the cell is about to become the crash the collector reports much
+        // later and elsewhere. Trap HERE, with the creating function in the
+        // backtrace.
+        chkStoreStmts t
+        @ gcPushStmts (LGet (wReg t))
         @ [ LSet (wReg b, lowAllocSized ctx tidT (HDR + 4)) ]
         @ gcPopInto (LGet (wReg b)) HDR
     LDo ([ LSet (wReg t, v); LSet (wReg wr, witExpr)
@@ -17284,6 +17320,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         for k, v in (dictPairs witScan |> List.sortBy (fun (_, v) -> 0 - v)) do eprintfn "WITSCANFN %d %s" v k)
     (if System.Environment.GetEnvironmentVariable "FPP_WITSCAN" = "1" then
         eprintfn "WITUNKNOWN emitted = 0 (uniform fallbacks = %d of %d witness arguments)" witUniformCount witArgCount
+        eprintfn "WITRAWMASK %d witnesses call a RAW representation a pointer" witRawMaskDisagree
         let ws = vecToList st.TiReqData
         let known = ws |> List.filter (fun (_, _, _, _, _, t) -> t <> 0) |> List.length
         eprintfn "WITTYPES %d witnesses, %d carry a type id, %d do not" (List.length ws) known (List.length ws - known))
