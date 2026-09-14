@@ -161,7 +161,15 @@ module TypeInfo =
     let TIW_LOADKIND = 15
     /// 1 when `Fields` describes an INLINE layout a walker may read directly
     let TIW_INLINE = 16
-    let TI_WORDS = 17
+    /// the class' METHOD ROW — `NSlots` words, one per dispatch slot. The
+    /// vtable hangs off the type, which is what "a class carries a pointer to
+    /// its TypeInfo and the TypeInfo carries the vtable" means; it replaces a
+    /// `cid * NSlots + slot` matrix indexed by a class id. Rows are shared by
+    /// content — 442 classes of the self-hosting compiler have 90 distinct
+    /// rows — and a type with no row points at a zero one, so a dispatch on it
+    /// reads 0 exactly as an empty matrix row did.
+    let TIW_VTABLE = 17
+    let TI_WORDS = 18
 
     /// the witness ABI's ref-mask, derived from the kind rather than listed:
     /// a scalar rides a raw word, anything heap-shaped is a pointer, and a

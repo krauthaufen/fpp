@@ -99,16 +99,25 @@ uint32_t fpprt_env_byte(uint32_t i) {
 static uint32_t g_ti_of_tid[FPPRT_WASM_NTIDS];
 uint32_t fpprt_wasm_tiidx_base(void) { return (uint32_t)(uintptr_t)g_ti_of_tid; }
 
-/* THE TYPE DESCRIPTORS themselves: a flat pool of words, one record per type,
- * written by the mutator at startup and never again. STATIC rather than a
- * collected array: a descriptor is identified by its ADDRESS, threaded into
- * generic code as the value witness for a type parameter and stored inside
- * other descriptors, and an address only stays valid if the thing never moves.
- * It is also metadata, not data — the collector has no business tracing it.
- * The whole self-hosting compiler needs ~12k words. */
-#define FPPRT_WASM_NTYPEINFO 262144
-static uint32_t g_typeinfo[FPPRT_WASM_NTYPEINFO];
-uint32_t fpprt_wasm_typeinfo_base(void) { return (uint32_t)(uintptr_t)g_typeinfo; }
+/* THE TYPE DESCRIPTORS themselves: a flat pool of words, one record per type
+ * plus the classes' method rows, written by the mutator at startup and never
+ * again. Not the collected heap: a descriptor is identified by its ADDRESS,
+ * threaded into generic code as the value witness for a type parameter and
+ * stored inside other descriptors, and an address only stays valid if the
+ * thing never moves. It is also metadata, not data — the collector has no
+ * business tracing it.
+ *
+ * ALLOCATED, not a fixed array. It was a static array of a size picked from
+ * the self-hosting compiler's ~44k words, and the adaptive port promptly
+ * needed 1.1M: the method rows are dense (one word per dispatch slot, and the
+ * slot count grows with the program's interface methods), so no constant is
+ * the right one. The mutator knows the exact size at compile time and asks
+ * for it. */
+static uint32_t *g_typeinfo;
+uint32_t fpprt_wasm_typeinfo_alloc(uint32_t nwords) {
+  g_typeinfo = (uint32_t *)calloc(nwords ? nwords : 1u, sizeof(uint32_t));
+  return (uint32_t)(uintptr_t)g_typeinfo;
+}
 
 /* ref-offset maps for FK_STRUCT shapes: a flat pool of uint32 byte-offsets. A
  * shape registered as FK_STRUCT points its `refoffs` at a slice here; the

@@ -263,6 +263,31 @@ Deriving by-valueness from the pod layout made every such record claim a
 44-byte value form; the derivation now asks the compiler's own
 `layInlineFields`, through a `ByValue` member on the layout environment.
 
+## The vtable hangs off the type (2026-09-14)
+
+`vtRows[cid * NSlots + slot]` is gone under GC. A class' method row is now a
+word in its descriptor, which is the target model's "a class carries a pointer
+to its TypeInfo and the TypeInfo carries the vtable" — and it takes a load out
+of every dispatch, because the matrix had to be indexed by a class id that
+itself came out of the descriptor.
+
+Measured on the self-hosting compiler: 442 classes x 350 slots = 154,700 words
+of collected heap, holding **1,134 nonzero entries** and **90 distinct rows**.
+Rows are therefore shared by content, and a type with no row points at a zero
+one so a dispatch on it still reads 0.
+
+THE POOL CANNOT BE A FIXED ARRAY, and finding that out cost a gate: sized at
+524,288 words — twelve times what the self-host needs — the adaptive port
+asked for 1,121,120. Method rows are dense, one word per dispatch slot, and
+the slot count grows with the program's interface methods, so no constant is
+right. The mutator knows the exact size at compile time and the runtime
+allocates it. (The loud compile error is what turned a silent stomp into a
+five-minute diagnosis; it was written for exactly this.)
+
+A dense row per class is still the wrong shape long-term — 1.1M words is 4.4MB
+for the adaptive port, the same as the matrix it replaced. Compacting slots
+per class is a separate optimisation, not a correctness matter.
+
 ## The splice asked the wrong question (2026-09-14)
 
 Deriving a type's leaves, a field was spliced inline whenever its type HAD A

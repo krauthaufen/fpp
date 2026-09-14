@@ -448,10 +448,6 @@ let private CB_SLOTS = 262144
 /// entries in fpprt's static tid->descriptor table. MUST equal
 /// FPPRT_WASM_NTIDS in runtime/fpprt-wasm-shim.c.
 let private FPPRT_WASM_NTIDS = 65536
-/// words in fpprt's static TYPE DESCRIPTOR pool. MUST equal
-/// FPPRT_WASM_NTYPEINFO in runtime/fpprt-wasm-shim.c. The self-hosting
-/// compiler — every type it and its prelude declare — needs ~10k.
-let private FPPRT_WASM_NTYPEINFO = 262144
 
 // GC: the fpprt type-ids for a heap STRING (SCALAR_ARRAY, 2 bytes/unit) and a
 // raw SCALAR byte buffer, resolved by the driver before the runtime string and
@@ -559,7 +555,7 @@ let private importFpprt (m : Mod) : unit =
     importFn m "fpprt" "fpprt_wasm_sstack_top" "$ssptop" [] [ "i32" ]
     importFn m "fpprt" "fpprt_wasm_sstack_base" "$sspbase" [] [ "i32" ]
     importFn m "fpprt" "fpprt_wasm_tiidx_base" "$tiidxbase" [] [ "i32" ]
-    importFn m "fpprt" "fpprt_wasm_typeinfo_base" "$tibase" [] [ "i32" ]
+    importFn m "fpprt" "fpprt_wasm_typeinfo_alloc" "$tialloc" [ "i32" ] [ "i32" ]
     importFn m "fpprt" "fpprt_wasm_refoffs_base" "$refoffsbase" [] [ "i32" ]
     importFn m "fpprt" "fpprt_tid_scans" "$tidscans" [ "i32"; "i32" ] [ "i32" ]
     // deterministic cleanup: watch an object, drain its tag once dead,
@@ -1802,6 +1798,27 @@ let private emitCidOfHdr (f : Fn) : unit =
     gg f "$tiidx"; ins f "i32.add"; mem f "i32.load"
     memOff f "i32.load" (4 * TypeInfo.TIW_CID)
 
+/// the vtable ROW ENTRY for `slot`, from an object's HEADER word in local
+/// `hdrLocal` (0 = the class declares nothing for that slot).
+///
+/// Under GC the row hangs off the type's DESCRIPTOR — a class carries a
+/// pointer to its type and the type carries its methods. That replaces a
+/// `cid * NSlots + slot` matrix: the matrix was 442 x 350 words of heap for
+/// 1134 nonzero entries, and indexing it cost a class-id read the descriptor
+/// makes unnecessary. STANDALONE has no descriptors and keeps the matrix, in
+/// its own data segment.
+let private emitVtSlot (f : Fn) (hdrLocal : string) (slot : int) : unit =
+    if gc then
+        lg f hdrLocal; ic f 1; ins f "i32.shr_u"; ic f 2; ins f "i32.shl"
+        gg f "$tiidx"; ins f "i32.add"; mem f "i32.load"
+        memOff f "i32.load" (4 * TypeInfo.TIW_VTABLE)
+        memOff f "i32.load" (4 * slot)
+    else
+        ic f vtBaseConst
+        lg f hdrLocal
+        ic f vtNSlots; ins f "i32.mul"; ic f slot; ins f "i32.add"; ic f 4; ins f "i32.mul"; ins f "i32.add"
+        mem f "i32.load"
+
 let private emitNoVt (m : Mod) : unit =
     let f = beginFn m [ "$a"; "$b" ]
     localsDone f
@@ -1922,11 +1939,7 @@ let private emitStrv (m : Mod) : unit =
             else lg f "$c"
         cidOfHdr (); ic f CID_FIRST_USER; ins f "i32.ge_s"
         ifE f
-        (if gc then (gg f "$roots"; ic f (4 * vtRootSlot); ins f "i32.add"; mem f "i32.load"; ic f 8; ins f "i32.add")
-         else ic f vtBaseConst)
-        cidOfHdr ()
-        ic f vtNSlots; ins f "i32.mul"; ic f 3; ins f "i32.add"; ic f 4; ins f "i32.mul"; ins f "i32.add"
-        mem f "i32.load"; ls f "$vt"
+        emitVtSlot f "$c" 3; ls f "$vt"
         lg f "$vt"
         ifE f
         // the member takes (self, unit) — the unit argument is the 0 every
@@ -3448,13 +3461,7 @@ let private emitCmpv (m : Mod) : unit =
     let cidOfHdr (hdrLocal : string) =
         if gc then (lg f hdrLocal; emitCidOfHdr f)
         else lg f hdrLocal
-    let vtRowAddr (slot : int) =
-        // vtable base + (cid * NSlots + slot) * 4
-        (if gc then (gg f "$roots"; ic f (4 * vtRootSlot); ins f "i32.add"; mem f "i32.load"; ic f 8; ins f "i32.add")
-         else ic f vtBaseConst)
-        cidOfHdr "$ca"
-        ic f vtNSlots; ins f "i32.mul"; ic f slot; ins f "i32.add"; ic f 4; ins f "i32.mul"; ins f "i32.add"
-        mem f "i32.load"
+    let vtRowAddr (slot : int) = emitVtSlot f "$ca" slot
     if vtNSlots > 0 then
         // both sides the same class, that class has a REAL id (an unmapped
         // tid reads cid 0, whose row belongs to another type — dispatching
@@ -3675,12 +3682,7 @@ let private emitEqv (m : Mod) : unit =
     let cidOfHdr (hdrLocal : string) =
         if gc then (lg f hdrLocal; emitCidOfHdr f)
         else lg f hdrLocal
-    let vtRowAddr (slot : int) =
-        (if gc then (gg f "$roots"; ic f (4 * vtRootSlot); ins f "i32.add"; mem f "i32.load"; ic f 8; ins f "i32.add")
-         else ic f vtBaseConst)
-        cidOfHdr "$ca"
-        ic f vtNSlots; ins f "i32.mul"; ic f slot; ins f "i32.add"; ic f 4; ins f "i32.mul"; ins f "i32.add"
-        mem f "i32.load"
+    let vtRowAddr (slot : int) = emitVtSlot f "$ca" slot
     // a class (or any type declaring Equals) answers for itself — slot 0 of
     // its vtable row, which every class row carries ($clseq by default, i.e.
     // reference equality)
@@ -3818,11 +3820,7 @@ let private emitHashv (m : Mod) : unit =
         let cidOfCur () =
             if gc then (lg f "$cid"; emitCidOfHdr f)
             else lg f "$cid"
-        (if gc then (gg f "$roots"; ic f (4 * vtRootSlot); ins f "i32.add"; mem f "i32.load"; ic f 8; ins f "i32.add")
-         else ic f vtBaseConst)
-        cidOfCur ()
-        ic f vtNSlots; ins f "i32.mul"; ic f 1; ins f "i32.add"; ic f 4; ins f "i32.mul"; ins f "i32.add"
-        mem f "i32.load"; ls f "$r"
+        emitVtSlot f "$cid" 1; ls f "$r"
         // a row is written only for a real class/record/union id, so a
         // nonzero row IS the guard — requiring cid >= CID_FIRST_USER here
         // ALSO rejected a class whose tid the t2c map does not carry, and the
@@ -5453,6 +5451,7 @@ let private podLayoutLeaves (st : St) (layout : Dict<string, int * string>) : (i
 /// with whether it is such a POINTER (and so needs the base added at startup)
 /// or a plain value.
 let private buildTypeInfo (st : St) (internName : string -> int) (typeId : string -> int)
+                          (vtRowOf : int -> int list)
                           : (int * int) list * (bool * int) list * Dict<string, int> =
     let env = typeInfoEnvOf st
     let scalarOf = typeInfoScalarOf st
@@ -5479,6 +5478,31 @@ let private buildTypeInfo (st : St) (internName : string -> int) (typeId : strin
     // entry 0 of the old type-name table said. Keeping that answer here is
     // what lets `typeName` read one mechanism with no special case.
     lit TypeInfo.TIW_NAME (internName "obj")
+    // THE VTABLE ROWS, shared by content. A class' row is NSlots words and
+    // almost all of them are the same row: 442 classes of the self-hosting
+    // compiler have 90 distinct rows, and the matrix they replace was
+    // 442 x 350 words of heap for 1134 nonzero entries.
+    let rowIdx = dictNew<string, int> ()
+    let rowOfCid = dictNew<int, int> ()
+    let vtRowIndex (cid : int) : int =
+        match dictTryFind rowOfCid cid with
+        | Some i -> i
+        | None ->
+            let row = vtRowOf cid
+            let key = row |> List.map (fun w -> string w) |> String.concat ","
+            let i =
+                match dictTryFind rowIdx key with
+                | Some j -> j
+                | None ->
+                    let at = vecLen data
+                    for w in row do vecAdd data (false, w)
+                    dictSet rowIdx key at
+                    at
+            dictSet rowOfCid cid i
+            i
+    // ...and it dispatches through a ZERO row, so a call on a type nothing
+    // knows reads 0 — the answer an empty matrix row gave.
+    ptr TypeInfo.TIW_VTABLE (vtRowIndex 0)
     let rec tiOf (depth : int) (name : string) : int =
         match dictTryFind idxOf name with
         | Some i -> i
@@ -5519,6 +5543,7 @@ let private buildTypeInfo (st : St) (internName : string -> int) (typeId : strin
             lit (idx + TypeInfo.TIW_LOADKIND) ti.LoadKind
             lit (idx + TypeInfo.TIW_INLINE) (if ti.Inline then 1 else 0)
             lit (idx + TypeInfo.TIW_CID) ti.Cid
+            ptr (idx + TypeInfo.TIW_VTABLE) (vtRowIndex ti.Cid)
             lit (idx + TypeInfo.TIW_NAME) (internName name)
             lit (idx + TypeInfo.TIW_NFIELDS) (List.length ti.Fields)
             ptr (idx + TypeInfo.TIW_FIELDS) fieldRun
@@ -5585,6 +5610,7 @@ let private buildTypeInfo (st : St) (internName : string -> int) (typeId : strin
             // which is what type-id 0 used to mean
             lit (i + TypeInfo.TIW_NAME) (internName "obj")
             lit (i + TypeInfo.TIW_KIND) (TypeInfo.kindCode TypeInfo.KOpaque)
+            ptr (i + TypeInfo.TIW_VTABLE) (vtRowIndex 0)
         else
             let src = tiOf 0 nm
             let copy (w : int) = lit (i + w) (let (_, v) = vecGet data (src + w) in v)
@@ -5606,7 +5632,9 @@ let private buildTypeInfo (st : St) (internName : string -> int) (typeId : strin
             // describe something that is not what the slot holds.
             let k = scalarKindOf nm
             let cid = let (_, v) = vecGet data (src + TypeInfo.TIW_CID) in v
-            lit (i + TypeInfo.TIW_CID) (if refMask = 1 && k > 0 then CID_BOX_BASE + k else cid)
+            let cidHere = if refMask = 1 && k > 0 then CID_BOX_BASE + k else cid
+            lit (i + TypeInfo.TIW_CID) cidHere
+            ptr (i + TypeInfo.TIW_VTABLE) (vtRowIndex cidHere)
     vecToList pairs, vecToList data, idxOf
 
 /// how one LEAF of an inline layout is moved: (storage type, register type,
@@ -10429,14 +10457,19 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                     | _ -> uniformWitnessWhy st "slotwit-dispatch")
         let vtDispatchWith (argEs : LExpr list) =
             let slot = slotIdx
-            let cid = lowHeaderCid (wReg t)
-            let vtBase =
-                if gc then LPrim (AddW, [ LLoad (W, LGetGlobal "$roots", 4 * st.VtSlot); LConstW 8 ])
-                else LConstW st.VtBase
-            let idxAddr =
-                LPrim (AddW, [ vtBase
-                               LPrim (MulW, [ LPrim (AddW, [ LPrim (MulW, [ cid; LConstW st.NSlots ]); LConstW slot ]); LConstW 4 ]) ])
-            LCallIdx (List.length slotWits + 1 + List.length args, LLoad (W, idxAddr, 0),
+            // the row hangs off the TYPE: header -> tid -> descriptor -> row.
+            // One load fewer than the matrix, which needed the class id read
+            // out of the descriptor first and then a base out of the roots.
+            let entry =
+                if gc then
+                    let tid = LPrim (ShrUW, [ LLoad (W, LGet (wReg t), 0); LConstW 1 ])
+                    let desc = LLoad (W, LPrim (AddW, [ LGetGlobal "$tiidx"; LPrim (ShlW, [ tid; LConstW 2 ]) ]), 0)
+                    LLoad (W, LLoad (W, desc, 4 * TypeInfo.TIW_VTABLE), 4 * slot)
+                else
+                    let cid = lowHeaderCid (wReg t)
+                    LLoad (W, LPrim (AddW, [ LConstW st.VtBase
+                                             LPrim (MulW, [ LPrim (AddW, [ LPrim (MulW, [ cid; LConstW st.NSlots ]); LConstW slot ]); LConstW 4 ]) ]), 0)
+            LCallIdx (List.length slotWits + 1 + List.length args, entry,
                       slotWits @ (LGet (wReg t) :: argEs))
         let vtDispatch () = vtDispatchWith (List.map (coreToLowE ctx) args)
         // a list has no IEnumerable vtable row, so route the enumerator protocol
@@ -16430,15 +16463,19 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         // the shadow stack, where the first push overwrites it.
         let tiPairs, tiData, tiOfName =
             buildTypeInfo st (fun nm -> internStrRawGc st nm) (fun nm -> typeIdOf st nm)
+                (fun cid ->
+                    if cid >= 0 && cid < nCid then
+                        [ 0 .. st.NSlots - 1 ] |> List.map (fun sl -> vtRows.[cid * st.NSlots + sl])
+                    else List.replicate st.NSlots 0)
         // intern every type NAME, still before the `$sp` bake below: the
         // descriptors reference these strings by root slot.
         internStrRawGc st "obj" |> ignore
         for nm, _ in dictPairs st.TypeIds do internStrRawGc st nm |> ignore
         ic rf 2097152; callf rf "$rootsreg"
         ic rf (st.RootNext * 4); gs rf "$sp"
-        // point the two TYPE globals at their static pools
+        // the tid -> type map is a fixed static array; the descriptor pool is
+        // allocated to the size this program needs (see the shim)
         callf rf "$tiidxbase"; gs rf "$tiidx"
-        callf rf "$tibase"; gs rf "$ti"
         // THE WITNESS POOL IS GONE. A witness was always describing a type —
         // the one actually in that slot — so each is now a DESCRIPTOR, filled
         // with the site's representation in its first four words and the
@@ -16466,31 +16503,26 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             | _ ->
                 ic rf tid; ic rf size; ic rf kind; ic rf start; ic rf 0; ic rf 0
                 callf rf "$fpreg"
-        // vtable: a fpprt int array in root slot VtSlot; fill the nonzero rows
-        // (fpprt zeroed the array). Its data starts past the [tag][len] header.
-        if nCid * st.NSlots > 0 then
-            ic rf gcIntTid; ic rf (nCid * st.NSlots); callf rf "$fpallocn"; ls rf "$t"
-            gg rf "$roots"; ic rf (4 * st.VtSlot); ins rf "i32.add"; lg rf "$t"; mem rf "i32.store"
-            vtRows |> Array.iteri (fun i w ->
-                if w <> 0 then (lg rf "$t"; ic rf (8 + 4 * i); ins rf "i32.add"; ic rf w; mem rf "i32.store"))
+        // THE VTABLE MATRIX IS GONE under GC. Each class' row now hangs off its
+        // TYPE's descriptor, shared by content, and the rows are written with
+        // the rest of the type pool below.
         // THE TYPE-NAME TABLE IS GONE. It mapped a type id to the root slot of
         // its name string, and `typeName` was its only reader; a witness now
         // points at the type's DESCRIPTOR, which holds that slot itself. One
         // fewer table keyed by one more identity — which is the whole point.
         // THE TYPE TABLE (PLAN-TYPEINFO stage 3): the descriptor pool, and the
         // tid -> descriptor map that resolves an object's header to its TYPE
-        // rather than to its shape pattern. Both are FIXED STATIC arrays in
-        // fpprt-wasm-shim.c, like the witness pool: a descriptor is identified
-        // by its ADDRESS, so it must never move, and it is metadata the
-        // collector has no business tracing. The static memory starts zeroed,
-        // so only nonzero words are written.
+        // rather than to its shape pattern. Neither is collected memory — a
+        // descriptor is identified by its ADDRESS, so it must never move, and
+        // it is metadata the collector has no business tracing. The pool is
+        // ALLOCATED to the size this program needs: the method rows are dense,
+        // so no fixed size is the right one (the self-host wants 44k words and
+        // the adaptive port 1.1M). Both start zeroed, so only nonzero words
+        // are written.
         //
         // A word tagged as a POINTER holds a descriptor's word index here and
         // becomes `$ti + 4*index` at startup; index 0 stays the null address 0.
-        if List.length tiData >= FPPRT_WASM_NTYPEINFO then
-            err st ("the type descriptors do not fit: " + string (List.length tiData)
-                    + " words >= FPPRT_WASM_NTYPEINFO (" + string FPPRT_WASM_NTYPEINFO
-                    + ") — raise it in runtime/fpprt-wasm-shim.c and rebuild the reactors")
+        ic rf (List.length tiData); callf rf "$tialloc"; gs rf "$ti"
         tiData |> List.iteri (fun i (isPtr, w) ->
             if w <> 0 then
                 gg rf "$ti"; ic rf (4 * i); ins rf "i32.add"
@@ -16507,6 +16539,17 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 mem rf "i32.store"
         if System.Environment.GetEnvironmentVariable "FPP_TIDUMP" = "1" then
             eprintfn "TIDUMP %d tids mapped, %d descriptor words" (List.length tiPairs) (List.length tiData)
+            eprintfn "TIDUMP vtable matrix = %d cids x %d slots = %d words" nCid st.NSlots (nCid * st.NSlots)
+            (let seen = dictNew<string, int> ()
+             for c in 0 .. nCid - 1 do
+                 let key =
+                     [ 0 .. st.NSlots - 1 ]
+                     |> List.map (fun sl -> string vtRows.[c * st.NSlots + sl])
+                     |> String.concat ","
+                 dictSet seen key ((match dictTryFind seen key with Some n -> n | None -> 0) + 1)
+             let nz = vtRows |> Array.fold (fun a w -> if w <> 0 then a + 1 else a) 0
+             eprintfn "TIDUMP %d DISTINCT vtable rows; %d nonzero entries stored today"
+                 (dictPairs seen |> List.length) nz)
             for tid, ix in tiPairs do
                 if ix <> 0 then
                     let wordAt k = let (_, v) = List.item (ix + k) tiData in v
