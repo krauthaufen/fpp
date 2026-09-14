@@ -1104,6 +1104,15 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                                 && inst |> List.exists (fun t -> t = "" || t.Contains "#") then
                                 eprintfn "CLSWHY layout-sym-to-ref %s <%s> in %s"
                                     v.Name (String.concat "," inst) owner)
+                            // KEEPING THIS Canon INSTEAD WAS TRIED AND FAILS,
+                            // so it is not the fix to reach for: the adaptive
+                            // suite then traps in `novt` at every heap size —
+                            // a layout-dependent generic class is monomorphized
+                            // BECAUSE its vtable row is per-instantiation (see
+                            // CLAUDE.md, ".NET collections"), so a canonical
+                            // form has no row to dispatch through. The `$ref`
+                            // name is still a lie; the fix is to specialize
+                            // through, not to stop stamping.
                             Stamp (inst |> List.map (fun t -> if t = "" || t.Contains "#" then "$ref" else t))
                         elif nameless then
                             Unclassifiable "the type argument has no name to specialize on"

@@ -146,12 +146,25 @@ SO THE FIX IS ONE OF TWO DESIGNS, and both are real work:
    the instantiation their CALLER has, not at `$ref`. This is the user's rule
    — "generic code calling generic code should specialize just the same as
    top level does" — and it is the one that costs no boxing.
-2. **Give the layout-dependent generic a canonical, witness-driven form**, so
+2. **RULED OUT BY MEASUREMENT.** Give the layout-dependent generic a
+   canonical, witness-driven form, so
    `MapExt<Index,'T>` inside a generic body stays Canon and decides its slots
    from the witness (as `lowMkCellW` already does) instead of from a name.
-   Today it cannot: a layout-dependent template is never emitted, so Canon
-   would name a body that specialisation removes — which is exactly why the
-   `$ref` stamp exists.
+   Tried, behind a flag, and it FAILS: the adaptive suite then traps in
+   `novt` at every heap size. A layout-dependent generic class is monomorphized
+   precisely BECAUSE its vtable row is per-instantiation (CLAUDE.md, ".NET
+   collections": "each instantiation is therefore a SUBCLASS carrying its own
+   vtable"), so a canonical form has no row to dispatch through. Design 1 is
+   the one to build.
+
+THE NEXT LEAD, not yet run down. Both the stamped clones (concrete) and the
+canonical template body (symbolic, `$ref`) exist, and the canonical one is
+REACHED. The chain enters it through lambdas, and a generic class implementing
+an interface is supposed to dispatch to its per-instantiation SUBCLASS. So the
+question to answer next is why an `IndexList<int>` receiver reaches the
+canonical row at all — either the subclass for that instantiation is not
+built, or its row is not filled, and dispatch falls back to the shared one.
+That is a concrete defect with a named symptom, not a design question.
 
 Boxing is the fallback the user allows ONLY where neither is possible, and it
 has to happen where the value is still known to be a scalar.
