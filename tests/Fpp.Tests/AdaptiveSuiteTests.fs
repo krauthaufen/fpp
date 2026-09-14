@@ -77,14 +77,21 @@ let adaptiveSuiteTests =
                 //
                 // This runs the SEMI shakeout, which moves every object on
                 // every collection — so one collection here is worth a great
-                // deal. 128 MB collects once and passes; 256 MB collected
+                // deal. THE NUMBER TRACKS THE DEFECT: the suite used to trap
+                // below 112 MB, and the monomorphization fixes (a class static
+                // that could not be stamped, so one shared copy held `$ref`
+                // clones) moved that floor to 96. Measured before and after,
+                // without FPPRT_ROOTCHECK, so it is a real crash boundary and
+                // not a suspicion. Lower it again when the floor moves again;
+                // a gate parked far above the floor sees nothing.
+                // 96 MB collects and passes; 256 MB collected
                 // never. Below 96 MB it traps, on a defect this gate has never
                 // been able to see (PLAN-PRECISE-GC.md has the repro and the
                 // diagnosis). That boundary is a bug to fix, not a number to
                 // tune away.
                 let out, err, rc =
                     run (home + "/.wasmtime/bin/wasmtime")
-                        ("run -W function-references=y,gc=y,exceptions=y --env FPPRT_HEAP_MB=128 --env FPP_GC_LOG=1 --preload fpprt="
+                        ("run -W function-references=y,gc=y,exceptions=y --env FPPRT_HEAP_MB=96 --env FPP_GC_LOG=1 --preload fpprt="
                          + Fpp.Tests.WasmRun.reactor + " " + wasmPath)
                 Expect.equal rc 0 ("the suite runs to exit 0: " + err)
                 // ...and a run that did not collect has not tested the

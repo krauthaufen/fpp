@@ -169,6 +169,62 @@ That is a concrete defect with a named symptom, not a design question.
 Boxing is the fallback the user allows ONLY where neither is possible, and it
 has to happen where the value is still known to be a scalar.
 
+## FIXED SO FAR, AND MEASURED (2026-09-15)
+
+Crash floor of the adaptive suite under the SEMI shakeout, measured without
+`FPPRT_ROOTCHECK` (so it is a real crash boundary, not a suspicion), before and
+after, same source, same reactor:
+
+    before:  48 X   64 X   80 X   96 X   112 ok  128 ok
+    after:   48 -   64 X   80 X   96 ok  112 ok  128 ok
+
+(48 MB is not a data point either way: the suite runs out of heap there and
+traps with an out-of-bounds access, not the GC defect.) The gate moved from 128
+to 96 MB to hold the new floor; 96 passes 3/3.
+
+`layout-sym-to-ref` — a layout-dependent generic demanded at a symbolic type
+argument and settled at `$ref` — went from **113 sites to 0**. Three causes,
+all the same shape: something that IS cloned per instantiation was not
+recognised as a template, so its symbolic demands were settled once, at `$ref`.
+
+1. **A member of a generic class quantifies nothing.** The class' parameters
+   are FREE in a member's scheme, never quantified, so `isTemplate`'s
+   `sch.Quantified` test called `MapExt<'Key,'Value>`'s own members monomorphic
+   — and the self-reference inside them (`empty`, `FromSeq`, the `new`s) was
+   settled at `MapExt<$ref,$ref>`. Ask for free variables too.
+2. **The owner need not be layout-dependent.** `empty`/`FromSeq` merely MENTION
+   MapExt; the layout dependence belongs to what they demand. What decides the
+   question is whether THIS decl is cloned per instantiation.
+3. **A class static and its sibling member name the same class parameter with
+   DIFFERENT variable ids.** Their schemes are freshened independently, so
+   `IndexList_Traceable<'T>`'s `static let trace` has 'T as #130758 while its
+   own `static member Instance = trace` has it as #130763. The all-or-nothing
+   stampability rule compares ids, read that as "this referrer cannot follow
+   the stamp", and refused to stamp — leaving ONE shared `trace` built at the
+   canonical instantiation, holding `applyDelta$$ref`. `IndexList<int>` then
+   ran it. `matchVars`/`findVarMatch` recover the correspondence structurally
+   (the static's type occurs inside the member's), and `stampClassStatic`
+   translates through it.
+
+TWO MORE WERE TRIED AND REVERTED, having changed nothing measurable:
+
+* stamping a generic class' members onto the per-instantiation subclass when
+  they quantify nothing (same free-variable idea as (1), applied to
+  `stampMember`). The remaining case does not reach the member through a
+  vtable at all — a CLOSURE captured the canonical body — so the subclass has
+  nothing to do with it;
+* keeping the layout-dependent demand Canon instead of stamping at `$ref` —
+  `novt` at every heap size, see above.
+
+WHAT IS STILL BROKEN, and it is a DIFFERENT mechanism from the `$ref` stamps:
+canonical `HashSetEnumerator<'K>.MoveNext` writes `x.Value <-` (field offset
+20) with a raw 2, reached from `InputChangedObject$int$int$int$int` through a
+LAMBDA. So a closure built over a canonical generic member carries scalar data
+into a body whose slots were decided as references. The witness at the failing
+cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
+missing one, and the fix is again upstream, at whoever chose it. That is the
+next thread.
+
 ## THE INSTRUMENTATION WAS LYING, ALL OF IT (2026-09-14)
 
 Four separate probes reported clean runs while the bug sat in front of them.

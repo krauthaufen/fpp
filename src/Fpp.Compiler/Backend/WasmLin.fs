@@ -12451,6 +12451,17 @@ and private lowMkCellW (ctx : LowCtx) (witExpr : LExpr) (v : LExpr) : LExpr =
         [ LSet (wReg b, lowAllocSized ctx tidS (HDR + 4))
           LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ]
     let refBuild =
+        // FPP_CONSCHECK: print the witness's refMask beside the bad value. A
+        // mask of 1 means the witness is WRONG (it names a pointer for a
+        // scalar) and the fix is upstream, at whoever chose it; a mask of 2 is
+        // the UNKNOWN sentinel, meaning no witness reached here at all and the
+        // fix is to supply one. The two want opposite work.
+        (if consCheckOn () then
+            [ LIf (LPrim (EqW, [ LPrim (AndW, [ LGet (wReg t); LConstW 1 ]); LConstW 0 ]),
+                   [ LIf (LPrim (EqW, [ LCall ("$fpdbglive", [ LGet (wReg t) ]); LConstW 0 ]),
+                          [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LLoad (W, LGet (wReg wr), 8) ]) ]) ], []) ], []) ]
+         else [])
+        @
         // FPP_CONSCHECK=1: the witness said this cell holds a POINTER. If the
         // value is an even word that is not a live object, it is a raw scalar
         // and the cell is about to become the crash the collector reports much

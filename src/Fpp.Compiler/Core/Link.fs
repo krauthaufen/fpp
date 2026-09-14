@@ -536,6 +536,79 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
             if not (List.isEmpty inBody) then inBody
             else sch.Quantified |> List.map prunedId |> List.distinct
         | None -> []
+    // A CLASS STATIC AND A SIBLING MEMBER NAME THE SAME CLASS PARAMETER WITH
+    // DIFFERENT VARIABLE IDS. Their schemes are freshened independently, so
+    // `IndexList_Traceable<'T>`'s `static let trace` has 'T as #130758 while
+    // its own `static member Instance = trace` has it as #130763. An
+    // id-identity test therefore reads "this referrer cannot follow the
+    // stamp", refuses to stamp the static, and leaves ONE shared copy built at
+    // the canonical instantiation — holding `applyDelta$$ref`, a clone that
+    // asserts 'T is a pointer. `IndexList<int>` then runs it, and a raw int
+    // lands in a slot the collector follows.
+    //
+    // The correspondence is recoverable STRUCTURALLY: the static's type occurs
+    // inside the member's, so matching the two recovers #130758 -> #130763.
+    let rec matchVars (a : Type) (b : Type) (m : Dict<int, int>) : bool =
+        let rec allPairs (xs : Type list) (ys : Type list) : bool =
+            match xs with
+            | [] -> (match ys with [] -> true | _ -> false)
+            | x :: xr ->
+                (match ys with
+                 | [] -> false
+                 | y :: yr -> matchVars x y m && allPairs xr yr)
+        match prune a with
+        | TVar va ->
+            (match prune b with
+             | TVar vb ->
+                 let ia = prunedId va
+                 let ib = prunedId vb
+                 (match dictTryFind m ia with
+                  | Some prev -> prev = ib
+                  | None -> dictSet m ia ib; true)
+             | _ -> false)
+        | TCon (na, aa) ->
+            (match prune b with
+             | TCon (nb, ab) -> na = nb && allPairs aa ab
+             | _ -> false)
+        | TFun (a1, a2) ->
+            (match prune b with
+             | TFun (b1, b2) -> matchVars a1 b1 m && matchVars a2 b2 m
+             | _ -> false)
+        | TTuple ta ->
+            (match prune b with
+             | TTuple tb -> allPairs ta tb
+             | _ -> false)
+        | TApp (ha, aa) ->
+            (match prune b with
+             | TApp (hb, ab) -> matchVars ha hb m && allPairs aa ab
+             | _ -> false)
+    /// the static's type occurs SOMEWHERE in the referrer's; find where, and
+    /// return the variable correspondence that position gives. A fresh dict per
+    /// attempt — a failed match leaves partial entries that would poison the
+    /// next one.
+    let rec findVarMatch (needle : Type) (hay : Type) : Dict<int, int> option =
+        let m = dictNew<int, int> ()
+        if matchVars needle hay m then Some m
+        else
+            match prune hay with
+            | TCon (_, args) -> tryVarMatch needle args
+            | TFun (x, y) -> tryVarMatch needle [ x; y ]
+            | TTuple ts -> tryVarMatch needle ts
+            | TApp (h, args) -> tryVarMatch needle (h :: args)
+            | TVar _ -> None
+    and tryVarMatch (needle : Type) (xs : Type list) : Dict<int, int> option =
+        match xs with
+        | [] -> None
+        | x :: rest ->
+            (match findVarMatch needle x with
+             | Some m -> Some m
+             | None -> tryVarMatch needle rest)
+    /// (static key, referrer key) -> that referrer's names for the static's
+    /// variables. `stampClassStatic` consults it when the clone's own
+    /// substitution does not mention them.
+    let staticVarMap = dictNew<string, Dict<int, int>> ()
+    let svmKey (sk : string * int) (rk : string * int) : string =
+        fst sk + ":" + string (snd sk) + "|" + fst rk + ":" + string (snd rk)
     // ALL OR NOTHING per static. A reader whose own type does not mention the
     // class parameter can never be stamped — `static member Count =
     // List.length cache` reads a `list<'T>` global and is itself
@@ -566,7 +639,25 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                         let dvars =
                             (Types.freeVars dsch.Body |> List.map prunedId)
                             @ (dsch.Quantified |> List.map prunedId)
-                        if not (fvs |> List.forall (fun f -> List.contains f dvars)) then ok <- false
+                        if not (fvs |> List.forall (fun f -> List.contains f dvars)) then
+                            // ... unless the referrer names those variables under
+                            // ids of its own, which a structural match recovers.
+                            // Record the correspondence: the clone needs it to
+                            // resolve the static, and without it the reference
+                            // falls back to the shared copy — the SPLIT this
+                            // rule exists to prevent.
+                            let sb = match dictTryFind bodies k with Some (_, _, ssch, _) -> Some ssch.Body | None -> None
+                            match sb with
+                            | Some sbody ->
+                                (match findVarMatch sbody dsch.Body with
+                                 | Some m when fvs |> List.forall (fun f -> (dictTryFind m f).IsSome) ->
+                                     dictSet staticVarMap (svmKey k (dv.Path, dv.Offset)) m
+                                 | _ ->
+                                     (if System.Environment.GetEnvironmentVariable "FPP_STATICWHY" = "1" then
+                                         eprintfn "STATICWHY %s:%d vetoed by %s (%s:%d) fvs=%A dvars=%A"
+                                             (fst k) (snd k) dv.Name dv.Path dv.Offset fvs dvars)
+                                     ok <- false)
+                            | None -> ok <- false
                 | _ -> ()
         dictSet stampableStatic k ok
     let recFieldsIdx = dictNew<string, (string * string) list> ()
@@ -942,10 +1033,19 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
         let stampClassStatic (v : VarId) : VarId option =
             if (dictTryFind stampableStatic (v.Path, v.Offset)) <> Some true then None
             else
+                // the clone's substitution is keyed by the OWNER's variable
+                // ids; a sibling member names the class parameter under ids of
+                // its own, so translate through the correspondence recorded
+                // when the static was judged stampable.
+                let vmap = dictTryFind staticVarMap (svmKey (v.Path, v.Offset) ownerKey)
                 let pairs =
                     staticFvs (v.Path, v.Offset)
                     |> List.map (fun id ->
-                          id, (match dictTryFind subst ("#" + string id) with
+                          let key =
+                              match vmap with
+                              | Some m -> (match dictTryFind m id with Some j -> j | None -> id)
+                              | None -> id
+                          id, (match dictTryFind subst ("#" + string key) with
                                | Some n -> n
                                | None -> "#"))
                 if List.isEmpty pairs || pairs |> List.exists (fun (_, n) -> n.Contains "#") then None
@@ -1102,8 +1202,10 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                             // naming a template that specialization removes.
                             (if System.Environment.GetEnvironmentVariable "FPP_CLSWHY" = "1"
                                 && inst |> List.exists (fun t -> t = "" || t.Contains "#") then
-                                eprintfn "CLSWHY layout-sym-to-ref %s <%s> in %s"
-                                    v.Name (String.concat "," inst) owner)
+                                eprintfn "CLSWHY layout-sym-to-ref %s <%s> in %s [%s:%d] clone=%b tmpl=%b subst=%s"
+                                    v.Name (String.concat "," inst) owner
+                                    (fst ownerKey) (snd ownerKey) isClone isTemplate
+                                    (dictPairs subst |> List.map (fun (a, b) -> a + "->" + b) |> String.concat ";"))
                             // KEEPING THIS Canon INSTEAD WAS TRIED AND FAILS,
                             // so it is not the fix to reach for: the adaptive
                             // suite then traps in `novt` at every heap size —
@@ -1501,10 +1603,59 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
             // stamped, so symbolic demands inside it resolve per clone. A
             // MONOMORPHIC one is never cloned, so its symbolic demands must
             // be settled here rather than deferred forever.
-            let isTemplate =
+            // A MEMBER OF A GENERIC CLASS QUANTIFIES NOTHING: the class'
+            // parameters are FREE in its scheme, not quantified (the same fact
+            // the class-static stamping keys on). Testing `Quantified` alone
+            // therefore called `MapExt<'Key,'Value>`'s own members monomorphic,
+            // so the self-reference inside them — `MapExt<'Key,'Value>(...)` in
+            // `empty`, `new(key, value)`, `FromSeq` — was settled HERE, at
+            // `MapExt<$ref,$ref>`. That clone asserts both parameters are
+            // POINTERS, takes no witness (a stamp has none), and is the body
+            // reached when the class is used at `int`: the raw int went into a
+            // slot the collector follows, and a collection later died tracing
+            // it. Ask for free variables, which a member has and a genuinely
+            // monomorphic function does not.
+            // ... and the OWNER need not be layout-dependent itself. `empty`,
+            // `FromSeq` and the `new`s above are ordinary members that merely
+            // MENTION MapExt; the layout dependence belongs to what they
+            // demand. What decides the question is whether THIS decl is cloned
+            // per instantiation — and a member of a generic class is, by the
+            // per-instantiation vtable rule — so a symbolic demand inside it
+            // resolves per clone and must not be settled here.
+            let isMemberOfGeneric =
                 isFunction
-                && (dictTryFind layoutDependent (v.Path, v.Offset)) = Some true
-                && not (List.isEmpty sch.Quantified)
+                && (dictTryFind classMemberDef (v.Path, v.Offset)).IsSome
+                && not (List.isEmpty sch.Quantified && List.isEmpty (Types.freeVars sch.Body))
+            // A GENERIC CLASS' `static let` IS CLONED PER INSTANTIATION and is
+            // NOT a lambda, so `isFunction` excluded it and every demand inside
+            // it was settled at `$ref`. That is where the chain actually
+            // starts: `IndexList_Traceable<'T>`'s `trace` captures
+            // `IndexList.applyDelta` at the class' 'T, and the record it builds
+            // held `applyDelta$$ref` — a clone asserting 'T is a pointer, run
+            // with 'T = int. It is the exact twin of `CountingHashSet`'s
+            // `traceNoRefCount`, which CLAUDE.md records as the fifth heap GC
+            // regression; that one was fixed by stamping the static, and this
+            // is the other half — stamping the static is worth nothing while
+            // its own demands are settled at `$ref` first.
+            let isStampedStatic =
+                (dictTryFind stampableStatic (v.Path, v.Offset)) = Some true
+                && not (List.isEmpty sch.Quantified && List.isEmpty (Types.freeVars sch.Body))
+            let isTemplate =
+                isMemberOfGeneric
+                || isStampedStatic
+                || (isFunction
+                    && not (List.isEmpty sch.Quantified && List.isEmpty (Types.freeVars sch.Body)))
+            (if System.Environment.GetEnvironmentVariable "FPP_TMPLWHY" = "trace" && v.Name = "trace" then
+                eprintfn "TRACE %s:%d fn=%b classStatic=%b stampable=%A quant=%d free=%d"
+                    v.Path v.Offset isFunction
+                    (dictTryFind classStatic (v.Path, v.Offset)).IsSome
+                    (dictTryFind stampableStatic (v.Path, v.Offset))
+                    (List.length sch.Quantified) (List.length (Types.freeVars sch.Body)))
+            (if System.Environment.GetEnvironmentVariable "FPP_TMPLWHY" = "1"
+                && isFunction && (dictTryFind layoutDependent (v.Path, v.Offset)) = Some true then
+                eprintfn "TMPLWHY %s template=%b quantified=%d freevars=%d"
+                    v.Name isTemplate (List.length sch.Quantified)
+                    (List.length (Types.freeVars sch.Body)))
             vecAdd out (DLet (rc, v, sch, rewrite v.Name (v.Path, v.Offset) (dictNew ()) isTemplate false e))
         | other -> vecAdd out other
 
