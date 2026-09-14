@@ -2547,9 +2547,16 @@ primitive names anywhere is a regression; add a FIELD to `ScalarDesc` instead.
 `Numeric` is the model — `bool` and `char` ride an int and are still not
 numbers, which is what `%d` needs to know and what its own list got wrong.
 
+A class' METHOD ROW hangs off its descriptor too (`TIW_VTABLE`), shared by
+content — there is no `cid * NSlots` matrix. And a body with no witness
+channel (a vtable impl, whose row signature is fixed) recovers its type
+parameters from the receiver's descriptor: that is why the self-hosting
+compiler emits no uniform witness fallbacks at all.
+
 `FPP_TICHECK=1` prints both comparisons — the derivation against the layout
 tables, and every named witness against its descriptor. `FPP_TIDUMP=1` dumps
-the table. When adding a fact, add a WORD to the record in TypeInfo.fs and
+the table, the vtable row census included. `FPP_WITSTRICT=1` names every site
+that still falls back to a uniform witness. When adding a fact, add a WORD to the record in TypeInfo.fs and
 bump `TI_WORDS`; the offsets are declared there so no use site has to agree
 with anything by hand. What must NOT happen is a new table keyed by a type, or
 a new predicate over type NAMES deciding a representation — that is the

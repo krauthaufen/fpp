@@ -215,7 +215,9 @@ cannot see.
      any box class — the same information loss one layer on. They now render
      by box kind: True/False, the character, the digits.
 
-   Left of stage 7: the STAMPING decision reading `Kind`.
+   STAGE 7 IS CLOSED: the box class id comes from `primitiveOf`'s `BoxKind`
+   (`scalarKindOf` is two lines now), and the stamping decision — Link's
+   `boxedScalar` — reads the same table.
 8. **Later, optional:** drop descriptors provably unused.
 
 ## The target model (settled 2026-09-13)
@@ -426,3 +428,59 @@ pass may intern a second table keyed by a type. If something needs to know what
 a type contains, it asks the descriptor. A new entry in a list like
 `rawScalarName`, or a new `Dict<string, …>` beside `TypeIds`, is a regression
 of this plan.
+
+## THE ARC, FINISHED (2026-09-14)
+
+### What it deleted
+
+| gone | was |
+|---|---|
+| `$t2c` (tid -> class id) | a table for one question; the class id is a descriptor field |
+| the type-NAME table | a table for one question; `typeName` reads the descriptor |
+| the value-witness pool (`g_witnesses` included) | a parallel record; a witness IS a descriptor |
+| `TidDesc` + its two arrays | a second field table; the walkers read the type's own |
+| the `cid * NSlots` vtable matrix | 8 MB of collected heap on the adaptive port, for 830 distinct rows |
+| all seven name predicates | each is now a reader of `TypeInfo.primitiveOf` or of a fact derived from it |
+| the collector's own ref-map splice | the map is derived from the same field list the comparers walk |
+
+One source, 450 lines, answering: value form, object form, fields, generic
+arguments, class id, name, vtable, load kind, inline-ness, compare kind, box
+kind, scalar facts.
+
+### What it found
+
+Ten defects, none of them the one the arc set out to fix, every one measured
+against `dotnet fsi` or the C backend before the fix and re-measured after:
+structural `=` ignoring a struct field; the splice that inlined a POINTER
+field; the type-name table living in unowned heap; a generic class' `static
+let` shared across instantiations; five by-value struct bugs (generic binding,
+nested field write, ref-field copy, module-level copy, slot aliasing); and the
+box that did not carry its type.
+
+### What is deliberately NOT done, with the evidence
+
+* **Stage 5's second half is not the simplification it looked like.** The
+  `FK_TAGGED`/`FK_STRUCT` split is not duplication: TAGGED means "scan by tag
+  at runtime", which is what an object gets when a witness could not be
+  resolved, and the alternative — a precise map built from a defaulted
+  witness — is exactly the bug that made int-valued maps trap at scale.
+  Deleting the split would delete a precision fallback, not a copy. What WAS
+  duplication (the ref map derived twice) is gone.
+
+* **The refoffs pool could move into the descriptor**, saving 256 KB of static
+  memory and one indirection. It is shared C read by both backends, so it is
+  gated on the C backend's retirement, and it is a memory win rather than a
+  simplification: fpprt's per-type row and the descriptor would still both
+  exist.
+
+* **`$tiidx` is a real index, not patchwork.** It exists because fpprt's type
+  table is dense in `tid` while descriptors are sparse word offsets in a pool.
+  Collapsing them would mean making tids descriptor offsets, which the dense
+  table cannot take.
+
+* **Vtable rows are stored dense and deduped.** Measured on the adaptive port:
+  1608 classes x 1271 slots = 2,043,768 words as a matrix; 830 distinct rows
+  = 1,054,930 words shared by content, which is what ships. Trimming each row
+  to its last filled slot saves nothing — the extents sum to 96% of the
+  matrix. Going further means a sparse row and a slower dispatch: an
+  optimisation with a trade-off, to be decided on its own merits.

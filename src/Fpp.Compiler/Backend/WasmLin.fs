@@ -16903,8 +16903,17 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                      |> String.concat ","
                  dictSet seen key ((match dictTryFind seen key with Some n -> n | None -> 0) + 1)
              let nz = vtRows |> Array.fold (fun a w -> if w <> 0 then a + 1 else a) 0
-             eprintfn "TIDUMP %d DISTINCT vtable rows; %d nonzero entries stored today"
-                 (dictPairs seen |> List.length) nz)
+             // how far into a row does the LAST filled slot sit? A row is
+             // NSlots wide because the slot space is global, but a class fills
+             // the slots of the interfaces IT implements.
+             let mutable extentSum = 0
+             for c in 0 .. nCid - 1 do
+                 let mutable last = 0
+                 for sl in 0 .. st.NSlots - 1 do
+                     if vtRows.[c * st.NSlots + sl] <> 0 then last <- sl + 1
+                 extentSum <- extentSum + last
+             eprintfn "TIDUMP %d DISTINCT vtable rows; %d nonzero entries; extents sum %d of %d"
+                 (dictPairs seen |> List.length) nz extentSum (nCid * st.NSlots))
             for tid, ix in tiPairs do
                 if ix <> 0 then
                     let wordAt k = let (_, v) = List.item (ix + k) tiData in v
