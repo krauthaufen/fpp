@@ -13581,6 +13581,44 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                   LIf (LPrim (EqW, [ LGet (wReg r); LConstW 0 ]),
                        [ LSet (wReg r, witnessPtrRMK ctx.LSt 4 4 2 5) ],
                        [ LSet (wReg r, LPrim (SubW, [ LGet (wReg r); LConstW 1 ])) ]) ]))
+        // NO WITNESS AREA: read the receiver's type arguments off its
+        // DESCRIPTOR instead. A class that stores an area keeps it — the area
+        // records what was passed AT CONSTRUCTION, which for a canonical
+        // instance says more than its type name can, since the canonical type
+        // is one shape for every instantiation. This is the other case: a
+        // class that never got an area, whose methods therefore had NO witness
+        // channel at all and fell back to `obj` at every generic call.
+        //
+        // A stamped instance's descriptor names its arguments exactly. Where
+        // it records none, the answer is the UNKNOWN witness — conservative,
+        // and strictly better than the uniform one those sites used to get,
+        // which claims "this word is a pointer" of something that may be a raw
+        // scalar.
+        | self0 :: _ when gc && List.isEmpty selfWits ->
+            let argWits =
+                match paramTypes with
+                | pt0 :: _ ->
+                    (match prune pt0 with
+                     | TCon (_, targs) when not (List.isEmpty targs) ->
+                         targs
+                         |> List.mapi (fun j a -> match prune a with TVar vv -> Some (vv.Id, j) | _ -> None)
+                         |> List.choose id
+                         |> List.filter (fun (vid, _) -> (dictTryFind ctx.Witness vid).IsNone)
+                     | _ -> [])
+                | [] -> []
+            if List.isEmpty argWits then []
+            else
+                let selfReg = regOf ctx (key self0)
+                let argsReg = freshTmp ctx
+                let tid = LPrim (ShrUW, [ LLoad (W, LGet (wReg selfReg), 0); LConstW 1 ])
+                let desc = LLoad (W, LPrim (AddW, [ LGetGlobal "$tiidx"; LPrim (ShlW, [ tid; LConstW 2 ]) ]), 0)
+                LSet (wReg argsReg, LLoad (W, desc, 4 * TypeInfo.TIW_ARGS)) ::
+                (argWits |> List.collect (fun (vid, j) ->
+                    let r = freshTmp ctx
+                    dictSet ctx.Witness vid r
+                    [ LIf (LPrim (EqW, [ LGet (wReg argsReg); LConstW 0 ]),
+                           [ LSet (wReg r, witnessPtrRMK ctx.LSt 4 4 2 5) ],
+                           [ LSet (wReg r, LLoad (W, LGet (wReg argsReg), 4 * j)) ]) ]))
         | _ -> []
     // a STAMPED generic-class member: its class type param is concrete here, so
     // seed a CONSTANT static witness for it (the receiver is fully concrete, so

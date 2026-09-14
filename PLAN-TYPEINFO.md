@@ -170,16 +170,29 @@ cannot see.
    | `slot-unnamed` / `slot-freevar` | 5 | the slot-witness ABI, where the row names fewer types than the member needs. |
    | `call-unnamed:min/max` | 2 | a call whose instantiation was never recorded. |
 
-   THE NEXT STEP, and it is a deletion rather than an addition. A Canon
-   generic class' method already reads its class-param witnesses off `self` —
-   from a WITNESS AREA stored in every instance at construction, located
-   through the `WitOff` side table. That area exists because the object could
-   not name its own type. It can now: `self`'s descriptor records its generic
-   arguments, and a descriptor is a witness. Sourcing `selfPreamble` from the
-   descriptor instead would delete the per-object witness area, the `WitOff`
-   table, and the construction-time stores that fill it — and it would cover
-   the classes that never got an area at all, which is exactly the
-   `call-nochannel` twelve.
+   DONE, AND NOT THE DELETION IT LOOKED LIKE. A Canon generic class' method
+   already reads its class-param witnesses off `self`, from a WITNESS AREA
+   stored in every instance and located through the `WitOff` table. The
+   obvious move was to delete that and read the descriptor instead — and it
+   would have LOST information. The area records what was passed AT
+   CONSTRUCTION, and for a canonical instance that says more than the type
+   name can: the canonical type is one shape for every instantiation, so its
+   descriptor names no arguments while the instance's area names the real
+   ones.
+
+   So the descriptor is an ADDITIONAL source, for the classes that never got
+   an area — whose methods therefore had no witness channel at all. Result:
+   the self-hosting compiler now emits **zero** uniform fallbacks (was 9), and
+   the adaptive port 27 (was 41), with `argdesc-noargs` down from 13 to 4.
+
+   Where the descriptor records no arguments the answer is the UNKNOWN witness
+   rather than the uniform one — conservative, and strictly safer: the uniform
+   witness claims "this word is a pointer" of something that may be a raw
+   scalar, which is the shape of the heap-GC regressions this arc began with.
+
+   The 27 that remain are `stamparg` (4), `slot-unnamed`/`slot-freevar` (5),
+   `call-unnamed` (2), `argdesc-noargs` (4), and twelve `call-nochannel` where
+   the wanted variable is not a class parameter of the receiver either.
 7. **Boxing and stamping read it.** `box`/`unbox`/type tests take the box class
    id from the descriptor; `classify`'s stamp decision reads `kind`.
    IN PROGRESS: `rawScalarName` and `boxedScalarName` are now readers of
