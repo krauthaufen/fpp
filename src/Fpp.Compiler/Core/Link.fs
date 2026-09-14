@@ -1,5 +1,6 @@
 module Fpp.Core.Link
 
+open Fpp
 open Fpp.Prelude
 open Fpp.Analysis
 open Fpp.Analysis.Types
@@ -48,10 +49,17 @@ let classify (stampScalars : bool) (isStructName : string -> bool) (inst : strin
     //  * a cid -> canonical-cid table for $eqv/$cmpv — a canonical-built
     //    HashLeaf and a stamped HashLeaf$int$int with equal contents must
     //    compare equal, and cids differ per stamp.
+    // A SCALAR THAT DOES NOT RIDE A PLAIN INTEGER WORD has to be stamped, or
+    // it is boxed at every generic use: the 64-bit widths, and f32, which
+    // needs its own register class. A half float has no inline storage form,
+    // so it is already a uniform word and gains nothing. Read off the
+    // primitive table rather than listed — the same table inference and the
+    // backend read.
     let boxedScalar (t : string) =
         stampScalars
-        && (t = "float" || t = "double" || t = "int64" || t = "uint64"
-            || t = "float32" || t = "single"
+        && ((match TypeInfo.primitiveOf t with
+             | Some sd -> sd.Bytes = 8 || (sd.Float && sd.Stored)
+             | None -> false)
             || (intStampNarrow && (t = "int")))
     if inst |> List.exists (fun t -> t = "" || t.StartsWith "#") then Canon
     elif inst |> List.exists (fun t -> isStructName t || boxedScalar t) then Stamp inst

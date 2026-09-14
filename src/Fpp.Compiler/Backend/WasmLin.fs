@@ -6120,12 +6120,18 @@ let rec private shapeOfType (t : Type) : CmpShape =
     | TTuple ts -> ShTup (List.map shapeOfType ts)
     | TCon (n, _) when n.StartsWith "$tup" -> ShOther
     | TCon ("string", _) -> ShStr
-    | TCon ("float16", _) -> ShHalf
-    | TCon (("float" | "double" | "single" | "float32"), _) -> ShFloat
-    | TCon ("uint64", _) -> ShUInt64
-    | TCon ("int64", _) -> ShInt64
-    | TCon (("uint32" | "unativeint"), _) -> ShUScalar
-    | TCon (("int" | "int32" | "char" | "bool" | "byte" | "sbyte" | "int16" | "uint16" | "nativeint"), _) -> ShScalar
+    // EVERY SCALAR ARM, from the primitive table rather than listed here.
+    // Sub-word unsigned values compare SIGNED and are right to: a byte or a
+    // uint16 is stored zero-extended, so it never reaches the sign bit. It is
+    // the word-width unsigned types where the top bit decides, which is what
+    // `compare 1UL 0x8000000000000000UL` got wrong before ShUScalar existed.
+    // An enum is not a primitive and stays structural, as it was.
+    | TCon (n, _) when (TypeInfo.primitiveOf n).IsSome ->
+        let sd = optGet (TypeInfo.primitiveOf n)
+        if sd.Float then (if sd.Bytes = 2 then ShHalf else ShFloat)
+        elif sd.Bytes = 8 then (if sd.Signed then ShInt64 else ShUInt64)
+        elif sd.Bytes = 4 && not sd.Signed then ShUScalar
+        else ShScalar
     | TCon (("list" | "[]" | "seq"), (e :: _)) -> ShList (shapeOfType e)
     | TCon (("list" | "[]" | "seq"), _) -> ShList ShOther
     | TCon ("array", (e :: _)) -> ShArr (shapeOfType e)

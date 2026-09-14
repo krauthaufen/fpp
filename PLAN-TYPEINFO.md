@@ -195,11 +195,16 @@ cannot see.
    the wanted variable is not a class parameter of the receiver either.
 7. **Boxing and stamping read it.** `box`/`unbox`/type tests take the box class
    id from the descriptor; `classify`'s stamp decision reads `kind`.
-   IN PROGRESS: `rawScalarName` and `boxedScalarName` are now readers of
-   `TypeInfo.primitiveOf`, verified against the tables they replaced —
-   `rawScalarName` identically, `boxedScalarName` for every name but `int32`,
-   which the old list had never been told is `int`. What remains are
-   `shapeOfType`/`CmpShape` and `boxedScalar` in Link.
+   DONE for the predicates. `cmpKindOfName`, `descKindOf`, `rawScalarName`,
+   `boxedScalarName`, `shapeOfType` and Link's `boxedScalar` are all readers of
+   `TypeInfo.primitiveOf` now, each verified against the table it replaced —
+   identically, except `boxedScalarName` for the one name `int32`, which IS
+   `int` and which the old list had never been told about.
+
+   THE SEVEN PREDICATES THE PLAN OPENED WITH ARE GONE as deciders. What is
+   left of stage 7 is the STAMPING decision itself reading `Kind`, and `box`
+   taking its class id from the descriptor rather than from the value's static
+   kind.
 8. **Later, optional:** drop descriptors provably unused.
 
 ## The target model (settled 2026-09-13)
@@ -390,6 +395,18 @@ synthesis runs to completion BEFORE any descriptor is derived, or the
 derivation computes the layout itself from declared fields rather than reading
 a cache. That choice belongs with the keystone stage, since the same purity
 question governs tracing and allocation reading the descriptor.
+
+## Where the seven predicates went
+
+| predicate | now |
+|---|---|
+| `cmpKindOfName` | reads `TypeInfo.cmpOf` |
+| `descKindOf` | reads `TypeInfo.loadKindOf` |
+| `rawScalarName` | reads `primitiveOf` (not float, at most a word) |
+| `boxedScalarName` | reads `primitiveOf` (box kind 1..8) |
+| `shapeOfType`/`CmpShape` | scalar arms read `primitiveOf` |
+| `boxedScalar` (Link) | reads `primitiveOf` (8 bytes, or a stored float) |
+| `rawReprName` | already a reader of a computed set, plus `rawScalarName` |
 
 ## The invariant to defend afterwards
 
