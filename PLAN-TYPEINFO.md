@@ -114,9 +114,19 @@ cannot see.
    Deleted the tid->class-id table (the class id is a field of the descriptor)
    and moved the descriptors into static runtime memory, where an address is
    stable and the collector need not trace them.
-4. **Equality, hash and compare read `fields*`.** Deletes the walker's
-   heuristic and `CmpShape`. Acceptance: the struct-field matrix, and a
-   HashSet of distinct values keeping them distinct.
+4. **DONE.** Equality, hash and compare read the TYPE's `fields*` — the
+   per-tid field table (`TidDesc`) is deleted, and the slot's load kind comes
+   from the FIELD'S OWN descriptor, so the structure is recursive and no walker
+   carries its own encoding of what a type is. Measured first: all 222 shapes
+   the walkers used already reach the type table, so there was no coverage gap
+   to close.
+
+   Guarded on a new `Inline` fact, and that guard is load-bearing: a uniform
+   object's fields are one TAGGED WORD each, so its field TYPES describe values
+   and not slots — reading a `float` field at its own width would read a
+   pointer as a double. Those fall to the word walk, exactly as they did when
+   they had no descriptor. `Inline` is also the second fact the plan said the
+   descriptor would need before the six `isInline` predicates can migrate.
 5. **Tracing reads `fields*`.** Deletes the refoffs pool and the FK_TAGGED /
    FK_STRUCT split. Acceptance: the five heap GC repros, semi shakeout.
 6. **Mandatory descriptors.** Delete the uniform fallback; fix every site it

@@ -304,7 +304,6 @@ type private St =
       /// bitmask, which cannot say "this slot is an f64" — this is what lets
       /// them handle an INLINE layout of any shape without a per-class vtable
       /// entry, and it is what a flat tuple or generic instantiation needs.
-      TidDesc : Vec<int * (int * int) list>
       /// FK_STRUCT tid -> the byte offsets of its POINTER words (a `layoutOf`-
       /// derived ref-map). Concrete tuples and union payloads register this so
       /// the collector traces only real pointers and skips raw inline scalars.
@@ -351,8 +350,6 @@ type private St =
       WitOff : Dict<int, int>
       /// root slots for the two descriptor arrays: tid -> index, and the flat
       /// `[n, off, kind, off, kind, …]` data
-      mutable DescIdxSlot : int
-      mutable DescDataSlot : int
       }
 
 // reserved class-ids for the built-in shapes that have no declared type name;
@@ -510,8 +507,6 @@ let mutable private gcConsRefTid = 0
 let mutable private gcCmpTblSlot = 0
 let mutable private gcCidEqSlot = 0
 let mutable private gcWitOffSlot = 0
-let mutable private gcDescIdxSlot = 0
-let mutable private gcDescDataSlot = 0
 // identity dispatch ($cmpv/$hashv -> a class' own Equals/GetHashCode/CompareTo):
 // where the vtable lives and how wide a row is. Slots 0/1/2 of every row are
 // reserved for those three; 0 means "not declared, use the structural fold".
@@ -3222,24 +3217,38 @@ let private emitStrCmp (m : Mod) : unit =
 /// word+ref-bitmask encoding can never express. `mode`: 0 compare, 1 equals,
 /// 2 hash. Emits its own `return` on every path that decides.
 let private emitDescWalk (f : Fn) (mode : int) (av : string) (bv : string) : unit =
-    // the descriptor index for $tid, if the program has any descriptors
-    gg f "$roots"; ic f (4 * gcDescIdxSlot); ins f "i32.add"; mem f "i32.load"; ls f "$dt"
-    lg f "$dt"
+    // THE TYPE'S OWN FIELD TABLE — read through the same descriptor everything
+    // else reads. This used to be a separate per-tid table (TidDesc) built only
+    // for pod shapes, which is how the walkers and the collector came to
+    // disagree about what a type contains.
+    //
+    // Guarded on INLINE: a uniform object's fields are one TAGGED WORD each, so
+    // its field types describe values and not slots — reading a float field at
+    // its own width would read a pointer as a double. Those fall through to the
+    // word walk below, exactly as they did when they simply had no descriptor.
+    gg f "$tiidx"; lg f "$tid"; ic f 2; ins f "i32.shl"; ins f "i32.add"; mem f "i32.load"; ls f "$dp"
+    lg f "$dp"; ic f 0; ins f "i32.ne"
+    lg f "$dp"; memOff f "i32.load" (4 * TypeInfo.TIW_INLINE); ic f 0; ins f "i32.ne"; ins f "i32.and"
     ifE f
-    lg f "$dt"; ic f 8; ins f "i32.add"; lg f "$tid"; ic f 2; ins f "i32.shl"; ins f "i32.add"; mem f "i32.load"; ls f "$dix"
-    lg f "$dix"
+    lg f "$dp"; memOff f "i32.load" (4 * TypeInfo.TIW_NFIELDS); ls f "$dn"
+    lg f "$dn"
     ifE f
-    gg f "$roots"; ic f (4 * gcDescDataSlot); ins f "i32.add"; mem f "i32.load"; ls f "$dd"
-    // $dp -> [n, off0, kind0, …]
-    lg f "$dd"; ic f 8; ins f "i32.add"
-    lg f "$dix"; ic f 1; ins f "i32.sub"; ic f 2; ins f "i32.shl"; ins f "i32.add"; ls f "$dp"
-    lg f "$dp"; mem f "i32.load"; ls f "$dn"
+    // the field run: [off0, ti0, off1, ti1, …], each ti a descriptor address
+    lg f "$dp"; memOff f "i32.load" (4 * TypeInfo.TIW_FIELDS); ls f "$dd"
     ic f 0; ls f "$di"
     (if mode = 2 then (ic f 0; ls f "$h"))
     blockE f "$dend"; loopE f "$dgo"
     lg f "$di"; lg f "$dn"; ins f "i32.ge_s"; brIf f "$dend"
-    lg f "$dp"; ic f 4; ins f "i32.add"; lg f "$di"; ic f 3; ins f "i32.shl"; ins f "i32.add"; mem f "i32.load"; ls f "$doff"
-    lg f "$dp"; ic f 8; ins f "i32.add"; lg f "$di"; ic f 3; ins f "i32.shl"; ins f "i32.add"; mem f "i32.load"; ls f "$dk"
+    lg f "$dd"; lg f "$di"; ic f 3; ins f "i32.shl"; ins f "i32.add"; mem f "i32.load"; ls f "$doff"
+    // the slot's load kind comes from the FIELD'S OWN descriptor — the
+    // structure is recursive, so no walker needs its own encoding of what a
+    // type is. A field whose type could not be described reads as one word.
+    lg f "$dd"; ic f 4; ins f "i32.add"; lg f "$di"; ic f 3; ins f "i32.shl"; ins f "i32.add"; mem f "i32.load"; ls f "$dix"
+    ic f 0; ls f "$dk"
+    lg f "$dix"
+    ifE f
+    lg f "$dix"; memOff f "i32.load" (4 * TypeInfo.TIW_LOADKIND); ls f "$dk"
+    endB f
     // load one side's slot at the descriptor's width into the right local
     let loadSide (side : string) (dst : string) (k : int) =
         lg f side; lg f "$doff"; ins f "i32.add"
@@ -5502,6 +5511,8 @@ let private buildTypeInfo (st : St) (internName : string -> int) (typeId : strin
             lit (idx + TypeInfo.TIW_TYID) (typeId name)
             lit (idx + TypeInfo.TIW_KIND) (TypeInfo.kindCode ti.Kind)
             lit (idx + TypeInfo.TIW_SCALARKIND) ti.ScalarKind
+            lit (idx + TypeInfo.TIW_LOADKIND) ti.LoadKind
+            lit (idx + TypeInfo.TIW_INLINE) (if ti.Inline then 1 else 0)
             lit (idx + TypeInfo.TIW_CID) ti.Cid
             lit (idx + TypeInfo.TIW_NAME) (internName name)
             lit (idx + TypeInfo.TIW_NFIELDS) (List.length ti.Fields)
@@ -5576,6 +5587,8 @@ let private buildTypeInfo (st : St) (internName : string -> int) (typeId : strin
             copy TypeInfo.TIW_TYID
             copy TypeInfo.TIW_KIND
             copy TypeInfo.TIW_SCALARKIND
+            copy TypeInfo.TIW_LOADKIND
+            copy TypeInfo.TIW_INLINE
             copy TypeInfo.TIW_NAME
             copy TypeInfo.TIW_NFIELDS
             copy TypeInfo.TIW_NARGS
@@ -5617,20 +5630,16 @@ let private podTid (st : St) (key : string) (layout : Dict<string, int * string>
     let t =
         if List.isEmpty refs || refs = suffix then gcTid st key size FK_TAGGED firstRefWord
         else gcTidRef st key size refs
-    // the field descriptor, recorded once per shape: offsets in layout order
-    if not known then
-        // the SAME splice the comparers walk (TypeInfo.fieldsOfLayout): a
-        // nested inline struct contributes ITS leaves, so the descriptor the
-        // runtime walks and the field list the comparers walk are one
-        // derivation. They used to be two, which is how they came to disagree.
+    // No second field table here any more. The runtime walkers read the TYPE'S
+    // descriptor, which carries this same splice — they used to read a per-tid
+    // copy built right here, and one copy of a fact is the point.
+    if not known && System.Environment.GetEnvironmentVariable "FPP_DESCDBG" = "1" then
         let entries =
             TypeInfo.fieldsOfLayout (typeInfoEnvOf st)
                 (dictPairs layout |> List.map (fun (f, (o, t)) -> (f, o, t)))
             |> List.map (fun (sl : TypeInfo.Slot) -> sl.Offset, descKindOf sl.Ty)
-        vecAdd st.TidDesc (t, entries)
-        if System.Environment.GetEnvironmentVariable "FPP_DESCDBG" = "1" then
-            eprintfn "DESC %s tid=%d size=%d entries=[%s]" key t size
-                (entries |> List.map (fun (o, k) -> string o + ":" + string k) |> String.concat " ")
+        eprintfn "DESC %s tid=%d size=%d entries=[%s]" key t size
+            (entries |> List.map (fun (o, k) -> string o + ":" + string k) |> String.concat " ")
     t
 
 let private podArrOf (st : St) (kind : string) : (Dict<string, int * string> * int) option =
@@ -14428,9 +14437,9 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
           ClassId = dictNew (); CaseClass = dictNew (); WitnessedClasses = dictNew (); ObjWit = dictNew (); CasePod = dictNew (); UnionFlat = dictNew ()
           SlotOf = dictNew (); NSlots = 0; VtBase = 0; TestIds = dictNew (); UsesExn = false
           CellVars = cellScan decls0; CellKind = cellKindScan decls0 (cellScan decls0)
-          FuncRetStruct = dictNew (); FuncParamPlan = dictNew (); FuncParamByRef = dictNew (); BrParamPay = brParamPay; TupleParam = dictNew (); Tids = dictNew (); TidRegs = vecNew (); TidDesc = vecNew (); TidRefoffs = dictNew (); TidNext = TID_FIRST
+          FuncRetStruct = dictNew (); FuncParamPlan = dictNew (); FuncParamByRef = dictNew (); BrParamPay = brParamPay; TupleParam = dictNew (); Tids = dictNew (); TidRegs = vecNew (); TidRefoffs = dictNew (); TidNext = TID_FIRST
           FieldOwnerOf = dictNew ()
-          GcConstData = vecNew (); GcCloData = vecNew (); CloSlot = dictNew (); GlobalSlot = dictNew (); RootNext = 1; TidCid = vecNew (); VtSlot = 0; CmpTblSlot = 0; CidEqSlot = 0; WitOffSlot = 0; WitOff = dictNew (); DescIdxSlot = 0; DescDataSlot = 0 }
+          GcConstData = vecNew (); GcCloData = vecNew (); CloSlot = dictNew (); GlobalSlot = dictNew (); RootNext = 1; TidCid = vecNew (); VtSlot = 0; CmpTblSlot = 0; CidEqSlot = 0; WitOffSlot = 0; WitOff = dictNew () }
     // record layouts, union case tags, and a class-id per declared type (the
     // descriptor word every object of that type carries at offset 0). Records
     // and unions are numbered from CID_FIRST_USER; a union's cases all share
@@ -15626,12 +15635,6 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         st.WitOffSlot <- st.RootNext
         st.RootNext <- st.RootNext + 1
         gcWitOffSlot <- st.WitOffSlot
-        st.DescIdxSlot <- st.RootNext
-        st.RootNext <- st.RootNext + 1
-        st.DescDataSlot <- st.RootNext
-        st.RootNext <- st.RootNext + 1
-        gcDescIdxSlot <- st.DescIdxSlot
-        gcDescDataSlot <- st.DescDataSlot
     rtDeclsLin m
     // An inline (POD) record whose layout holds a field the WORD walk cannot
     // describe gets its own Equals/GetHashCode/CompareTo. $cmpv/$eqv/$hashv
@@ -16522,11 +16525,6 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             // check that compares NOTHING reports agreement too, which is how
             // the first version passed while looking the key up by name.
             let mutable compared = 0
-            // the descriptor's field OFFSETS must match the pod descriptor the
-            // walkers use today, wherever one exists
-            let descByTid = dictNew<int, (int * int) list> ()
-            for tid, entries in vecToList st.TidDesc do
-                if (dictTryFind descByTid tid).IsNone then dictSet descByTid tid entries
             for name, _ in dictPairs st.RecFieldTypes do
                 let ti = TypeInfo.derive env scalarOf name
                 checked_ <- checked_ + 1
@@ -16543,16 +16541,6 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                  | Some c when c <> ti.Cid ->
                      disagreed <- disagreed + 1
                      eprintfn "TICHECK %s cid derived=%d table=%d" name ti.Cid c
-                 | _ -> ())
-                (match dictTryFind st.ClassId name
-                       |> Option.bind (fun c -> dictTryFind st.Tids ("inl:" + string c))
-                       |> Option.bind (fun t -> dictTryFind descByTid t) with
-                 | Some entries when (compared <- compared + 1
-                                      (entries |> List.map fst) <> (ti.Fields |> List.map (fun f -> f.Offset))) ->
-                     disagreed <- disagreed + 1
-                     eprintfn "TICHECK %s offsets derived=[%s] pod=[%s]" name
-                         (ti.Fields |> List.map (fun f -> string f.Offset) |> String.concat " ")
-                         (entries |> List.map (fst >> string) |> String.concat " ")
                  | _ -> ())
             eprintfn "TICHECK %d types checked, %d with a descriptor compared, %d disagreements" checked_ compared disagreed
             // CAN A WITNESS SIMPLY BE A DESCRIPTOR? (PLAN-TYPEINFO stage 2.)
@@ -16591,32 +16579,6 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 dictSet shapes k (match dictTryFind shapes k with Some n -> n + 1 | None -> 1)
             for k, n in dictPairs shapes do
                 eprintfn "TISHAPE %s x%d" k n
-        // tid -> field DESCRIPTOR: an index into the flat data array (0 = the
-        // shape has none, walk it as words). Both are fpprt int arrays whose
-        // data starts past the [tag][len] header.
-        if st.TidNext > 0 && vecLen st.TidDesc > 0 then
-            let descs = vecToList st.TidDesc
-            // the flat data: per shape, [n, off0, kind0, off1, kind1, …]
-            let data = vecNew<int> ()
-            let idxOf = dictNew<int, int> ()
-            for tid, entries in descs do
-                if (dictTryFind idxOf tid).IsNone then
-                    dictSet idxOf tid (vecLen data + 1)
-                    vecAdd data (List.length entries)
-                    for off, k in entries do
-                        vecAdd data off
-                        vecAdd data k
-            ic rf gcIntTid; ic rf st.TidNext; callf rf "$fpallocn"; ls rf "$t"
-            gg rf "$roots"; ic rf (4 * st.DescIdxSlot); ins rf "i32.add"; lg rf "$t"; mem rf "i32.store"
-            for tid, _ in descs do
-                match dictTryFind idxOf tid with
-                | Some ix ->
-                    lg rf "$t"; ic rf (8 + 4 * tid); ins rf "i32.add"; ic rf ix; mem rf "i32.store"
-                | None -> ()
-            ic rf gcIntTid; ic rf (vecLen data); callf rf "$fpallocn"; ls rf "$t"
-            gg rf "$roots"; ic rf (4 * st.DescDataSlot); ins rf "i32.add"; lg rf "$t"; mem rf "i32.store"
-            vecToList data |> List.iteri (fun i w ->
-                lg rf "$t"; ic rf (8 + 4 * i); ins rf "i32.add"; ic rf w; mem rf "i32.store")
         // cid -> CANONICAL cid for structural equality/ordering: a stamped
         // subclass (`Base$inst`) compares as its base, so canonical-built and
         // stamped instances of one logical type are equal when their contents

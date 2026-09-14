@@ -58,6 +58,16 @@ module TypeInfo =
           ScalarKind : int
           /// the ordering class: what `compare` must do with it
           CmpKind : int
+          /// how a SLOT of this type is loaded — width and signedness. 0 means
+          /// "one uniform word", which a walker recurses into.
+          LoadKind : int
+          /// is this type laid out INLINE (its fields at fixed byte offsets,
+          /// scalars raw)? The walkers may only read `Fields` when it is: a
+          /// uniform object's fields are one TAGGED WORD each, so reading a
+          /// float field at its type's width would read a pointer as a double.
+          /// Not the same question as `Kind = KStruct` (by value) — 87 types in
+          /// the adaptive port answer these two differently.
+          Inline : bool
           /// dispatch identity; 0 when the type declares none
           Cid : int
           /// ONE layout: structs and primitives are ALWAYS INLINE. A float
@@ -147,7 +157,11 @@ module TypeInfo =
     /// one word in a slot and 44 bytes on the heap.
     let TIW_OBJSIZE = 13
     let TIW_OBJALIGN = 14
-    let TI_WORDS = 15
+    /// how a slot of this type is LOADED (width and signedness); 0 = one word
+    let TIW_LOADKIND = 15
+    /// 1 when `Fields` describes an INLINE layout a walker may read directly
+    let TIW_INLINE = 16
+    let TI_WORDS = 17
 
     /// the witness ABI's ref-mask, derived from the kind rather than listed:
     /// a scalar rides a raw word, anything heap-shaped is a pointer, and a
@@ -162,7 +176,7 @@ module TypeInfo =
 
     let opaque (n : string) : T =
         { Name = n; Size = 0; Align = 4; ValSize = 4; ValAlign = 4
-          Kind = KOpaque; ScalarKind = 0; CmpKind = 5
+          Kind = KOpaque; ScalarKind = 0; CmpKind = 5; LoadKind = 0; Inline = false
           Cid = 0; Fields = []; Args = []; Cases = [] }
 
     /// The layout facts the derivation needs, supplied by whoever owns them.
@@ -260,7 +274,7 @@ module TypeInfo =
                 Size = s.Bytes; Align = s.Bytes
                 ValSize = s.Bytes; ValAlign = s.Bytes
                 Kind = (if s.Bytes > 4 then KWide else KScalar)
-                ScalarKind = s.BoxKind; CmpKind = cmpOf s
+                ScalarKind = s.BoxKind; CmpKind = cmpOf s; LoadKind = loadKindOf (Some s)
                 Cid = env.Cid name; Args = env.Args name }
         | None ->
 
@@ -290,9 +304,17 @@ module TypeInfo =
                 |> List.map (fun (_, o, t) -> (o, t))
                 |> List.sortBy fst
                 |> List.collect (fun (o, t) -> slotsOf fuel o t)
-            // no inline layout: the uniform form, one WORD per field, each a
-            // reference or a tagged scalar
-            | None -> fs |> List.mapi (fun i (_, t) -> { Offset = 4 * i; Ty = t })
+            // No inline layout: the uniform form, one WORD per field, each a
+            // reference or a TAGGED scalar. The slot type is therefore "" — a
+            // word — and NOT the field's declared type: an `int` field here is
+            // a tagged word, not a raw i32, and a `float` field is a pointer to
+            // a box. Naming the declared type would tell a walker to read eight
+            // bytes of double out of a pointer.
+            //
+            // Offsets are OBJECT-relative like the inline ones. They were
+            // payload-relative, which no reader had noticed only because
+            // nothing read this branch yet.
+            | None -> fs |> List.mapi (fun i _ -> { Offset = env.Header + 4 * i; Ty = "" })
 
         match env.UnionCases name with
         | Some cases ->
@@ -315,6 +337,7 @@ module TypeInfo =
                     | None -> (KRecord, 4, 4)
                 { base0 with
                     Size = size; Kind = kind; ValSize = vs; ValAlign = va
+                    Inline = (match lay with Some _ -> true | None -> false)
                     Cid = env.Cid name; Args = env.Args name
                     Fields = fieldsFrom fs lay }
             | None ->
