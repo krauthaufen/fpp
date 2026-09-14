@@ -113,4 +113,29 @@ let loop =
         acc <- { acc with Turn = { X = float i; Y = float (i * 2) } }
 eq "copy-update-in-a-loop" (showSt acc) "200,400 2,3 1.5 True"
 
+// A GENERIC STRUCT IS A STRUCT, AND BINDING ONE COPIES IT.
+//
+// The by-value ABI names a type through the BARE constructor, so it asked
+// about `G` — which has no layout, because a generic struct has one per
+// INSTANTIATION. No generic struct was therefore passed by value at all, and
+// `let mutable b = a` aliased where F# copies. A plain struct was fine, which
+// is what kept it hidden; the only thing that caught it was a gate running on
+// the other backend.
+[<Struct>]
+type G<'k, 'v> = { mutable Gk : 'k; mutable Gv : 'v }
+
+let gcopy () =
+    let mutable a = { Gk = 1; Gv = 2.5 }
+    let mutable b = a
+    b.Gk <- 9
+    string a.Gk + " " + string b.Gk
+eq "binding a generic struct copies it" (gcopy ()) "1 9"
+
+let gcopy2 () =
+    let mutable a = { Gk = 1; Gv = 2 }
+    let mutable b = a
+    b.Gv <- 7
+    string a.Gv + " " + string b.Gv
+eq "and at another instantiation" (gcopy2 ()) "2 7"
+
 printfn "DONE tests=%d failures=%d" ntests failures

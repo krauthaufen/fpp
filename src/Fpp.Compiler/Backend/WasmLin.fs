@@ -6581,9 +6581,20 @@ let private byrefMin : int =
         if ok && acc > 0 then acc else 6
 
 /// the by-value struct type a type denotes, if any
+/// the BY-VALUE name of a type, or None when it is not passed by value.
+///
+/// Through `typeConName`, which is how every other consumer names a type at an
+/// instantiation: `G<int,int>` is the distinct type `G$<int.int>`, and that is
+/// the name its stamped layout is registered under. This asked about the BARE
+/// `G` instead — which has no layout, because a generic struct only has one
+/// per instantiation — so no generic struct was ever passed by value, and
+/// `let mutable b = a` ALIASED where F# copies. A plain struct was fine, which
+/// is what kept it hidden.
 let private structTyName (st : St) (t : Type) : string option =
     match prune t with
-    | TCon (n, _) when (structAbiOf st n).IsSome -> Some n
+    | TCon (_, _) ->
+        let n = typeConName (prune t)
+        if (structAbiOf st n).IsSome then Some n else None
     | _ -> None
 
 let private funSigOfWith (st : St) (sch : Scheme) (arity : int) (binderStructs : string option list) : (LTy list * LTy) option =
