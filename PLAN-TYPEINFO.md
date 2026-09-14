@@ -146,6 +146,11 @@ cannot see.
    descriptor carries `cases*` rather than the object carrying slots.
 7. **Boxing and stamping read it.** `box`/`unbox`/type tests take the box class
    id from the descriptor; `classify`'s stamp decision reads `kind`.
+   IN PROGRESS: `rawScalarName` and `boxedScalarName` are now readers of
+   `TypeInfo.primitiveOf`, verified against the tables they replaced —
+   `rawScalarName` identically, `boxedScalarName` for every name but `int32`,
+   which the old list had never been told is `int`. What remains are
+   `shapeOfType`/`CmpShape` and `boxedScalar` in Link.
 8. **Later, optional:** drop descriptors provably unused.
 
 ## The target model (settled 2026-09-13)

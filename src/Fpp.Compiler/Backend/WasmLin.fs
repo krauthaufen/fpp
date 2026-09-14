@@ -646,10 +646,20 @@ let private gcArrTidReg (st : St) (shapeKey : string) (sizeBytes : int) (kind : 
 /// downcast and the `:? t as v` binder all have to agree on the set, and a
 /// name in one list but not another is a value that tests true and then
 /// unboxes as a pointer.
+/// which scalars are BOXED into the shared 32-bit box class (CID_BOXW) — the
+/// ones a `:?` test unboxes. Their box kinds are 1..8; kind 9 (the native-width
+/// pair) is deliberately NOT one of them, as it never was.
+///
+/// This answers for ONE name the old list did not: `int32`, which is `int`.
+/// The list had simply never been told the alias. It changes nothing
+/// observable — the sites that ask (a type test, a checked cast) receive the
+/// name already canonicalized, which is why `box 3 :?> int32` works today —
+/// but an alias answering differently from the type it names is how these
+/// lists go wrong in the first place.
 let private boxedScalarName (n : string) : bool =
-    match n with
-    | "int" | "bool" | "char" | "byte" | "sbyte" | "int16" | "uint16" | "uint32" -> true
-    | _ -> false
+    match TypeInfo.primitiveOf n with
+    | Some s -> s.BoxKind >= 1 && s.BoxKind <= 8
+    | None -> false
 
 /// Which scalar a box holds, stored as its first word. Without it every
 /// 32-bit scalar shared one representation, so `box true :? int` was true,
@@ -658,14 +668,18 @@ let private boxedScalarName (n : string) : bool =
 let private scalarKindOf (n : string) : int =
     match TypeInfo.primitiveOf n with Some s -> s.BoxKind | None -> 0
 
+/// does a value of this type ride a RAW machine word — never a pointer, never
+/// scanned or rooted? Read off the primitive table rather than listed: a
+/// non-float primitive of at most a word. (A float32 is a word wide and is not
+/// one of these: it rides an f32 register, not an integer word.)
 let private rawScalarName (n : string) : bool =
-    match n with
-    | "int" | "int32" | "uint32" | "nativeint" | "unativeint"
-    | "bool" | "char" | "int16" | "uint16" | "byte" | "sbyte" -> true
     // a JsObj is a raw HANDLE id into the JS glue's table (linear memory
-    // cannot hold externref) — never a heap pointer, never scanned or rooted
-    | "JsObj" -> true
-    | _ -> false
+    // cannot hold externref), which is not a primitive but is certainly raw
+    if n = "JsObj" then true
+    else
+        match TypeInfo.primitiveOf n with
+        | Some s -> not s.Float && s.Bytes <= 4
+        | None -> false
 
 // the concrete type-constructor a value expression statically denotes, ""
 // when underivable. Bare `print` has no runtime value dispatch on linear (a
