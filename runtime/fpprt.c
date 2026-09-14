@@ -104,7 +104,7 @@ static void log_prepare_gc_(void *data, enum gc_collection_kind kind,
     gc_log_ = e && e[0] == '1';
   }
   gc_count_++;
-  if (gc_log_ && (gc_count_ & 0xf) == 0)
+  if (gc_log_)
     fprintf(stderr, "[gc %u allocated=%llu MB tagged-words-met=%llu ptr-words=%llu]\n",
             gc_count_, (unsigned long long)(counter >> 20),
             (unsigned long long)fpprt_tagged_seen_,

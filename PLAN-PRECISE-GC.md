@@ -92,11 +92,18 @@ ABI).
 
 TWO THINGS MADE IT INVISIBLE:
 
-* **the adaptive gate runs at a 128 MB heap, where the suite never collects.**
-  It passes at 128 and traps at 64 and 32. That program has never been
-  GC-tested. Any gate that exercises the collector must run at a heap size
-  that forces collections — a suite that never collects is testing the
-  allocator.
+* **the adaptive gate ran at a 256 MB heap, where the suite never collected.**
+  Measured, by making `FPP_GC_LOG=1` print every collection rather than every
+  sixteenth: 256 MB gives ZERO. That gate runs the SEMI shakeout — the
+  collector that moves every object on every collection — so it was the best
+  GC test in the suite and it was running none.
+
+  FIXED: it runs at 128 MB, which collects once and passes, and it now FAILS
+  if the run collected nothing at all. A gate that does not collect has not
+  tested the collector, and should say so rather than pass quietly.
+
+  The boundary is where the bug lives: under semi it traps below 96 MB. That
+  is a defect to fix, not a number to tune away.
 * nothing checks a cell's kind against what is stored in it. `FPP_CELLCHK=1`
   now reports that at COMPILE time, where the function is still named; it
   found one real mismatch immediately (an anonymous-typed `let mutable`,

@@ -10950,8 +10950,15 @@ and private coreToLowS (ctx : LowCtx) (e : Expr) : LStmt list =
                 eprintfn "CELLASSIGN in %s: cell is SCANNED, assigned a RAW %s"
                     curFnDbg (rawScalarNameOfExpr rhs)
             | Some RKGen, RKRaw ->
-                eprintfn "CELLASSIGN in %s: cell is WITNESS-KINDED, assigned a RAW %s"
-                    curFnDbg (rawScalarNameOfExpr rhs)
+                eprintfn "CELLASSIGN in %s: cell %s is WITNESS-KINDED, assigned a RAW %s (rhs %s) stamp=[%s]"
+                    curFnDbg v.Name (rawScalarNameOfExpr rhs)
+                    (match rhs with
+                     | EVar (sv, s2) | EVarI (sv, s2, _) -> "var " + sv.Name + " : " + typeString (prune s2.Body)
+                     | EPrim (op, _) -> "prim " + op
+                     | ELit _ -> "lit"
+                     | EApp _ -> "app"
+                     | _ -> "?")
+                    (String.concat "," curStampArgs)
             | _ -> ())
         // a captured mutable: store into its cell (shared with the closure).
         // The VALUE is evaluated first — it can allocate and move the cell —

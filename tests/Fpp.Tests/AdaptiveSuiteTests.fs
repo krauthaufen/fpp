@@ -70,10 +70,29 @@ let adaptiveSuiteTests =
                 let wasmPath = tmp + "/suite.wasm"
                 System.IO.File.WriteAllBytes(wasmPath, bytes)
                 let home = System.Environment.GetFolderPath System.Environment.SpecialFolder.UserProfile
+                // THE HEAP HAS TO BE SMALL ENOUGH THAT IT COLLECTS. At 256 MB
+                // this suite ran to completion without a SINGLE collection —
+                // 100 tests of the allocator and none of the collector, which
+                // is how a GC defect in the ported library sits here unseen.
+                //
+                // This runs the SEMI shakeout, which moves every object on
+                // every collection — so one collection here is worth a great
+                // deal. 128 MB collects once and passes; 256 MB collected
+                // never. Below 96 MB it traps, on a defect this gate has never
+                // been able to see (PLAN-PRECISE-GC.md has the repro and the
+                // diagnosis). That boundary is a bug to fix, not a number to
+                // tune away.
                 let out, err, rc =
                     run (home + "/.wasmtime/bin/wasmtime")
-                        ("run -W function-references=y,gc=y,exceptions=y --env FPPRT_HEAP_MB=256 --preload fpprt=" + Fpp.Tests.WasmRun.reactor + " " + wasmPath)
+                        ("run -W function-references=y,gc=y,exceptions=y --env FPPRT_HEAP_MB=128 --env FPP_GC_LOG=1 --preload fpprt="
+                         + Fpp.Tests.WasmRun.reactor + " " + wasmPath)
                 Expect.equal rc 0 ("the suite runs to exit 0: " + err)
+                // ...and a run that did not collect has not tested the
+                // collector, so it FAILS rather than passing quietly.
+                let collections =
+                    err.Split '\n' |> Array.filter (fun l -> l.StartsWith "[gc ") |> Array.length
+                Expect.isGreaterThan collections 0
+                    "the suite must COLLECT: no collection means the collector was never exercised"
                 let last =
                     out.Split '\n'
                     |> Array.filter (fun l -> l.StartsWith "PASSED ")
