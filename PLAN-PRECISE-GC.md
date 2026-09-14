@@ -90,6 +90,113 @@ pointer — but `WITRAWMASK` counts ZERO occurrences in the corpus, so it is
 theoretical and was left as a counter rather than an unproven change to the GC
 ABI).
 
+## THE CHAIN, TRACED END TO END (2026-09-14)
+
+Caught at the WRITE, at a 512 MB heap where nothing collects — so this is the
+bug itself and not a collection artefact. `FPP_CONSCHECK=stores` on a reactor
+built from `semi`, `FPP_STAMP_DUMP=1` to turn 800M offsets back into names:
+
+    EvaluateAlways_527190$$ref
+      -> Instance_569512$$ref$obj
+        -> MapExt$Index$ElementOperation$<$ref>
+          -> applyDeltaSingleEff$Index$ElementOperation$<$ref>$$ref$...
+            -> binary            (CANONICAL, MapExt)
+              -> Inner ctor      (CANONICAL)
+                -> Node ctor     (CANONICAL, suite.fpp:201493)
+                   cell created with a witness that says REF, value = RAW 4
+
+`$ref` IS THE LIE, AND IT IS NOT A UNIFORM NAME. Link stamps a
+layout-dependent generic whose type argument is still symbolic as
+`MapExt<Index,$ref>` — the comment there reads "nothing observes this layout,
+uniform is the right answer". But uniform means TAGGED-OR-POINTER, and `$ref`
+means POINTER: the clone decides every slot on that basis, takes no witness
+parameters (a stamp has none to take), and so has nothing to ask when the
+value turns out to be a raw int.
+
+WHERE IT COMES FROM, named: `FPP_CLSWHY=1` reports 17 `sym-to-ref` stamps and
+a larger `layout-sym-to-ref` set, of which `MapExt <#K,#V>` (14 sites) and
+`IndexList <#T>` (8) are the ones on this path. Their OWNERS are
+`IndexList<'T>`'s own members — Set, Add, Prepend, Map, Take, Slice. So
+`IndexList<'T>`'s CANONICAL body (shared, generic in 'T, witness-taking)
+demands `MapExt<Index,'T>` as a STAMP at `$ref`, and that stamp asserts 'T is
+a pointer while the very same canonical body is entered with 'T = int.
+
+That is "an int riding unspecialised generic code", seen from the inside: the
+int never rides the uniform path — it rides a path that was specialised for
+the WRONG representation.
+
+TWO FIXES WERE TRIED AND REMOVED, because neither changed the failure and an
+unproven change to a representation boundary is how this class of bug arrives:
+
+* treat `$ref` like `obj` in `coerceToParams`/`coerceToResult`, boxing a raw
+  scalar that crosses into a parameter whose stamp asserts a pointer;
+* judge a CANONICAL callee's type-variable parameter by the name the call
+  gives that variable (`$ref`/`obj` in `EVarI.inst`), since there the claim
+  travels in the witness rather than in the parameter type.
+
+Both are real unsoundnesses in principle. Neither is where this scalar
+crosses — by the time the value reaches those calls it is already TYPED
+`$ref`, so `refKindOfExpr` calls it a reference and there is nothing to box.
+The crossing happens further out, through a closure (`blam920`), where there
+is no scheme to coerce against.
+
+SO THE FIX IS ONE OF TWO DESIGNS, and both are real work:
+
+1. **Specialise through.** `IndexList<'T>`'s members must reach `MapExt` at
+   the instantiation their CALLER has, not at `$ref`. This is the user's rule
+   — "generic code calling generic code should specialize just the same as
+   top level does" — and it is the one that costs no boxing.
+2. **Give the layout-dependent generic a canonical, witness-driven form**, so
+   `MapExt<Index,'T>` inside a generic body stays Canon and decides its slots
+   from the witness (as `lowMkCellW` already does) instead of from a name.
+   Today it cannot: a layout-dependent template is never emitted, so Canon
+   would name a body that specialisation removes — which is exactly why the
+   `$ref` stamp exists.
+
+Boxing is the fallback the user allows ONLY where neither is possible, and it
+has to happen where the value is still known to be a scalar.
+
+## THE INSTRUMENTATION WAS LYING, ALL OF IT (2026-09-14)
+
+Four separate probes reported clean runs while the bug sat in front of them.
+Each is fixed; the pattern is worth more than any one of them — **a checking
+mode that cannot fail is read as evidence, and is worse than no check.**
+
+* **`FPP_CONSCHECK` was INERT.** `fpprt_dbg_live` calls `gc_dbg_live`, a WEAK
+  symbol, and degrades to "always live" when it is missing. It was missing:
+  NOTHING defined it, in semi.c or anywhere. CLAUDE.md states it "exists only
+  in semi.c" — that was stale, by an unknown number of vendored-GC updates.
+  Three clean runs of the adaptive suite "proved" no cell was ever handed a
+  raw scalar; they proved the check was dead code. Implemented in semi.c, and
+  a missing one now says so on stderr rather than answering "fine".
+* **`--preload` is IGNORED by `fpp build --gc`,** which MERGES the reactor at
+  build time. So every reactor rebuild had no effect on those artefacts, and
+  the checks ran against whatever was baked in — the mmc reactor, where
+  `gc_dbg_live` does not exist either. Use `FPP_REACTOR=<semi>` at BUILD time.
+  The harness's `EmitProgramWasmPreload` path is the one `--preload` serves.
+* **`FPPRT_ROOTCHECK` fired on correct code.** A copying collector stores the
+  forwarding address IN THE HEADER WORD, so a perfectly good edge to an
+  already-forwarded object reads an EVEN header. The check called that a bad
+  field and aborted: it fingered `Index`, a one-field class whose one field is
+  a genuine reference, and sent a diagnosis after a compiler bug that was not
+  there. `fpprt_plausible_ref_` follows one hop of forwarding now.
+* **The store and read checks fired on correct raw scalars.** They validated
+  EVERY store and every register read, so a stamped clone's raw int — even,
+  not a live object, entirely correct — tripped them. A four-line program that
+  does nothing wrong aborted (site 1829), and because the trap is on first hit
+  no real finding downstream could ever run. The store check asks
+  `fpprt_slot_is_ref` now — the collector's OWN table, which is the only claim
+  worth testing — and the read check, which has no destination to ask about,
+  is split onto `FPP_CONSCHECK=1` while `FPP_CONSCHECK=stores` keeps the
+  sound half.
+
+New affordances: `FPP_TID_DUMP=1` also dumps cid -> class name (a runtime tid
+otherwise resolves to a shape key like `s:151:1:0:r` and stops there);
+`FPP_STAMP_DUMP=1` maps an 800M offset back to its mangled instantiation;
+`FPP_CLSWHY=1` names every place a scalar is demoted onto a pointer-asserting
+name; `FPPRT_ROOTCHECK=2` reports and continues instead of aborting on the
+first; `FPPRT_LIVEPROBE=1` checks the checker.
+
 TWO THINGS MADE IT INVISIBLE:
 
 * **the adaptive gate ran at a 256 MB heap, where the suite never collected.**

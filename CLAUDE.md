@@ -2411,11 +2411,18 @@ exhausting it traps instead of quietly corrupting whatever follows.
 
 Two things about the hunt are worth keeping:
 
-* **`FPP_CONSCHECK` degrades to a no-op under mmc.** `gc_dbg_live` exists
-  only in `semi.c` and is declared WEAK, so under the default collector the
-  check silently answers "always live". It found nothing for an hour because
-  it was not running. Use the semi reactor for it — and note that the semi
-  reactor is `fpprt_reactor.wasm`, with no suffix.
+* **`FPP_CONSCHECK` degrades to a no-op without `gc_dbg_live`.** It is a WEAK
+  symbol and the check answers "always live" when it is missing. It WAS
+  missing outright — nothing defined it anywhere, so the mode validated
+  nothing while reporting clean runs. It is implemented in `semi.c` now, and
+  a build without it prints that it is inert rather than staying quiet. Use
+  the semi reactor (`fpprt_reactor.wasm`, no suffix).
+* **`--preload` does nothing for `fpp build --gc` output.** That path MERGES
+  the reactor into the module at BUILD time, so rebuilding a reactor and
+  passing `--preload` changes nothing — the artefact keeps what was baked in.
+  Select it with `FPP_REACTOR=<path>` at build time. Only the harness's
+  `EmitProgramWasmPreload` artefacts (the adaptive gate's `suite.wasm`) take
+  a preloaded reactor.
 * **`FPPRT_ROOTCHECK=1`** (fpprt-embedder.h, wasm only) validates every
   range root before it is traced — the header word must be an odd
   `(tid<<1)|1` for a registered tid — and prints the slot index, the slot's

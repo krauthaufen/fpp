@@ -791,3 +791,24 @@ void* gc_reactivate_for_call(struct gc_mutator *mut,
   // Can't be threads, then there won't be collection.
   return f(mut, data);
 }
+
+/* DEBUG (FPP_CONSCHECK builds): is `ref` a plausible LIVE value right now?
+ *
+ * fpprt.c declares this weak and degrades to "always live" when it is
+ * missing — and it WAS missing: nothing defined it, so every FPP_CONSCHECK
+ * build silently validated nothing. Three clean runs of the adaptive suite
+ * "proved" a cell was never handed a raw scalar; they proved only that the
+ * check was dead code.
+ *
+ * Live means: inside the region the mutator allocates from (to_space between
+ * a collection and now), or in the large-object space. A raw scalar like 100
+ * is neither, which is the whole point.
+ */
+int gc_dbg_live(struct gc_heap *heap, struct gc_ref ref) {
+  uintptr_t addr = gc_ref_value(ref);
+  if (!addr || (addr & 1)) return 1;
+  struct semi_space *space = heap_semi_space(heap);
+  if (addr - space->to_space.base < space->to_space.active_size) return 1;
+  if (addr - space->from_space.base < space->from_space.active_size) return 1;
+  return large_object_space_contains(heap_large_object_space(heap), ref);
+}

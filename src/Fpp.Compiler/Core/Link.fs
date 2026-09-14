@@ -28,6 +28,10 @@ let intStampNarrow = true
 /// variable: nothing there names the type, so the slot is a uniform word and a
 /// scalar in it must be tagged. The other Canon case — a concrete REFERENCE
 /// argument — shares one body on purpose and never carries a scalar.
+/// how many type ARGUMENTS were stamped as `$ref` because they were still
+/// symbolic — each one an assertion that a value is a pointer, made without
+/// knowing what the value is
+let mutable refStampCount = 0
 let mutable classifyCanonVar = 0
 let mutable classifyCanonRef = 0
 let mutable classifyStamp = 0
@@ -765,6 +769,10 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
     // the same path:offset, corrupting whichever the function table kept) and
     // from every Lower bias zone (<=632M) and alphaRename (1G+).
     let mutable stampNext = 800000000
+    // FPP_STAMP_DUMP=1: offset -> mangled name. A runtime backtrace names a
+    // stamped clone by its 800M offset and nothing else could turn that back
+    // into "which instantiation is this".
+    let stampDump = System.Environment.GetEnvironmentVariable "FPP_STAMP_DUMP" = "1"
     let stampOffsetOf (baseOffset : int) (mangled : string) : int =
         match dictTryFind stampOffsets mangled with
         | Some o -> o
@@ -773,8 +781,10 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
             stampNext <- stampNext + 1
             dictSet stampOffsets mangled o
             dictSet stampOrigins o baseOffset
+            (if stampDump then eprintfn "STAMP %d = %s" o mangled)
             o
     let mutable cappedWarned = false
+    let mutable capOwner = "?"
     let capInst (i : string list) : string list =
         i |> List.map (fun t ->
             let mutable depth = 0
@@ -795,7 +805,16 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
             // forward one — so every use of it inside fell back to the UNKNOWN
             // witness. Nothing observes such an argument's layout either, which
             // is exactly what the uniform name means.
-            elif t.Contains "#" then "$ref"
+            elif t.Contains "#" then
+                // `$ref` ASSERTS POINTER. That is not what "nothing observes
+                // this layout" means — uniform is tagged-or-pointer — and when
+                // the clone is reached with a raw scalar the assertion is
+                // simply false: every slot it decides is then wrong, and the
+                // collector follows an integer.
+                (if System.Environment.GetEnvironmentVariable "FPP_CLSWHY" = "1" then
+                    eprintfn "CLSWHY sym-to-ref %s in %s" t capOwner)
+                refStampCount <- refStampCount + 1
+                "$ref"
             else t)
 
     // rewrite EVarI uses: struct instantiations point at the stamped clone,
@@ -808,6 +827,7 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
     /// PRODUCED during rewriting (rather than walked over) has to enqueue the
     /// work itself — `mapExpr` never revisits what its callback returns.
     let stampRef (v : VarId) (sch : Scheme) (i : string list) (fallback : Expr) : Expr =
+        capOwner <- v.Name + " <- (stampRef)"
         let i = capInst i
         let key = (v.Path, v.Offset)
         match dictTryFind bodies key with
@@ -1080,6 +1100,10 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                             // and nothing observes its layout here. Uniform
                             // is the right answer, and it keeps the use from
                             // naming a template that specialization removes.
+                            (if System.Environment.GetEnvironmentVariable "FPP_CLSWHY" = "1"
+                                && inst |> List.exists (fun t -> t = "" || t.Contains "#") then
+                                eprintfn "CLSWHY layout-sym-to-ref %s <%s> in %s"
+                                    v.Name (String.concat "," inst) owner)
                             Stamp (inst |> List.map (fun t -> if t = "" || t.Contains "#" then "$ref" else t))
                         elif nameless then
                             Unclassifiable "the type argument has no name to specialize on"
@@ -1109,10 +1133,20 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                 // spliced at their template's position, not appended.
                 let cls =
                     match cls with
-                    | Stamp _ ->
+                    | Stamp si ->
                         (match dictTryFind bodies (v.Path, v.Offset) with
                          | Some (_,_,_,ELam _) -> cls
-                         | Some _ -> if (dictTryFind stampableStatic (v.Path, v.Offset)) = Some true then cls else Canon
+                         | Some _ ->
+                            if (dictTryFind stampableStatic (v.Path, v.Offset)) = Some true then cls
+                            else
+                                // A SCALAR DEMOTED ONTO THE UNIFORM PATH. The
+                                // comment below says a scalar "rides its box"
+                                // here — that stopped being true when
+                                // intStampNarrow made a narrow int a RAW word.
+                                (if System.Environment.GetEnvironmentVariable "FPP_CLSWHY" = "1"
+                                    && si |> List.exists (fun t -> t = "int" || (match TypeInfo.primitiveOf t with Some _ -> true | None -> false)) then
+                                    eprintfn "CLSWHY demote-value %s@%s:%d <%s> in %s" v.Name v.Path v.Offset (String.concat "," si) owner)
+                                Canon
                          | None -> cls)
                     | other -> other
                 (match cls with
@@ -1137,6 +1171,7 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                      // type. `EVar` here is the wasm-GC shape (no witnesses).
                      if stampScalars then EVarI (v, sch, inst) else EVar (v, sch)
                  | Stamp i0 ->
+                     capOwner <- v.Name + " <- " + owner
                      let i = capInst i0
                      let mangled = mangleFor v i
                      let key = (v.Path, v.Offset)

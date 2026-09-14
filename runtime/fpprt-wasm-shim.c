@@ -144,6 +144,29 @@ struct fpprt_type_intern {
 };
 extern struct fpprt_type_intern *fpprt_types_;
 extern uint32_t fpprt_ntypes_;
+
+/* DEBUG (FPP_CONSCHECK builds): WILL THE COLLECTOR FOLLOW THIS SLOT?
+ *
+ * The store checks used to validate every store, so a raw int written to a
+ * slot the compiler correctly knows is raw tripped them — a four-line correct
+ * program aborted, and the false positive masked every real finding after it.
+ * The only claim worth testing is the collector's own, so ask the table the
+ * collector reads rather than guessing from the value. */
+int fpprt_slot_is_ref(uint32_t obj, uint32_t byteoff) {
+  if (!obj || (obj & 1)) return 0;
+  uintptr_t tag = *(uintptr_t *)(uintptr_t)obj;
+  if (!(tag & 1) || (tag >> 1) >= fpprt_ntypes_) return 0;
+  struct fpprt_type_intern *t = &fpprt_types_[tag >> 1];
+  if (t->kind == 0u /* STRUCT */) {
+    for (uint32_t i = 0; i < t->nrefs; i++)
+      if (t->refoffs[i] == byteoff) return 1;
+    return 0;
+  }
+  if (t->kind == 5u /* TAGGED */)
+    return byteoff / sizeof(uintptr_t) >= t->nrefs;
+  return 0;
+}
+
 uint32_t fpprt_tid_scans(uint32_t tid, uint32_t off) {
   if (tid >= fpprt_ntypes_) return 1; /* unknown: conservatively a pointer */
   struct fpprt_type_intern *t = &fpprt_types_[tid];

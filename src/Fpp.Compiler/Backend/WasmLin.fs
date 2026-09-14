@@ -546,8 +546,13 @@ let private importFpprt (m : Mod) : unit =
     importFn m "fpprt" "fpprt_alloc" "$fpalloc" [ "i32" ] [ "i32" ]
     importFn m "fpprt" "fpprt_inline_hp_addr" "$fphp" [] [ "i32" ]
     importFn m "fpprt" "fpprt_inline_limit_addr" "$fplim" [] [ "i32" ]
-    if System.Environment.GetEnvironmentVariable "FPP_CONSCHECK" = "1" then
+    // the import is what the checks CALL, so its gate must accept every
+    // spelling the checks do — "stores" without it emitted calls to a
+    // function with no index and killed the emitter
+    if (match System.Environment.GetEnvironmentVariable "FPP_CONSCHECK" with
+        | "1" | "stores" -> true | _ -> false) then
         importFn m "fpprt" "fpprt_dbg_live" "$fpdbglive" [ "i32" ] [ "i32" ]
+        importFn m "fpprt" "fpprt_slot_is_ref" "$fpslotref" [ "i32"; "i32" ] [ "i32" ]
     importFn m "fpprt" "fpprt_alloc_array" "$fpallocn" [ "i32"; "i32" ] [ "i32" ]
     importFn m "fpprt" "fpprt_register_type_s" "$fpreg" [ "i32"; "i32"; "i32"; "i32"; "i32"; "i32" ] []
     importFn m "fpprt" "fpprt_add_static_roots" "$fproots" [ "i32"; "i32" ] []
@@ -6019,6 +6024,13 @@ let private coerceToResult (sch : Scheme) (nps : int) (body : Expr) : Expr =
                   && refKindOfExpr body = RKRaw -> boxRawE body
     | _ -> body
 
+/// UNPROVEN VARIANTS WERE TRIED HERE AND REMOVED, so they are not retried:
+/// treating `$ref` like `obj` (a parameter whose stamp asserts a pointer),
+/// and judging a canonical callee's type-variable parameter by the NAME the
+/// call gives that variable (`$ref`/`obj` in `EVarI.inst`). Both are real
+/// unsoundnesses in principle and NEITHER changed the adaptive suite's
+/// failure — the raw scalar does not cross at a call this sees. Boxing costs
+/// allocation, so neither was kept without a repro that needs it.
 let private coerceToParams (sch : Scheme) (args : list<Expr>) : list<Expr> =
     let rec paramTys (t : Type) (n : int) : list<Type> =
         if n = 0 then []
@@ -7046,12 +7058,45 @@ let private desugarRefTemps =
 // function-position on purpose: a TOP-LEVEL env read became a trapping
 // stub INIT on the wasm-GC backend under self-host (BinDriver stubs value
 // inits with unreachable; every probe precedent reads the env inline)
-let private consCheckOn () = System.Environment.GetEnvironmentVariable "FPP_CONSCHECK" = "1"
+let private consCheckOn () =
+    match System.Environment.GetEnvironmentVariable "FPP_CONSCHECK" with
+    | "1" | "stores" -> true
+    | _ -> false
+/// THE READ SIDE HAS FALSE POSITIVES, and they mask the write side entirely.
+/// `chkReadE` validates EVERY register/slot read that the compiler did not
+/// route through `VarScalar` — which includes a stamped clone's RAW int
+/// parameter, a perfectly correct value that is even and is not a live
+/// object. A four-line program doing nothing wrong trips it (site 1829), and
+/// because it traps on the first hit, no store check downstream ever runs.
+/// `FPP_CONSCHECK=stores` keeps the write checks, which have no such gap:
+/// they fire only where the compiler CLAIMS a slot holds a pointer.
+let private consReadCheckOn () = System.Environment.GetEnvironmentVariable "FPP_CONSCHECK" = "1"
+/// The store check ASKED OF THE COLLECTOR. `objReg`/`off` name the
+/// destination slot, and `$fpslotref` answers whether a collection will
+/// follow it — which is the only claim worth validating. The value-only form
+/// below cannot ask, so it fires on every store and a correct raw scalar
+/// trips it; that false positive aborted a four-line program and hid every
+/// real finding behind it.
+let private chkStoreAt (objReg : int) (off : int) (reg : int) : LStmt list =
+    if consCheckOn () then
+        // print the offending VALUE before trapping: "is it a raw scalar or a
+        // stale pointer" is the whole question, and the two want opposite
+        // investigations. A stale pointer is a rooting bug; a small integer is
+        // a representation one.
+        [ LIf (LPrim (AndW, [ LCall ("$fpslotref", [ LGet (wReg objReg); LConstW off ])
+                              LPrim (EqW, [ LPrim (AndW, [ LGet (wReg reg); LConstW 1 ]); LConstW 0 ]) ]),
+               [ LIf (LPrim (EqW, [ LCall ("$fpdbglive", [ LGet (wReg reg) ]); LConstW 0 ]),
+                      [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LConstW off ]) ])
+                        LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LGet (wReg reg) ]) ])
+                        LTrap ], []) ], []) ]
+    else []
+
 let private chkStoreStmts (reg : int) : LStmt list =
     if consCheckOn () then
         [ LIf (LPrim (EqW, [ LPrim (AndW, [ LGet (wReg reg); LConstW 1 ]); LConstW 0 ]),
                [ LIf (LPrim (EqW, [ LCall ("$fpdbglive", [ LGet (wReg reg) ]); LConstW 0 ]),
-                      [ LTrap ], []) ], []) ]
+                      [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LGet (wReg reg) ]) ])
+                        LTrap ], []) ], []) ]
     else []
 
 /// Can this operand be evaluated UNCONDITIONALLY? `select` computes both
@@ -8818,7 +8863,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
          | Some i ->
              if gc then
                  let ra, rb, pre = evalRooted ctx r v
-                 LDo (pre @ chkStoreStmts rb @ [ LStore (W, LGet (wReg ra), HDR + 4 * i, LGet (wReg rb)) ], lowInt 0)
+                 LDo (pre @ chkStoreAt ra (HDR + 4 * i) rb @ [ LStore (W, LGet (wReg ra), HDR + 4 * i, LGet (wReg rb)) ], lowInt 0)
              else LDo ([ LStore (W, coreToLowE ctx r, HDR + 4 * i, coreToLowE ctx v) ], lowInt 0)
          | None ->
              vecAdd st.Warnings ("field-site trap: '" + fname + "' unresolved (owner '" + owner + "') in " + curFnDbg)
@@ -9530,7 +9575,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         // allocating value.
         if gc then
             let ra, rb, pre = evalRooted ctx c v
-            LDo (pre @ chkStoreStmts rb @ [ LStore (W, LGet (wReg ra), cellOff (), LGet (wReg rb)) ], lowInt 0)
+            LDo (pre @ chkStoreAt ra (cellOff ()) rb @ [ LStore (W, LGet (wReg ra), cellOff (), LGet (wReg rb)) ], lowInt 0)
         else LDo ([ LStore (W, coreToLowE ctx c, cellOff (), coreToLowE ctx v) ], lowInt 0)
     | EApp (EUnknown "$forcecell", [ r ]) -> coreToLowE ctx r
     | EApp (EUnknown "$str.StartsWith", [ s; p ]) -> lowCallR ctx "$str_starts" [ s; p ]
@@ -10965,8 +11010,21 @@ and private coreToLowS (ctx : LowCtx) (e : Expr) : LStmt list =
         // and the cell pointer is read after (a Slotted read sees the GC-updated
         // address), so the store never hits the cell's dead pre-GC copy.
         let t = freshTmp ctx
-        [ LSet (wReg t, coreToLowE ctx rhs)
-          LStore (W, lowVarStore ctx (key v), cellOff (), LGet (wReg t)) ]
+        // FPP_CONSCHECK=1: the OTHER write to a cell. `$cellset` has been
+        // checked all along and `lowMkCellW` checks creation — this path had
+        // neither, which is why a raw scalar reaching a scanned cell was only
+        // ever caught by the collector, long afterwards and elsewhere.
+        // A RAW cell legitimately holds a raw word, so the check cannot be
+        // static: compare the cell's own header against the raw-cell tid and
+        // only validate when it is one of the SCANNED forms.
+        let chk =
+            if gc && consCheckOn () then
+                let c = freshTmp ctx
+                [ LSet (wReg c, lowVarStore ctx (key v)) ] @ chkStoreAt c (cellOff ()) t
+            else []
+        [ LSet (wReg t, coreToLowE ctx rhs) ]
+        @ chk
+        @ [ LStore (W, lowVarStore ctx (key v), cellOff (), LGet (wReg t)) ]
     | EAssign (v, rhs) when (dictTryFind ctx.Slotted (key v)).IsSome ->
         // a shadow-stack-rooted ref local: write the new value into its root slot
         if consCheckOn () then
@@ -11850,7 +11908,7 @@ and private lowCallR (ctx : LowCtx) (fn : string) (args : Expr list) : LExpr =
 /// a stale env/slot/register edge traps HERE, the reader in the backtrace,
 /// after naming the variable and site on stderr
 and private chkReadE (ctx : LowCtx) (tag : string) (e : LExpr) : LExpr =
-    if consCheckOn () then
+    if consReadCheckOn () then
         let t = freshTmp ctx
         chkSite <- chkSite + 1
         let site = chkSite
@@ -17005,7 +17063,10 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         // scans nothing, which is exactly an all-scalar tuple/union.
         callf rf "$refoffsbase"; ls rf "$ro"
         if System.Environment.GetEnvironmentVariable "FPP_TID_DUMP" = "1" then
+            // a shape key names a CID, not a type; without the cid->name map a
+            // runtime BADFIELD tid resolves to "s:151:1:0:r" and stops there
             for k, t in dictPairs st.Tids do eprintfn "TID %d = %s" t k
+            for c, nm in dictPairs classNameOfCid do eprintfn "CID %d = %s" c nm
         let mutable roCur = 0
         for tid, size, kind, start in vecToList st.TidRegs do
             match dictTryFind st.TidRefoffs tid with

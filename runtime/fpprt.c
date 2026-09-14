@@ -94,6 +94,7 @@ static int gc_log_ = -1;
  * if one never turns up, the form is carrying nothing. Reported with
  * FPP_GC_LOG=1 at every collection. */
 uint64_t fpprt_tagged_seen_ = 0;
+uint64_t fpprt_badfield_ = 0;
 uint64_t fpprt_tagged_ptr_ = 0;
 
 static unsigned gc_count_ = 0;
@@ -109,6 +110,9 @@ static void log_prepare_gc_(void *data, enum gc_collection_kind kind,
             gc_count_, (unsigned long long)(counter >> 20),
             (unsigned long long)fpprt_tagged_seen_,
             (unsigned long long)fpprt_tagged_ptr_);
+  if (fpprt_badfield_)
+    fprintf(stderr, "[gc %u BADFIELDS=%llu]\n", gc_count_,
+            (unsigned long long)fpprt_badfield_);
 }
 #ifdef FPP_GC_CENSUS
 size_t fpprt_census_[4096];
@@ -187,6 +191,8 @@ const char *fpprt_type_name(uint32_t tid) {
 
 /* ---- lifecycle --------------------------------------------------------- */
 
+void fpprt_liveprobe_(void);
+
 void fpprt_init(const struct fpprt_opts *opts) {
   size_t heap_bytes = (opts && opts->heap_bytes) ? opts->heap_bytes
                                                  : 16 * 1024 * 1024;
@@ -239,6 +245,7 @@ void fpprt_init(const struct fpprt_opts *opts) {
     0, FPPRT_KIND_REF_ARRAY, 0, NULL, "$refarray" });
   fpprt_register_type(FPPRT_TID_HASHBOX, (struct fpprt_type){
     sizeof(uintptr_t), FPPRT_KIND_SCALAR_ARRAY, 0, NULL, "$hashbox" });
+  fpprt_liveprobe_();
 }
 
 /* ---- allocation -------------------------------------------------------- */
@@ -310,8 +317,29 @@ extern int gc_dbg_live(struct gc_heap *heap, struct gc_ref ref)
     __attribute__((weak));
 int fpprt_dbg_live(uint32_t p) {
   if (!p || (p & 1)) return 1;
-  if (!gc_dbg_live) return 1;
+  if (!gc_dbg_live) {
+    /* THE CHECK IS DEAD AND SAYS SO. This degraded to "always live" for
+     * however long nothing defined gc_dbg_live, and a FPP_CONSCHECK build
+     * then validated nothing while reporting a clean run. Silence is the one
+     * answer a checking mode must never give. */
+    static int warned = 0;
+    if (!warned) {
+      warned = 1;
+      fprintf(stderr, "fpprt: FPP_CONSCHECK is INERT — no gc_dbg_live in this "
+                      "collector; use the semi reactor\n");
+    }
+    return 1;
+  }
   return gc_dbg_live(heap_, gc_ref((uintptr_t)p));
+}
+
+/* FPPRT_LIVEPROBE=1: does the FPP_CONSCHECK probe actually reject a raw
+ * scalar? A checking mode that answers "fine" to everything is worse than no
+ * checking mode, because it is READ as evidence. */
+void fpprt_liveprobe_(void) {
+  if (!getenv("FPPRT_LIVEPROBE")) return;
+  fprintf(stderr, "LIVEPROBE gc_dbg_live=%p live(100)=%d live(0)=%d\n",
+          (void *)gc_dbg_live, fpprt_dbg_live(100), fpprt_dbg_live(0));
 }
 
 void fpprt_write_ref(fpprt_ref o, uint32_t byteoff, fpprt_ref v) {

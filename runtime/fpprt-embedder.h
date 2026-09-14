@@ -38,7 +38,10 @@ extern uint32_t fpprt_ntypes_;
 static inline int fpprt_rootcheck_(void) {
 #ifdef __wasm__
   static int v = -1;
-  if (v < 0) { const char *s = getenv("FPPRT_ROOTCHECK"); v = (s && *s == '1'); }
+  if (v < 0) {
+    const char *s = getenv("FPPRT_ROOTCHECK");
+    v = (s && *s == '1') ? 1 : ((s && *s == '2') ? 2 : 0);
+  }
   return v;
 #else
   /* wasm only: a RANGE root is the wasm backend's shadow stack, and the probe
@@ -58,6 +61,7 @@ struct fpprt_header { uintptr_t tag; };
 
 /* census of what the TAGGED walk meets (see gc_trace_object) */
 extern uint64_t fpprt_tagged_seen_;
+extern uint64_t fpprt_badfield_;
 extern uint64_t fpprt_tagged_ptr_;
 
 #define GC_EMBEDDER_EPHEMERON_HEADER struct fpprt_header header;
@@ -112,6 +116,29 @@ extern size_t fpprt_census_[4096];
 #endif
 
 
+#ifdef __wasm__
+/* DEBUG (FPPRT_ROOTCHECK=1): is `v` a plausible edge — an address whose header
+ * is an odd (tid<<1)|1 of a registered type?
+ *
+ * A COPYING COLLECTOR MAKES THIS SUBTLER THAN IT LOOKS. `gc_object_forward_
+ * nonatomic` overwrites the header with the object's NEW address, so a
+ * perfectly good edge to an already-forwarded object reads an EVEN header. The
+ * first version of this check called that a bad field and aborted on it — it
+ * fingered `Index`, a one-field class whose one field is a genuine reference,
+ * and sent me chasing a compiler bug that was not there. Follow one hop of
+ * forwarding before passing judgement. */
+static inline int fpprt_plausible_ref_(uintptr_t v) {
+  uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+  if (!v || (v & 1) || v + sizeof(uintptr_t) > lim) return 0;
+  uintptr_t hv = *(uintptr_t *)v;
+  if (hv & 1) return (hv >> 1) < fpprt_ntypes_;
+  /* even: a forwarding pointer. The object it names must be a real one. */
+  if (!hv || hv + sizeof(uintptr_t) > lim) return 0;
+  uintptr_t hv2 = *(uintptr_t *)hv;
+  return (hv2 & 1) && ((hv2 >> 1) < fpprt_ntypes_);
+}
+#endif
+
 static inline size_t gc_trace_object(struct gc_ref ref,
                                      void (*visit)(struct gc_edge edge,
                                                    struct gc_heap *heap,
@@ -149,17 +176,13 @@ static inline size_t gc_trace_object(struct gc_ref ref,
         if (fpprt_rootcheck_() && *slot && !(*slot & 1)) {
           uintptr_t v = *slot;
           uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
-          uintptr_t hv = 0;
-          int ok = 0;
-          if (v + sizeof(uintptr_t) <= lim) {
-            hv = *(uintptr_t *)v;
-            ok = (hv & 1) && ((hv >> 1) < fpprt_ntypes_);
-          }
-          if (!ok) {
+          uintptr_t hv = (v + sizeof(uintptr_t) <= lim) ? *(uintptr_t *)v : 0;
+          if (!fpprt_plausible_ref_(v)) {
             fprintf(stderr,
-                    "BADFIELD tid=%zu kind=struct refslot=%u off=%u at=0x%08x "
+                    "BADFIELD tid=%zu <%s> kind=struct refslot=%u off=%u at=0x%08x "
                     "val=0x%08x hdr=0x%08x\n",
-                    (size_t)(tag >> 1), (unsigned)i, (unsigned)t->refoffs[i],
+                    (size_t)(tag >> 1), t->name ? t->name : "?",
+                    (unsigned)i, (unsigned)t->refoffs[i],
                     (unsigned)(uintptr_t)slot, (unsigned)v, (unsigned)hv);
             abort();
           }
@@ -189,17 +212,20 @@ static inline size_t gc_trace_object(struct gc_ref ref,
         for (uint32_t i = t->nrefs; i < n; i++) {
           uintptr_t v = w[i];
           if (!v || (v & 1)) continue;
+          if (fpprt_plausible_ref_(v)) continue;
           uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
-          uintptr_t hv = 0;
-          if (v + sizeof(uintptr_t) <= lim) {
-            hv = *(uintptr_t *)v;
-            if ((hv & 1) && (hv >> 1) < fpprt_ntypes_) continue;
-          }
+          uintptr_t hv = (v + sizeof(uintptr_t) <= lim) ? *(uintptr_t *)v : 0;
           fprintf(stderr,
-                  "BADFIELD tid=%zu kind=tagged slot=%u of=%u at=0x%08x "
+                  "BADFIELD tid=%zu <%s> kind=tagged slot=%u of=%u at=0x%08x "
                   "val=0x%08x hdr=0x%08x\n",
-                  (size_t)(tag >> 1), (unsigned)i, (unsigned)n,
+                  (size_t)(tag >> 1), t->name ? t->name : "?",
+                  (unsigned)i, (unsigned)n,
                   (unsigned)(uintptr_t)&w[i], (unsigned)v, (unsigned)hv);
+          /* FPPRT_ROOTCHECK=2: report and keep going (skipping the bad edge)
+           * rather than abort on the first. ONE bad cell among millions reads
+           * as memory corruption; many, all from one creator, reads as a
+           * systematic compiler bug — and those want opposite investigations. */
+          if (fpprt_rootcheck_() == 2) { fpprt_badfield_++; continue; }
           abort();
         }
 #endif
