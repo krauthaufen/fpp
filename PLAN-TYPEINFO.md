@@ -157,8 +157,29 @@ cannot see.
 
    The compile-time COUNT is still nine, because the descriptor may record no
    arguments (an unstamped canonical instance) and the uniform witness stays
-   as the runtime else-branch. Deleting it for good is what is left of this
-   stage.
+   as the runtime else-branch.
+
+   WHAT IS ACTUALLY LEFT, measured on the adaptive port — 41 fallbacks of
+   12,310 witness arguments, in five kinds:
+
+   | kind | n | what it is |
+   |---|---|---|
+   | `argdesc-noargs` | 13 | the runtime else-branch above: the type records no arguments. LEGITIMATE — a canonical instance really does hold uniform words. |
+   | `call-nochannel:*` | 12 | a witness-less body calling a generic function where the variable is NOT a type argument of any argument's type (`empty` takes none at all). The answer is on `self`. |
+   | `stamparg` | 4 | a stamped clone's own argument. |
+   | `slot-unnamed` / `slot-freevar` | 5 | the slot-witness ABI, where the row names fewer types than the member needs. |
+   | `call-unnamed:min/max` | 2 | a call whose instantiation was never recorded. |
+
+   THE NEXT STEP, and it is a deletion rather than an addition. A Canon
+   generic class' method already reads its class-param witnesses off `self` —
+   from a WITNESS AREA stored in every instance at construction, located
+   through the `WitOff` side table. That area exists because the object could
+   not name its own type. It can now: `self`'s descriptor records its generic
+   arguments, and a descriptor is a witness. Sourcing `selfPreamble` from the
+   descriptor instead would delete the per-object witness area, the `WitOff`
+   table, and the construction-time stores that fill it — and it would cover
+   the classes that never got an area at all, which is exactly the
+   `call-nochannel` twelve.
 7. **Boxing and stamping read it.** `box`/`unbox`/type tests take the box class
    id from the descriptor; `classify`'s stamp decision reads `kind`.
    IN PROGRESS: `rawScalarName` and `boxedScalarName` are now readers of
