@@ -161,4 +161,22 @@ test "right-downcast-works" (((box true : obj) :?> bool) = true)
 test "unbox-checks-too" ((try ignore (unbox<int> (box true)); false with _ -> true))
 test "unbox-right-type" (unbox<bool> (box true) = true)
 
+// A BOX CARRIES THE TYPE IT WAS GIVEN, through a CONVERSION as well as a
+// literal. `byte 7` reaches the backend as `byte#i 7`, whose head is an
+// unknown rather than a scheme-carrying variable — nothing classified its
+// result, so `box (byte 7)` built NO BOX AT ALL and the raw word travelled as
+// an obj. Every test on it was false, `:? int` included.
+test "box-conv-byte" (box (byte 7) :? byte)
+test "box-conv-byte-not-int" (not (box (byte 7) :? int))
+test "box-conv-int16" (box (int16 7) :? int16)
+test "box-conv-char" (box (char 122) :? char)
+
+// ...AND IT RENDERS AS THAT TYPE. Both runtime renderers answered "?" for
+// every box class, which is the same information loss one layer on.
+test "box-render-true" (string (box true) = "True")
+test "box-render-false" (string (box false) = "False")
+test "box-render-int" (string (box 42) = "42")
+test "box-render-char" (string (box 'z') = "z")
+test "box-render-byte" (string (box (byte 7)) = "7")
+
 printfn "DONE tests=%d failures=%d" ntests failures

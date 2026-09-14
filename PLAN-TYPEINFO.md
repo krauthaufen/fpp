@@ -201,10 +201,21 @@ cannot see.
    identically, except `boxedScalarName` for the one name `int32`, which IS
    `int` and which the old list had never been told about.
 
-   THE SEVEN PREDICATES THE PLAN OPENED WITH ARE GONE as deciders. What is
-   left of stage 7 is the STAMPING decision itself reading `Kind`, and `box`
-   taking its class id from the descriptor rather than from the value's static
-   kind.
+   THE SEVEN PREDICATES THE PLAN OPENED WITH ARE GONE as deciders.
+
+   AND THE BOX CARRIES ITS TYPE, which was the complaint that opened this
+   whole arc. Two defects, both measured against `dotnet fsi`:
+
+   * `box (byte 7) :? byte` was FALSE, and so was `:? int` — the value was not
+     boxed at all. A builtin conversion arrives as `byte#i 7`, whose head is an
+     unknown rather than a scheme-carrying variable, so nothing classified its
+     result kind and `box` concluded there was nothing to box. The raw word
+     then travelled as an `obj`.
+   * `string (box true)` answered `"?"`. Both runtime renderers had no arm for
+     any box class — the same information loss one layer on. They now render
+     by box kind: True/False, the character, the digits.
+
+   Left of stage 7: the STAMPING decision reading `Kind`.
 8. **Later, optional:** drop descriptors provably unused.
 
 ## The target model (settled 2026-09-13)

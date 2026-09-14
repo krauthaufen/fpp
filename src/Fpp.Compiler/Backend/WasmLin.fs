@@ -906,6 +906,14 @@ let rec private rawScalarNameOfExpr (e : Expr) : string =
                    | _ -> "")
               | _ -> "")
          | ELam (_, body) -> rawScalarNameOfExpr body
+         // A BUILTIN CONVERSION NAMES ITS RESULT TYPE. `byte 7` reaches here
+         // as `byte#i 7`, whose head is an unknown rather than a scheme-
+         // carrying variable — so nothing named it and the box fell back to
+         // `int`. `box (byte 7) :? byte` was then FALSE and `:? int` true: the
+         // box carried the wrong type, which is the whole job of a box.
+         | EUnknown n ->
+             let b = match n.IndexOf '#' with i when i > 0 -> n.Substring (0, i) | _ -> n
+             if rawScalarName b then b else ""
          | _ -> "")
     | EArrayLen _ -> "int"
     | ETypeTest _ -> "bool"
@@ -962,6 +970,16 @@ let rec private refKindOfExpr (e : Expr) : RefKind =
               | rt -> refKindOfTy rt)
          // a fully-applied beta-redex resolves to its body's kind
          | ELam (ps, body) when List.length args >= List.length ps -> refKindOfExpr body
+         // A BUILTIN CONVERSION NAMES ITS RESULT TYPE: `byte 7` arrives as
+         // `byte#i 7`, whose head is an unknown rather than a scheme-carrying
+         // variable. Unclassified it answered RKGen, so `box (byte 7)` built NO
+         // BOX AT ALL and the raw word travelled as an `obj` — every `:?` on it
+         // was false, including `:? int`. Only the RAW results are claimed
+         // here; a float or int64 conversion yields a box of its own, and
+         // saying so is a separate change with its own blast radius.
+         | EUnknown n ->
+             let b = match n.IndexOf '#' with i when i > 0 -> n.Substring (0, i) | _ -> n
+             if rawScalarName b then RKRaw else RKGen
          | _ -> RKGen)
     // a COLLAPSED record literal is its field: `{ Id = 2 }` of
     // `[<Struct>] type Symbol = { Id : int }` yields the bare int, so the slot
@@ -1901,7 +1919,28 @@ let private emitClsHash (m : Mod) : unit =
 // backend's: a raw int prints decimal, the wide boxes print their value, a
 // string prints QUOTED as F# does, anything else is "?" (the GC backend's
 // answer too — the parity bar is exactly this).
-let private emitShowv (m : Mod) : unit =
+/// A BOXED SCALAR RENDERS AS THE TYPE IT CARRIES. The box classes are the
+/// point of `box true` being a bool and not an integer — and both runtime
+/// renderers answered "?" for every one of them, which is the same information
+/// loss one layer further on. `k` is the box kind (1..9); the payload is the
+/// word after the header.
+let private emitBoxArms (st : St) (f : Fn) (cls : string) : unit =
+    if gc then
+        let strConst (txt : string) = (gg f "$roots"; ic f (4 * internStrRawGc st txt); ins f "i32.add"; mem f "i32.load")
+        for k in 1 .. 9 do
+            if gcBoxwTids.[k] <> 0 then
+                lg f cls; ic f ((gcBoxwTids.[k] <<< 1) ||| 1); ins f "i32.eq"
+                ifE f
+                (if k = 2 then
+                    // bool: the two words F# prints, and what `string true`
+                    // already answers for an unboxed one
+                    (lg f "$v"; memOff f "i32.load" HDR
+                     ifE f; strConst "True"; ret f; elseB f; strConst "False"; ret f; endB f)
+                 elif k = 3 then (lg f "$v"; memOff f "i32.load" HDR; callf f "$str_of_char"; ret f)
+                 else (lg f "$v"; memOff f "i32.load" HDR; callf f "$str_of_int"; ret f))
+                endB f
+
+let private emitShowv (st : St) (m : Mod) : unit =
     let f = beginFn m [ "$v" ]
     local f "$c" "i32"; local f "$msz" "i32"
     localsDone f
@@ -1926,13 +1965,14 @@ let private emitShowv (m : Mod) : unit =
     ic f 34; callf f "$str_of_char"; callf f "$str_cat"
     ret f
     endB f
+    emitBoxArms st f "$c"
     ic f 63; callf f "$str_of_char"
     endFn f
 
 // $strv: `string x` where the operand type is NOT statically known (a
 // generic function's `string x.V`). Same dispatch as $showv, but a string
 // renders as ITSELF — `string` is not `%A`.
-let private emitStrv (m : Mod) : unit =
+let private emitStrv (st : St) (m : Mod) : unit =
     let f = beginFn m [ "$v" ]
     local f "$c" "i32"; local f "$msz" "i32"; local f "$vt" "i32"
     localsDone f
@@ -1952,6 +1992,7 @@ let private emitStrv (m : Mod) : unit =
     ifE f; lg f "$v"; callf f "$ltoa_s"; ret f; endB f
     lg f "$c"; ic f (hv CID_STRING gcStrTid); ins f "i32.eq"
     ifE f; lg f "$v"; ret f; endB f
+    emitBoxArms st f "$c"
     // A CLASS THAT OVERRIDES ToString ANSWERS FOR ITSELF. Slot 3 of its
     // vtable row (0 = not declared), the same dispatch $cmpv uses for
     // Equals/CompareTo — and what makes `x.ToString ()` through an INTERFACE,
@@ -16372,8 +16413,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     emitNoVt4 m
     emitClsEq m
     emitClsHash m
-    emitShowv m
-    emitStrv m
+    emitShowv st m
+    emitStrv st m
     // the per-record identity trio declared beside rtDeclsLin, in the SAME
     // order: the function and code sections are positional
     if gc then
