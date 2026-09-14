@@ -10039,6 +10039,52 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                     match argTy ae with
                     | Some at -> (match locate pt at with Some found -> ofFound found | None -> None)
                     | None -> None)
+        // THE VALUE KNOWS ITS OWN TYPE ARGUMENTS, so a body with no witness
+        // channel can still answer. A vtable row's signature is fixed — it
+        // carries no hidden witness parameters — so an impl that calls a
+        // generic function had nothing to forward and fell back to `obj`.
+        // Every one of the nine such sites in the self-hosting compiler is the
+        // same shape: the callee wants a witness for `'a` of `Map<'a,'b>` and
+        // the RECEIVER, right there as the first argument, is a `Map<'a,'b>`.
+        //
+        // Its descriptor records its generic arguments, and a descriptor IS a
+        // value witness — so the answer is a load. Only for a VARIABLE
+        // argument, which is what these are: lowering an arbitrary expression
+        // twice would run its effects twice.
+        let witFromArgDescriptor (vsch : Scheme) (args : Expr list) (vid : int) (pid : int) : LExpr option =
+            if not gc then None
+            else
+                let rec peelP (t : Type) (acc : Type list) =
+                    match prune t with TFun (a2, r) -> peelP r (acc @ [ a2 ]) | _ -> acc
+                let ps = peelP vsch.Body []
+                let n = min (List.length ps) (List.length args)
+                let mutable found = None
+                for i in 0 .. n - 1 do
+                    if found.IsNone then
+                        match List.item i args, prune (List.item i ps) with
+                        | ((EVar (_, _) | EVarI (_, _, _)) as a), TCon (_, targs) when not (List.isEmpty targs) ->
+                            let mutable k = 0
+                            for t2 in targs do
+                                (match prune t2 with
+                                 | TVar tv when found.IsNone && (tv.Id = vid || prunedId tv = pid) ->
+                                     found <- Some (a, k)
+                                 | _ -> ())
+                                k <- k + 1
+                        | _ -> ()
+                match found with
+                | None -> None
+                | Some (a, k) ->
+                    let r = freshTmp ctx
+                    let tid = LPrim (ShrUW, [ LLoad (W, coreToLowE ctx a, 0); LConstW 1 ])
+                    let desc = LLoad (W, LPrim (AddW, [ LGetGlobal "$tiidx"; LPrim (ShlW, [ tid; LConstW 2 ]) ]), 0)
+                    Some (LDo ([ LSet (wReg r, LLoad (W, desc, 4 * TypeInfo.TIW_ARGS))
+                                 // 0 = this type records no arguments (an
+                                 // unstamped canonical instance); keep the
+                                 // uniform answer rather than read from null
+                                 LIf (LPrim (EqW, [ LGet (wReg r); LConstW 0 ]),
+                                      [ LSet (wReg r, uniformWitnessWhy st "argdesc-noargs") ],
+                                      [ LSet (wReg r, LLoad (W, LGet (wReg r), 4 * k)) ]) ],
+                               LGet (wReg r)))
         let witnessArgs =
             match dictTryFind st.FuncWitness (key v) with
             | Some vids ->
@@ -10063,7 +10109,9 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                             (match dictTryFind ctx.Witness pid with
                              | Some reg -> LGet (wReg reg)
                              | None ->
-                                 match witFromArgs vid pid with
+                                 match (match witFromArgs vid pid with
+                                        | Some w -> Some w
+                                        | None -> witFromArgDescriptor vsch args vid pid) with
                                  | Some w -> w
                                  | None ->
                                      let tag =

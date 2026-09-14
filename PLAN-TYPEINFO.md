@@ -144,6 +144,21 @@ cannot see.
 6. **Mandatory descriptors.** Delete the uniform fallback; fix every site it
    was hiding, the union family included — a union's cases share a cid, so its
    descriptor carries `cases*` rather than the object carrying slots.
+
+   FIRST PAYOFF OF "KNOW YOUR GENERIC ARGS" (2026-09-14). All NINE uniform
+   fallbacks left in the self-hosting compiler were one shape: a vtable impl
+   calling a generic function. A vtable row's signature is fixed, so the body
+   carries no witness channel and had nothing to forward — but the RECEIVER is
+   right there as the first argument, its type is `Map<'a,'b>`, and the
+   witness wanted is its own type argument. Its descriptor records those, and
+   a descriptor IS a witness, so the answer is a load: no new plumbing at the
+   site, which is what the goal asked for. 126 of the self-host's runtime
+   types record at least one generic argument.
+
+   The compile-time COUNT is still nine, because the descriptor may record no
+   arguments (an unstamped canonical instance) and the uniform witness stays
+   as the runtime else-branch. Deleting it for good is what is left of this
+   stage.
 7. **Boxing and stamping read it.** `box`/`unbox`/type tests take the box class
    id from the descriptor; `classify`'s stamp decision reads `kind`.
    IN PROGRESS: `rawScalarName` and `boxedScalarName` are now readers of
