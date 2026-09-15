@@ -3776,37 +3776,7 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         | TTuple ts -> List.iter go ts
                         | _ -> ()
                     for (_, sch) in caps do go sch.Body
-                    // ITS MEMBERS' TYPE VARIABLES WERE ADDED HERE AND REMOVED.
-                    // The motivation is real: an object expression that
-                    // captures nothing records NO type parameters, so it gets
-                    // no witness area and its members have no channel for the
-                    // enclosing `'a` — the prelude's
-                    // `DefaultEqualityComparer<'a>.Instance` is exactly that,
-                    // closing over `'a` only through the interface it
-                    // implements and its members' signatures.
-                    //
-                    // But a member scheme's variables are FRESHENED COPIES.
-                    // Measured: the members name `'a` as #1421/#1422/#1424
-                    // while the enclosing scope's witness is keyed #1419, so
-                    // the CONSTRUCTION cannot resolve them and falls back to
-                    // `witnessPtrRMK ... 1 ...` — a witness asserting POINTER.
-                    // That fallback is sound for a CAPTURED variable, which
-                    // rides a uniform slot and is therefore tagged-or-pointer,
-                    // and it is a LIE for one of these, whose value may be a
-                    // raw int. A lying pointer-witness is worse than none: it
-                    // lets a generic aggregate build a PRECISE scan map
-                    // including a raw slot, which the collector then chases,
-                    // where no witness at all yields the conservative tagged
-                    // shape. It bought no change in the crash set either.
-                    //
-                    // To do this properly the object expression must record
-                    // the ENCLOSING scope's variable ids. The interface type
-                    // node is written in that scope and is the right anchor;
-                    // Lower has no type-node-to-Type conversion today, which
-                    // is what the next attempt needs.
                     vecToList acc
-                let objTyParams = objTyVars |> List.map (fun id -> "#" + string id)
-                vecAdd decls (DRecord (synth, objTyParams, caps |> List.map capFieldTy, false))
                 let savedClass = currentClass
                 currentClass <- synth
                 let bound =
@@ -3814,6 +3784,58 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     |> List.filter (fun m -> m.NodeKind = MemberDecl)
                     |> List.collect (liftMemberIn synth)
                 currentClass <- savedClass
+                // THE WITNESS AREA IS SIZED FROM THE LIFTED MEMBERS when the
+                // object expression captures nothing. Captured values give the
+                // enclosing type variables directly, and that is the case this
+                // was written for; an object expression that captures NOTHING
+                // recorded none at all, so it got no witness area and its
+                // members had no channel for the enclosing `'a`. The prelude's
+                // `DefaultEqualityComparer<'a>.Instance` is exactly that — it
+                // closes over `'a` only through the interface it implements.
+                //
+                // What is recorded is the SLOT COUNT, not an identity. Each
+                // member's scheme holds its OWN freshened copy of the enclosing
+                // variable (`Equals` names `'a` #1421 where `GetHashCode` names
+                // it #1422), so the union of those ids is three copies of one
+                // parameter and would size the area wrongly. The count every
+                // member agrees on is the real one; a member binds its own ids
+                // to these slots itself, and the construction fills them
+                // positionally from the enclosing scope.
+                //
+                // Emitted AFTER the members are lifted, which is the only point
+                // their schemes exist. Nothing reads the record during lifting.
+                let objTyVars =
+                    if not (List.isEmpty objTyVars) then objTyVars
+                    else
+                        let perMember =
+                            bound
+                            |> List.map (fun (_, mv) ->
+                                match dictTryFind schemes (mv.Path + ":" + string mv.Offset) with
+                                | Some ms -> Types.freeVars ms.Body |> List.map prunedId |> List.distinct
+                                | None -> [])
+                        (if System.Environment.GetEnvironmentVariable "FPP_OBJWIT" = "1" then
+                            eprintfn "OBJLIFT %s members=%d arity=%d perMember=[%s]" synth (List.length bound)
+                                baseWrittenArity
+                                (perMember |> List.map (fun l -> string (List.length l)) |> String.concat ","))
+                        // THE SLOT COUNT IS THE IMPLEMENTED TYPE'S WRITTEN
+                        // ARITY, not something inferred from the members.
+                        // Members do not agree: `Equals` has one free variable
+                        // where a sibling has two (its own result or constraint
+                        // variable rides along), so "the count they agree on"
+                        // rejects the very case this exists for. The interface
+                        // written at the object expression — `IEqualityComparer
+                        // <'a>` — says 1, and says it in the enclosing scope.
+                        //
+                        // The ids recorded are a member's, purely to size the
+                        // area; a member binds its OWN ids to these slots and
+                        // the construction fills them positionally.
+                        if baseWrittenArity <= 0 then []
+                        else
+                            match perMember |> List.tryFind (fun vs -> List.length vs = baseWrittenArity) with
+                            | Some vs -> vs
+                            | None -> []
+                let objTyParams = objTyVars |> List.map (fun id -> "#" + string id)
+                vecAdd decls (DRecord (synth, objTyParams, caps |> List.map capFieldTy, false))
                 for k, prior in savedMaps do
                     match prior with
                     | Some p -> dictSet fieldOfVar k p

@@ -264,6 +264,63 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## HOW MUCH OF THIS IS THERE: 187 SITES (2026-09-15)
+
+The number that should have been measured first. `FPP_SPUSHCHK=count` reports
+every raw scalar pushed onto the pointer-only shadow stack and KEEPS GOING
+instead of trapping on the first, so one run sizes the problem:
+
+    32595 raw pushes, 187 distinct sites
+
+Grouped by the lowering path that emitted them (`gcPushAt` labels):
+
+    ~110  activegen   rooting an active generic — witness-guarded, so the
+                      WITNESS is wrong or absent at each of these
+     ~48  obj-ref     an object slot the STATIC kind called a reference,
+                      holding a raw scalar at runtime
+     ~20  agg-ref / agg-gen
+      ~8  ret
+      ~5  cellW
+
+So there are two families, not one. The `activegen` family is a witness
+problem — the mechanism exists and the witness lies or is missing. The
+`obj-ref` family is not: there the compiler's STATIC type says reference while
+the value is a raw int, which means a scalar reached a reference-typed
+location without a box somewhere upstream. Neither is a bug to find; both are
+the same representational split, reached from opposite ends.
+
+That is the honest scope. Fixing sites one at a time works — the object-
+expression witness below did move its site — and there are 187 of them.
+
+## AN OBJECT EXPRESSION'S WITNESS AREA, SIZED AND FILLED (2026-09-15)
+
+Fixed, and it moved its site. The area is read by the MEMBERS and filled by
+the CONSTRUCTION, and `ObjWit` held one list of variable ids for both — which
+only works when the two scopes agree on them. They agree for a CAPTURED
+variable, whose scheme is shared; they do not for a non-capturing object
+expression, whose members' schemes are freshened (`Equals` names `'a` #1421
+where the enclosing `Instance` names it #1419).
+
+Three parts, none of which works alone:
+
+* **the slot count is the implemented type's WRITTEN ARITY.** Sizing it from
+  the members fails: they disagree (`perMember=[1,2]` — a sibling carries its
+  own result or constraint variable), so "the count they agree on" rejects the
+  very case this exists for. `IEqualityComparer<'a>` says 1, and says it in
+  the enclosing scope.
+* **a member binds its OWN ids to those slots**, not the recorded ones, since
+  each member's scheme carries its own freshened copy.
+* **the construction fills them POSITIONALLY** when the recorded id does not
+  resolve — which is the normal case, the ids being the members'. Without it
+  the fill fell back to a witness asserting POINTER, which is the lie that let
+  the collector chase a raw int.
+
+Measured: `OBJFILL obj@33481 slot=0 found=true vars=[1421] ctxwits=[1419]`,
+where it read `found=false` before, and the `FPP_SPUSHCHK` trap moved off
+`DefaultEqualityComparer`'s `Equals` onto an unrelated chain. It does NOT move
+the crash set — 186 sites remain — and it costs memory: the suite now needs
+more than 56 MB, which used to pass.
+
 ## BOXING FIXES IT AND CANNOT BE CONFINED TO THE BOUNDARY (2026-09-15, final)
 
 Second attempt, and the conclusion is now measured rather than inferred. Both

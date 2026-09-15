@@ -5005,6 +5005,13 @@ type private LowCtx =
       /// witness var-ids in declared order (= this ctor's witnessVars). The
       /// class ERecord it builds stores `ctx.Witness[each]` into trailing slots.
       mutable ClassCtorWits : (int * int) list
+      /// every witness this function received, IN ORDER — hidden parameters
+      /// first, then the ones recovered off `self`, then the constant ones a
+      /// stamped clone seeds. An object-expression construction fills its
+      /// witness area from this when it cannot resolve a slot BY ID, which is
+      /// the normal case: the area's slots are named by the members' own
+      /// freshened variables, not the enclosing scope's.
+      mutable OrderedWits : int list
       /// the destination register of the struct-returning call most recently
       /// LOWERED. A struct binder wants the fields the callee wrote there, not
       /// the object built afterwards for a one-value context — and it cannot
@@ -5946,8 +5953,9 @@ let private lowHeaderCid (t : LReg) : LExpr =
 // INLINED here rather than calling $spush, so instrumenting $spush misses it.
 let private spushChk =
     match System.Environment.GetEnvironmentVariable "FPP_SPUSHCHK" with
-    | "1" | "sites" -> true
+    | "1" | "sites" | "count" -> true
     | _ -> false
+let private spushCount = System.Environment.GetEnvironmentVariable "FPP_SPUSHCHK" = "count"
 /// FPP_SPUSHCHK: every push gets a NUMBER, printed at compile time beside the
 /// function that emits it. A bare `unreachable` names the function the push is
 /// IN, which for a body with thirty pushes is not enough to say WHICH value
@@ -5982,9 +5990,13 @@ let private gcPushStmts (v : LExpr) : LStmt list =
                       [ LPrim (AndW, [ LPrim (NeW, [ slot (); LConstW 0 ])
                                        LPrim (EqW, [ LPrim (AndW, [ slot (); LConstW 1 ]); LConstW 0 ]) ])
                         LPrim (LtUW, [ slot (); LConstW 65536 ]) ]),
-               [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LConstW site ]) ])
-                 LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ slot () ]) ])
-                 LTrap ], []) ]
+               ([ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LConstW (1000000 + site) ]) ]) ]
+                // FPP_SPUSHCHK=count reports every raw push and KEEPS GOING, so
+                // one run says how many distinct sites are left rather than
+                // just the first. Trapping answers "is there one"; counting
+                // answers "how much of this is there", which is the question
+                // once the first few are fixed.
+                @ (if spushCount then [] else [ LTrap ])), []) ]
        else [])
     @ [ LSetGlobal ("$sp", LPrim (AddW, [ LGetGlobal "$sp"; LConstW 4 ])) ]
 /// `$spush` out of line, with the SAME numbered check the inlined push has.
@@ -8449,7 +8461,23 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                 let objUniform = objVars.IsSome
                 let fromWid =
                     match objVars with
-                    | Some vars -> List.tryItem j vars |> Option.bind (fun vid -> dictTryFind ctx.Witness vid)
+                    | Some vars ->
+                        (match List.tryItem j vars |> Option.bind (fun vid -> dictTryFind ctx.Witness vid) with
+                         | Some r -> Some r
+                         | None ->
+                             // BY POSITION when the id does not resolve. The
+                             // area's slots are named by the MEMBERS' own
+                             // freshened variables, which the enclosing scope
+                             // has never heard of — `Equals` says #1421 where
+                             // this function says #1419. The slot count and the
+                             // enclosing witness count agree when both describe
+                             // the same parameters, and then the j-th is the
+                             // j-th. Without this the fill silently fell back
+                             // to a witness asserting POINTER, which is the lie
+                             // that let the collector chase a raw int.
+                             if List.length ctx.OrderedWits = List.length vars then
+                                 List.tryItem j ctx.OrderedWits |> Option.bind (fun vid -> dictTryFind ctx.Witness vid)
+                             else None)
                     | None -> List.tryItem j ctx.ClassCtorWits |> Option.bind (fun (wid, _) -> dictTryFind ctx.Witness wid)
                 (if System.Environment.GetEnvironmentVariable "FPP_OBJWIT" = "1" then
                     eprintfn "OBJFILL %s slot=%d found=%b vars=[%s] ctxwits=[%s] in %s"
@@ -13902,7 +13930,7 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
             (witnessVars |> List.map (fun (a,b) -> string a + "/" + string b) |> String.concat ",")
             (paramTypes |> List.map (fun t -> match prune t with TVar v -> "tv" + string v.Id | TCon (n,_) -> n | _ -> "?") |> String.concat ",")
             (selfWits |> List.map (fun (v,o) -> string v + "@" + string o) |> String.concat ","))
-    let ctx = { LSt = st; Regs = dictNew (); EnvReg = -1; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; SretDst = None; BrPays = brPays; BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; NReg = 0 }
+    let ctx = { LSt = st; Regs = dictNew (); EnvReg = -1; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = brPays; BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; NReg = 0 }
     // hidden witness-pointer params come FIRST (i32), one per quantified type
     // var, recorded in ctx.Witness so a generic aggregate can read the element
     // type's witness. Regular params follow.
@@ -13998,6 +14026,11 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
             stmts)
     // this ctor's class-param witnesses (for the class ERecord it builds).
     ctx.ClassCtorWits <- witnessVars
+    // the witnesses this body holds, in the order they arrived
+    ctx.OrderedWits <-
+        (witnessVars |> List.map fst)
+        @ (selfWits |> List.map fst)
+        @ (constWits |> List.map fst)
     // a method of a Canon generic class reads its class-param witnesses off
     // `self` (ps[0]) at construction-time trailing slots, seeding ctx.Witness so
     // the same routing (cmpv/hash/generic-cons) that serves function type vars
@@ -14398,7 +14431,7 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     // which construct in it lowered to a trap
     if System.Environment.GetEnvironmentVariable "FPP_LAM_DUMP" = lamName then
         eprintfn "LAM %s = %s" lamName (printExpr body)
-    let ctx = { LSt = st; Regs = dictNew (); EnvReg = 0; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; SretDst = None; BrPays = dictNew (); BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; NReg = 0 }
+    let ctx = { LSt = st; Regs = dictNew (); EnvReg = 0; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = dictNew (); BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; NReg = 0 }
     let envId = freshTmp ctx
     let argId = freshReg ctx (key pv)
     // GC: root the env AND a ref-typed argument on the shadow stack for the body's
@@ -15316,6 +15349,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
              // construction fills the witness slots from the enclosing scope
              // and the members read them back off self (selfWits below). obj@ is
              // a DRecord (no DClass row), so witness it here directly.
+             (if System.Environment.GetEnvironmentVariable "FPP_OBJWIT" = "1" && n.StartsWith "obj@" then
+                 eprintfn "OBJREC %s ps=[%s]" n (String.concat "," ps))
              if n.StartsWith "obj@" && ps |> List.forall (fun p -> p.StartsWith "#") then
                  dictSet st.ObjWit n (ps |> List.map (fun p -> int (p.Substring 1)))
                  (match dictTryFind st.ClassId n with
@@ -17157,7 +17192,23 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                     | (_, s0) :: _ ->
                         (match prune s0.Body with
                          | TCon (cn, _) when (dictTryFind st.ObjWit cn).IsSome ->
-                             (match dictTryFind st.ObjWit cn with Some vars -> vars |> List.mapi (fun j vid -> (vid, j)) | None -> [])
+                             // A MEMBER BINDS ITS OWN IDS TO THE SLOTS. The
+                             // recorded list sizes the witness area; it does
+                             // NOT name this member's variables, because each
+                             // member's scheme carries its own freshened copy
+                             // of the enclosing parameter (`Equals` says #1421
+                             // where `GetHashCode` says #1422). Binding the
+                             // recorded ids left every member looking up a
+                             // variable it does not have, which is why the
+                             // channel read as absent and a raw int went
+                             // unwitnessed into a root slot.
+                             let slots = match dictTryFind st.ObjWit cn with Some vs -> List.length vs | None -> 0
+                             let mine =
+                                 Fpp.Analysis.Types.freeVars (prune sch.Body) |> List.map prunedId |> List.distinct
+                             if slots > 0 && List.length mine = slots then
+                                 mine |> List.mapi (fun j vid -> (vid, j))
+                             else
+                                 (match dictTryFind st.ObjWit cn with Some vars -> vars |> List.mapi (fun j vid -> (vid, j)) | None -> [])
                          | TCon (cn, args) when (dictTryFind st.WitnessedClasses cn).IsSome ->
                              args |> List.mapi (fun j a -> match prune a with TVar vv -> Some (vv.Id, j) | _ -> None) |> List.choose id
                          | _ -> [])
