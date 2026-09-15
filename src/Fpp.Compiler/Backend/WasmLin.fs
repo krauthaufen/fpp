@@ -561,11 +561,13 @@ let private importFpprt (m : Mod) : unit =
     if System.Environment.GetEnvironmentVariable "FPP_MATCHDBG" = "1" then
         importFn m "fpprt" "fpprt_dbgval" "$fpdbgval" [ "i32"; "i32" ] []
     // FPP_WITARG=<$blamN>: the witness that lambda roots its argument from
-    if not (isNull (System.Environment.GetEnvironmentVariable "FPP_WITARG")) then
+    if not (isNull (System.Environment.GetEnvironmentVariable "FPP_WITARG"))
+       || not (isNull (System.Environment.GetEnvironmentVariable "FPP_FNCHK")) then
         importFn m "fpprt" "fpprt_dbgwit" "$fpdbgwit" [ "i32"; "i32" ] []
     // FPP_ARGCHK=1: every lifted lambda checks its argument at entry, quietly
     // unless the pointer is already stale
-    if not (isNull (System.Environment.GetEnvironmentVariable "FPP_ARGCHK")) then
+    if not (isNull (System.Environment.GetEnvironmentVariable "FPP_ARGCHK"))
+       || not (isNull (System.Environment.GetEnvironmentVariable "FPP_FNCHK")) then
         importFn m "fpprt" "fpprt_chkval" "$fpchkval" [ "i32"; "i32" ] []
     importFn m "fpprt" "fpprt_alloc_array" "$fpallocn" [ "i32"; "i32" ] [ "i32" ]
     importFn m "fpprt" "fpprt_register_type_s" "$fpreg" [ "i32"; "i32"; "i32"; "i32"; "i32"; "i32" ] []
@@ -14438,9 +14440,28 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
     // the whole body below) — saving after them made every return_call
     // restore to the post-push level, leaking one frame of pushes per tail
     // transfer until the shadow stack ran off the end of memory
+    // FPP_FNCHK=<dbgName>: this function's reference parameters checked at
+    // ENTRY (quiet unless one is already stale) and every witness it holds
+    // printed. Pairs with FPP_ARGCHK for lambdas — together they walk a call
+    // chain back to the frame that FIRST held a broken value, which
+    // `unreachable` never names. It has to go in THIS preamble, the one
+    // `bodyLow0` wraps: the later `wrapPre` rebinding only reaches the
+    // struct-return path, and a probe put there simply never ran.
+    let fnChk =
+        if System.Environment.GetEnvironmentVariable "FPP_FNCHK" = dbgName then
+            (ps |> List.mapi (fun i pv ->
+                matchDbgSite <- matchDbgSite + 1
+                eprintfn "FNCHKSITE %d = %s param%d" matchDbgSite dbgName i
+                let r = match dictTryFind ctx.Regs (key pv) with Some x -> x | None -> 0
+                LCallVoidS ("$fpchkval", [ LGet (wReg r); LConstW matchDbgSite ])))
+            @ (dictPairs ctx.Witness |> List.sortBy fst |> List.map (fun (tvId, r) ->
+                matchDbgSite <- matchDbgSite + 1
+                eprintfn "FNCHKSITE %d = %s tv%d" matchDbgSite dbgName tvId
+                LCallVoidS ("$fpdbgwit", [ LGet (wReg r); LConstW matchDbgSite ])))
+        else []
     let preamble =
         (if tailSpReg >= 0 && List.isEmpty rootParams then [ LSet (wReg tailSpReg, LGetGlobal "$sp") ] else [])
-        @ byrefPreamble @ selfPreamble @ constPreamble
+        @ byrefPreamble @ selfPreamble @ constPreamble @ fnChk
     let bodyLow0 = if List.isEmpty preamble then bodyLow1 else LDo (preamble, bodyLow1)
     // a SCALAR result leaves the body unboxed and is parked in a typed
     // register across the scope exit. Parking it as a word meant boxing the

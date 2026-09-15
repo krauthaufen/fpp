@@ -960,6 +960,20 @@ The gate moved from 96 MB to 24 MB: eight collections where it used to get two.
 
 ### What the two remaining sizes are, and what they are NOT
 
+Measured with the probes below, on the 80 MB failure:
+
+* the trapping value is stale ALREADY at `$blam5628`'s entry, so the closure
+  machinery is not the culprit;
+* `$blam5628`'s own witnesses are correct (`refmask=1` for the operation type)
+  and its argument IS rooted;
+* the caller's (`applyDeltaSingletonStateEff`, stamped at
+  `Index/int/ElementOperation<int>`) parameters are all clean at ENTRY, and all
+  four of its witnesses are right — `Index` cid 151 refMask 1, `int` refMask 0,
+  both operation types refMask 1.
+
+So the value goes stale INSIDE the stamped caller, between the field read and
+the call, with every witness correct. That is where the next round starts.
+
 `$blam4850` — the port's `let inline apply` in `MapExt.ApplyDeltaAndGetEffective`
 — traps on `match n with Remove | Set v`. `FPP_MATCHDBG=1` names the value:
 `NOT-AN-OBJECT`, header a forwarding word. `FPP_ARGCHK=<$blamN>` shows it is
@@ -989,6 +1003,13 @@ Ruled out by measurement, so they are not retried:
   the probe ran before the witness loads and reported every witness as NULL,
   which reads exactly like a real missing-witness bug and sent two rounds of
   work at a phantom.
+* `FPP_FNCHK=<$fN>` — the same for a top-level function: its reference
+  parameters checked at entry, and every witness it holds printed with refMask,
+  type id and class id. SECOND ordering trap, same shape as the first: this has
+  to go in the preamble `bodyLow0` wraps, because the later `wrapPre` rebinding
+  only reaches the struct-return path — a probe put there compiled, emitted its
+  site list, and simply never ran, which reads as "that function is never
+  called".
 * `FPPRT_ROOTCHECK=2` now continues through a bad STRUCT field as it already
   did for a tagged one, and prints the holder's first two payload words — which
   is a closure's code-table index, the only handle back to the lambda.
