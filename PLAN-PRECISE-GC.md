@@ -171,16 +171,19 @@ has to happen where the value is still known to be a scalar.
 
 ## FIXED SO FAR, AND MEASURED (2026-09-15)
 
-Crash floor of the adaptive suite under the SEMI shakeout, measured without
-`FPPRT_ROOTCHECK` (so it is a real crash boundary, not a suspicion), before and
-after, same source, same reactor:
+Adaptive suite under the SEMI shakeout, without `FPPRT_ROOTCHECK` (so these are
+real crashes, not suspicions), before and after, same source, same reactor:
 
-    before:  48 X   64 X   80 X   96 X   112 ok  128 ok
-    after:   48 -   64 X   80 X   96 ok  112 ok  128 ok
+    MB       56   64   72   80   96   112  128
+    before   ok    X    X    X    X   ok   ok
+    after    ok    X    X    X   ok   ok   ok
 
-(48 MB is not a data point either way: the suite runs out of heap there and
-traps with an out-of-bounds access, not the GC defect.) The gate moved from 128
-to 96 MB to hold the new floor; 96 passes 3/3.
+ONE SIZE FLIPPED, and **there is no monotone "floor" here** — 56 MB passes
+while 64-80 fail — because whether a run dies depends on when a collection
+lands relative to the bad root, not on how much heap there is. The commit
+message for this work says "GC floor 112MB to 96MB"; that reads as far more
+than happened, and this table is the correction. The gate moved from 128 to
+96 MB to hold the one size that was won; 96 passes 3/3.
 
 `layout-sym-to-ref` — a layout-dependent generic demanded at a symbolic type
 argument and settled at `$ref` — went from **113 sites to 0**. Three causes,
@@ -216,14 +219,61 @@ TWO MORE WERE TRIED AND REVERTED, having changed nothing measurable:
 * keeping the layout-dependent demand Canon instead of stamping at `$ref` —
   `novt` at every heap size, see above.
 
+## RAW SCALARS IN ROOT SLOTS, found with FPP_SPUSHCHK (2026-09-15)
+
+The shadow stack holds POINTERS ONLY, so a raw scalar pushed onto it is the
+defect in its purest form: the collector traces a small integer as a pointer.
+`FPP_SPUSHCHK` catches it AT THE PUSH, where the storing function is still in
+the backtrace. Three real sites, each fixed, each verified by the check that
+found it — the trap MOVES ON rather than merely going quiet:
+
+* **an interface call returning a scalar.** `refKindOfExpr` had NO `EIfaceCall`
+  case at all, so every dispatch answered RKGen — and an RKGen with no witness
+  in scope is ROOTED. `e.Level` on `IAdaptiveObject`, a property returning
+  `int`, put a small integer in a root slot. A dispatch signature is by ARITY,
+  all words, so a slot declared `int` really does hand back a raw i32 and the
+  caller has to know that. `ifaceResultKind` reads it off the IMPLEMENTATIONS'
+  schemes, an interface declaration carrying names and arities only.
+  - an impl whose own scheme never resolved (`member x.Level with get() =
+    input.Level`, typed `'a`) is an ABSENCE of information, not a
+    disagreement: an interface member has exactly ONE declared result type.
+    Counting it as a conflict is what kept `Level` — four impls saying `int`,
+    one saying `'a` — out of the table. Two impls naming DIFFERENT concrete
+    kinds is a real conflict and still one.
+  - only the RKRaw claim is recorded. Answering RKRef where the code answers
+    RKGen today would change rooting on paths this has no evidence about.
+* **`evalRooted` rooted its first operand unconditionally**, so `compare l r`
+  on ints pushed one. A raw value cannot go stale across the second operand's
+  evaluation either, so skipping the push is both correct and cheaper.
+* **`evalRooted` asked the wrong ref-kind function.** `refKindOfExpr` (st-free)
+  has no `EField` case and answers RKGen for EVERY field read; `refKindOfExprC`
+  reads the field's declared type. So reading `currentLevel`, an `int` field of
+  a Transaction, was rooted.
+
+`FPP_SPUSHCHK=sites` numbers every push site and prints the number and the
+offending value before trapping — the bare form named only the function, which
+for a body with thirty pushes is not enough to say WHICH value. The out-of-line
+`$spush` helper's seven call sites had NO check at all and trapped inside
+`$spush`, a frame that names neither; they go through `spushCheckedAt` now.
+
 WHAT IS STILL BROKEN, and it is a DIFFERENT mechanism from the `$ref` stamps:
 canonical `HashSetEnumerator<'K>.MoveNext` writes `x.Value <-` (field offset
 20) with a raw 2, reached from `InputChangedObject$int$int$int$int` through a
 LAMBDA. So a closure built over a canonical generic member carries scalar data
 into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
-missing one, and the fix is again upstream, at whoever chose it. That is the
-next thread.
+missing one, and the fix is again upstream, at whoever chose it.
+
+THE OTHER THREAD, which `FPP_SPUSHCHK` now points straight at, is the DISPATCH
+CONTRACT. `DefaultEqualityComparer<'a>.Instance` is an object expression
+implementing `IEqualityComparer<'a>`, and `member _.Equals (a, b) = a = b` is
+reached at `'a = int` with RAW ints. A vtable slot takes uniform words by
+contract — an odd tagged scalar or an even pointer — so either the caller
+converts at the boundary or the slot's implementations are never
+raw-specialised. Today neither holds, and the caller cannot choose: it does not
+know which instantiation's row the receiver carries. That is a change to the
+vtable ABI rather than another local fix, which is why it is written down here
+instead of attempted.
 
 ## THE INSTRUMENTATION WAS LYING, ALL OF IT (2026-09-14)
 
