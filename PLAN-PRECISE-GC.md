@@ -264,6 +264,51 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## WHY THE `obj` COLLAPSE CANNOT BE REPAIRED AFTER THE FACT (2026-09-15)
+
+Four mechanical routes were built and measured. All four are no-ops, and the
+reason they are is the finding.
+
+The collapse census: 2036 inside CLONES, 825 for a variable the owner does not
+quantify. Take the biggest single case, `rebalanceUnsafe$int$int` — a clone
+ALREADY stamped at int,int. Its nested calls carry `#107275,#107277` while the
+clone's substitution is keyed `#107211,#107212`, so every one collapses.
+
+    STAMPVARS rebalanceUnsafe$int$int
+      quant=[107211,107212]
+      bodyfree=[106842,106843,106729,106730,107211,107212,106861,106862,
+                107275,107277,106716,106717,106849,106850,107343,107344,
+                107599,107600,107632,107633]
+
+TWENTY free type variables in a body whose scheme quantifies TWO. The extras
+belong to the CALLEES: inference recorded each nested call at the callee's own
+generic variables, so the marker pins nothing. This is not an id that needs
+pruning — `typeConName` prunes before it renders, so `#107275` is already a
+representative, and it is a DIFFERENT variable from `#107211`.
+
+What was tried, and why each fails:
+
+* **match the callee's declared parameter types against the ARGUMENTS' types.**
+  No-op: an argument's type is a USE, and a stamp specialises binders without
+  rewriting the uses that name them (that rewrite was tried and reverted years
+  ago; the note is in CLAUDE.md).
+* **re-spell the marker with `prunedId` of the callee's quantified variable.**
+  Made it WORSE — 2036 collapses to 10797 — because those variables are not
+  linked to the caller's either.
+* **resolve through the clone's BINDERS, after `substBinderTypes`**, which is
+  the one place the concrete types exist. No-op.
+* **box a raw argument at a slot the call itself names `obj`.** Correct, and a
+  no-op: the arguments are RKGen at every one of those sites.
+
+So the instantiation cannot be recovered downstream, because nothing
+downstream ever knew it. It has to be recorded correctly where it is created:
+inference must pin a nested call's instantiation to the CALLER's type
+variables rather than to the callee's own. Until it does, Link has nothing to
+substitute, `obj` is the only name it can give, and `obj` means pointer.
+
+That is the fix, and it is in Infer, not in Link or the backend. Everything in
+this file below is the evidence that no other layer can stand in for it.
+
 ## WHAT THE 187 SITES ARE, EXACTLY (2026-09-15)
 
 The `activegen` family — ~110 of the 187 sites, 9395 of the raw pushes — is
