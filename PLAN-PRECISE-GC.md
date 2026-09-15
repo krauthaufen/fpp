@@ -264,6 +264,39 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## THE OBJECT-EXPRESSION WITNESS FIX WAS WRONG, AND IS REVERTED (2026-09-15)
+
+Recording the members' type variables (below) MADE THINGS MORE DANGEROUS, not
+less, and the commit that added it is undone. Keeping the reasoning because
+the motivation is still right and the next attempt needs to start past it.
+
+The ids do not match. A member scheme's variables are FRESHENED COPIES, so the
+members name `'a` as #1421/#1422/#1424 while the enclosing scope's witness is
+keyed #1419:
+
+    OBJFILL obj@33481 slot=0 found=false vars=[1421,1422,1424] ctxwits=[1419]
+
+The construction therefore cannot resolve them and falls back to
+`witnessPtrRMK ... 1 ...` — a witness asserting POINTER. That fallback is sound
+for a CAPTURED variable, which rides a uniform slot and so is tagged-or-pointer
+and never raw; it is a LIE for one of these, whose value may be a raw int. And
+a lying pointer-witness is strictly worse than no witness: it lets a generic
+aggregate build a PRECISE scan map that INCLUDES the raw slot, which the
+collector then chases, where having no witness yields the conservative tagged
+shape instead. It also bought no change in the crash set.
+
+To do it properly the object expression must record the ENCLOSING scope's
+variable ids. The interface type node is written in that scope and is the right
+anchor; Lower has no type-node-to-`Type` conversion today, and building one is
+what the next attempt needs.
+
+WHAT SURVIVES from the attempt: `evalRooted` asks the witness before rooting a
+GENERIC operand (`lowGenericCons`'s refMask test). It does NOT cover the site
+that motivated it — `slotWitness` still answers None there — and it is kept
+only because it can only ever SKIP a push the witness calls raw, asserting
+nothing where no witness exists. That asymmetry is the whole reason one half
+was kept and the other reverted.
+
 ## AN OBJECT EXPRESSION'S TYPE PARAMETERS CAME FROM ITS CAPTURES (2026-09-15)
 
 `objTyVars` (Lower) walked the CAPTURED values' types and nothing else. An

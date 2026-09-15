@@ -5938,6 +5938,7 @@ let private spushChk =
 /// IN, which for a body with thirty pushes is not enough to say WHICH value
 /// reached a reference path untagged.
 let mutable private spushSite = 0
+let mutable private gcPushWhat = "?"
 let private gcPushStmts (v : LExpr) : LStmt list =
     let slot () = LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0)
     [ LStore (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0, v) ]
@@ -5961,7 +5962,7 @@ let private gcPushStmts (v : LExpr) : LStmt list =
             | LConstL _ -> "constL"
             | LConstF _ -> "constF"
         let tag = tagOf v
-        eprintfn "SPUSHSITE %d = %s [%s]" site curFnDbg tag
+        eprintfn "SPUSHSITE %d = %s [%s/%s]" site curFnDbg tag gcPushWhat
         [ LIf (LPrim (AndW,
                       [ LPrim (AndW, [ LPrim (NeW, [ slot (); LConstW 0 ])
                                        LPrim (EqW, [ LPrim (AndW, [ slot (); LConstW 1 ]); LConstW 0 ]) ])
@@ -5994,6 +5995,14 @@ let private spushCheckedAt (what : string) (v : LExpr) : LStmt list =
        else [])
 
 let private spushChecked (v : LExpr) : LStmt list = spushCheckedAt "?" v
+
+/// FPP_SPUSHCHK: `what` names the CALL SITE in the compiler, so a numbered
+/// trap says which lowering path pushed the value, not merely which emitted
+/// function it landed in. There are fourteen of them and they push very
+/// different things.
+let private gcPushAt (what : string) (v : LExpr) : LStmt list =
+    gcPushWhat <- what
+    gcPushStmts v
 
 let private gcPopInto (addr : LExpr) (off : int) : LStmt list =
     [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
@@ -7254,7 +7263,7 @@ let private rootActiveGen (ctx : LowCtx) (inner : LExpr) : LExpr =
         let refMask w = LLoad (W, LGet (wReg w), 8)
         let res = freshTmp ctx
         let pushes = gens |> List.map (fun (r, w) ->
-            LIf (LPrim (EqW, [ refMask w; LConstW 0 ]), [], gcPushStmts (LGet (wReg r))))
+            LIf (LPrim (EqW, [ refMask w; LConstW 0 ]), [], gcPushAt "activegen" (LGet (wReg r))))
         let reloads = gens |> List.rev |> List.map (fun (r, w) ->
             LIf (LPrim (EqW, [ refMask w; LConstW 0 ]), [],
                  [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
@@ -8427,6 +8436,11 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                     match objVars with
                     | Some vars -> List.tryItem j vars |> Option.bind (fun vid -> dictTryFind ctx.Witness vid)
                     | None -> List.tryItem j ctx.ClassCtorWits |> Option.bind (fun (wid, _) -> dictTryFind ctx.Witness wid)
+                (if System.Environment.GetEnvironmentVariable "FPP_OBJWIT" = "1" then
+                    eprintfn "OBJFILL %s slot=%d found=%b vars=[%s] ctxwits=[%s] in %s"
+                        name j fromWid.IsSome
+                        (match objVars with Some vs -> vs |> List.map string |> String.concat "," | None -> "-")
+                        (dictPairs ctx.Witness |> List.map (fst >> string) |> String.concat ",") curFnDbg)
                 match fromWid with
                 | Some r -> LGet (wReg r)
                 | None when objUniform -> witnessPtrRMK st 4 4 1 5
@@ -9050,7 +9064,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             // build may collect); alloc last, then pop each (LIFO) and copy its
             // fields into its slot — no allocation during the copies, so the array
             // base is stable and every element pointer was rooted across the alloc.
-            let pushes = xs |> List.collect (fun x -> gcPushStmts (coreToLowE ctx x))
+            let pushes = xs |> List.collect (fun x -> gcPushAt "podelem" (coreToLowE ctx x))
             let popCopy idx =
                 let tr = freshTmp ctx
                 let eb = LPrim (AddW, [ LGet (wReg bs); LConstW (idx * stride) ])
@@ -10949,14 +10963,19 @@ and private evalRooted (ctx : LowCtx) (a : Expr) (b : Expr) : int * int * LStmt 
         // st-aware one reads the field's declared type and says RKRaw.
         let aKind = refKindOfExprC ctx.LSt a
         // AND A GENERIC OPERAND MAY BE RAW AT RUNTIME. The witness knows which
-        // — the same refMask test `lowGenericCons` uses to pick a scan map.
-        // This was written once and reverted, because at the site that needs
-        // it (`DefaultEqualityComparer<'a>`'s object-expression `Equals`)
-        // `slotWitness` answered None: the object expression recorded NO type
-        // parameters, so its members had no witness channel for `'a`. With
-        // that fixed in Lower the witness is in scope and the test is worth
-        // making. Evaluate `a` FIRST and push conditionally — branching around
-        // both operands would duplicate `b`'s evaluation and its side effects.
+        // — the same refMask test `lowGenericCons` uses to pick a scan map —
+        // so ask it rather than rooting unconditionally. Evaluate `a` FIRST
+        // and push conditionally: branching around both operands would
+        // duplicate `b`'s evaluation and its side effects.
+        //
+        // This does NOT cover the site that motivated it. In
+        // `DefaultEqualityComparer<'a>`'s object-expression `Equals`,
+        // `slotWitness` answers None — that object expression records no type
+        // parameters at all, so its members have no witness channel for `'a`
+        // (see the note in Lower's `objTyVars`). The guard is kept anyway
+        // because it can only SKIP a push the witness calls raw, which is
+        // exactly right where a witness exists, and it asserts nothing where
+        // one does not.
         if gc && aKind = RKGen && (slotWitness ctx a).IsSome then
             let w = optGet (slotWitness ctx a)
             let isRef = LPrim (NeW, [ LLoad (W, w, 8); LConstW 0 ])
@@ -11217,13 +11236,13 @@ and private lowGenericCons (ctx : LowCtx) (refMask : LExpr option) (hExpr : LExp
     let tt = freshTmp ctx
     let r = freshTmp ctx
     let rawBuild =
-        gcPushStmts (LGet (wReg tt))
+        gcPushAt "cons-t" (LGet (wReg tt))
         @ [ LSet (wReg b, lowAllocSized ctx gcConsRawTid (HDR + 8)) ]
         @ gcPopInto (LGet (wReg b)) (HDR + 4)
         @ [ LStore (W, LGet (wReg b), HDR, LGet (wReg ht)); LSet (wReg r, LGet (wReg b)) ]
     let refBuild =
-        gcPushStmts (LGet (wReg ht))
-        @ gcPushStmts (LGet (wReg tt))
+        gcPushAt "cons-h" (LGet (wReg ht))
+        @ gcPushAt "cons-t2" (LGet (wReg tt))
         @ [ LSet (wReg b, lowAllocSized ctx gcConsRefTid (HDR + 8)) ]
         @ gcPopInto (LGet (wReg b)) (HDR + 4)
         @ gcPopInto (LGet (wReg b)) HDR
@@ -11259,7 +11278,7 @@ and private lowGenericCons (ctx : LowCtx) (refMask : LExpr option) (hExpr : LExp
          @ chk true ht
          @ [ LIf (LPrim (EqW, [ LGet (wReg mreg); LConstW 0 ]),
                   [ LSet (wReg tt, tExpr) ],
-                  gcPushStmts (LGet (wReg ht)) @ [ LSet (wReg tt, tExpr) ] @ popHt) ]
+                  gcPushAt "cons-gen" (LGet (wReg ht)) @ [ LSet (wReg tt, tExpr) ] @ popHt) ]
          @ chk true ht
          @ chk false tt
          @ [ LIf (LPrim (EqW, [ LGet (wReg mreg); LConstW 0 ]), rawBuild, refBuild) ], LGet (wReg r))
@@ -11338,7 +11357,7 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         // only the potential pointers across the allocation safepoint
         let isConst e = match e with LConstW _ -> true | _ -> false
         let idx = elems |> List.mapi (fun i v -> i, v)
-        let pushes = idx |> List.filter (fun (_, v) -> not (isConst v)) |> List.collect (fun (_, v) -> gcPushStmts v)
+        let pushes = idx |> List.filter (fun (_, v) -> not (isConst v)) |> List.collect (fun (_, v) -> gcPushAt "objslot" v)
         let pops = idx |> List.filter (fun (_, v) -> not (isConst v)) |> List.rev |> List.collect (fun (i, _) -> gcPopInto (LGet (wReg b)) (8 + 4 * i))
         let consts = idx |> List.filter (fun (_, v) -> isConst v) |> List.map (fun (i, v) -> LStore (W, LGet (wReg b), 8 + 4 * i, v))
         LDo (pushes @ [ LSet (wReg b, LCall ("$fpallocn", [ LConstW tid; len ])) ] @ pops @ consts, LGet (wReg b))
@@ -11436,8 +11455,8 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
                     let tr = tregOf i
                     let ev = [ LSet (wReg tr, v) ]
                     let push =
-                        if staticRef i then gcPushStmts (LGet (wReg tr))
-                        elif List.contains i genIdx then [ LIf (LPrim (EqW, [ refMaskOf (optGet (witOf i)); LConstW 0 ]), [], gcPushStmts (LGet (wReg tr))) ]
+                        if staticRef i then gcPushAt "agg-ref" (LGet (wReg tr))
+                        elif List.contains i genIdx then [ LIf (LPrim (EqW, [ refMaskOf (optGet (witOf i)); LConstW 0 ]), [], gcPushAt "agg-gen" (LGet (wReg tr))) ]
                         else []
                     ev @ push)
         // pops mirror the pushes in descending slot order (LIFO). A raw slot (static
@@ -11504,7 +11523,7 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         // directly.
         let refIdx = idx |> List.filter (fun (i, v) -> isRefSlot i && not (isConst v))
         let rawIdx = idx |> List.filter (fun (i, v) -> not (isRefSlot i) && not (isConst v))
-        let pushes = refIdx |> List.collect (fun (_, v) -> gcPushStmts v)
+        let pushes = refIdx |> List.collect (fun (_, v) -> gcPushAt "obj-ref" v)
         let pops = refIdx |> List.rev |> List.collect (fun (i, _) -> gcPopInto (LGet (wReg b)) (HDR + 4 * i))
         let rawTemps = rawIdx |> List.map (fun (i, v) -> i, freshTmp ctx, v)
         let rawEvals = rawTemps |> List.map (fun (_, t, v) -> LSet (wReg t, v))
@@ -11586,7 +11605,7 @@ and private lowPodBuildAt (ctx : LowCtx) (tidKey : string) (cid : int) (podLayou
         let isConst e = match e with LConstW _ -> true | _ -> false
         let refDyn = refs |> List.filter (fun (_, _, _, _, ve) -> not (isConst ve))
         let refCst = refs |> List.filter (fun (_, _, _, _, ve) -> isConst ve)
-        let pushes = refDyn |> List.collect (fun (_, _, _, _, ve) -> gcPushStmts ve)
+        let pushes = refDyn |> List.collect (fun (_, _, _, _, ve) -> gcPushAt "obj-dyn" ve)
         let pops = refDyn |> List.rev |> List.collect (fun (off, _, _, _, _) -> gcPopInto (LGet (wReg bs)) off)
         let csts = refCst |> List.map (fun (off, _, _, _, ve) -> LStore (W, LGet (wReg bs), off, ve))
         LDo (scalarEvals @ pushes @ [ LSet (wReg bs, alloc) ] @ pops @ csts @ scalarStores, LGet (wReg bs))
@@ -12573,7 +12592,7 @@ and private lowMkCellW (ctx : LowCtx) (witExpr : LExpr) (v : LExpr) : LExpr =
         // later and elsewhere. Trap HERE, with the creating function in the
         // backtrace.
         chkStoreStmts t
-        @ gcPushStmts (LGet (wReg t))
+        @ gcPushAt "cellW" (LGet (wReg t))
         @ [ LSet (wReg b, lowAllocSized ctx tidT (HDR + 4)) ]
         @ gcPopInto (LGet (wReg b)) HDR
     LDo ([ LSet (wReg t, v); LSet (wReg wr, witExpr)
@@ -12710,7 +12729,7 @@ and private lowRootedArgsK (ctx : LowCtx) (args : (RefKind * LExpr option * LTy 
     let eval = ts |> List.collect (fun (mode, wit, r, e, aux) ->
         LSet (r, e)
         :: (match mode, wit, aux with
-            | 1, _, _ -> gcPushStmts (LGet r)
+            | 1, _, _ -> gcPushAt "ret" (LGet r)
             | 2, Some wexpr, Some (wR, slotR) ->
                 [ LSet (wReg wR, wexpr); gcSlotPush r.Id wR slotR ]
             | _ -> []))
