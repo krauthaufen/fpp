@@ -6633,6 +6633,12 @@ let rec private slotWitness (ctx : LowCtx) (e : Expr) : LExpr option =
     let ofName (nm : string) =
         let bare = layStripGen nm
         witnessPtrRMKT st 4 4 (if rawReprName bare then 0 else 1) (cmpKindOfName bare) nm
+    // LOOKING THE WITNESS UP UNDER BOTH SPELLINGS (`tv.Id` and `prunedId tv`)
+    // WAS TRIED AND IS A NO-OP: at the 160 `slot:hasW:EVar` sites the variable
+    // already IS its own representative, so `hasW` only ever meant "some
+    // witness is in scope", not one for THIS variable. The witness genuinely
+    // does not exist — see the note on leftover free variables in a stamped
+    // clone.
     let ofTy (t : Type) : LExpr option =
         match prune t with
         | TVar tv -> (match dictTryFind ctx.Witness tv.Id with Some r -> Some (LGet (wReg r)) | None -> None)
@@ -13978,6 +13984,8 @@ and dumpS (st2 : LStmt) : string =
 
 let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<string, string>) (isInit : bool) (sig_ : (LTy list * LTy) option) (structPlan : string option list) (byrefPlan : bool list) (retStruct : string option) (witnessVars : (int * int) list) (selfWits : (int * int) list) (constWits : (int * LExpr) list) (ps : VarId list) (paramTypes : Type list) (body : Expr) (finish : Fn -> unit) : unit =
     curFnDbg <- dbgName
+    (if System.Environment.GetEnvironmentVariable "FPP_FNNAME" = "1" then
+        eprintfn "FNNAME %s params=%d isInit=%b" dbgName (List.length ps) isInit)
     (if System.Environment.GetEnvironmentVariable "FPP_FNWIT" = dbgName then
         eprintfn "FNWIT %s witnessVars=[%s] paramVars=[%s] selfWits=[%s]" dbgName
             (witnessVars |> List.map (fun (a,b) -> string a + "/" + string b) |> String.concat ",")
@@ -14466,6 +14474,13 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     // definition was generic in — correctly left symbolic there — cannot be
     // forwarded here. It does not need to be: everything crossing the closure
     // ABI is a tagged scalar or a pointer, so the uniform witness is the answer.
+    // NAME THIS LAMBDA for every diagnostic that reports `curFnDbg`. It was
+    // left at whatever function was emitted last, so a lifted lambda's
+    // findings were charged to an unrelated global — 13751 push sites and 87
+    // scanned `ElementOperation` constructions all appeared to live in
+    // `instance_777078$obj`, whose body is a single constructor call. Every
+    // census in this file that groups by function was wrong for lambdas.
+    curFnDbg <- lamName
     curNoWitnessChannel <- true
     curChannelKind <- "lambda"
     // A LIFTED LAMBDA IS ITS OWN FUNCTION. Left as the enclosing definition's,
@@ -17327,6 +17342,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 | Some ty -> Some ([], ty)
                 | None -> None
             if v.Name = "_it" then dictSet st.StmtInits (gl v) true
+            (if System.Environment.GetEnvironmentVariable "FPP_GINIT" = "1" then
+                eprintfn "GINIT %s = %s at %s:%d" (gl v) v.Name v.Path v.Offset)
             emitFuncLow st m (gl v) (dictNew ()) true initSig [] [] structG [] [] [] [] [] rhs (fun f ->
                 // GC: the init's result is on the stack — stash it via the
                 // dedicated $gstash global, then store into the root slot

@@ -264,6 +264,43 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## EVERY PER-FUNCTION CENSUS IN THIS FILE WAS WRONG FOR LAMBDAS (2026-09-15)
+
+`curFnDbg` is set in `emitFuncLow` and NOWHERE ELSE, and a lifted lambda is
+emitted by `emitLambdaLow`, which never touched it. So every lambda's findings
+were charged to whatever function happened to be emitted last. That is why one
+name kept dominating every census: `$g54302977` appeared to hold 13751 push
+sites and 87 scanned `ElementOperation` constructions, and it is
+`instance_777078$obj`, whose body is a single constructor call
+(`EmptyList<'T>() :> alist<_>`).
+
+Fixed — `emitLambdaLow` names itself — and the picture changes: the scanned
+`ElementOperation` constructions are spread across many `$blam` lambdas, two
+apiece. Several turns of this investigation were aimed at the wrong function
+because of it.
+
+WHAT A LIFTED LAMBDA ACTUALLY LACKS. `emitLambdaLow` says it plainly:
+
+    A LIFTED LAMBDA has no witness channel ... everything crossing the closure
+    ABI is a tagged scalar or a pointer, so the uniform witness is the answer.
+
+The same false premise as the `obj` collapse, and false for the same reason:
+the raw-i32 arc removed tagged scalars. There IS a channel — `LamWits` encodes
+the enclosing function's witnesses into trailing env slots — but it "only
+fires when the enclosing is generic (non-empty Witness)", and a STAMPED clone
+has no witnesses because its types are concrete. So a lambda lifted out of
+stamped code knows nothing, and the union case it builds falls to the
+tag-scanning shape.
+
+THE REMAINING OBSTACLE, measured. `slot:hasW:EVar = 160 sites` is the largest
+category of unresolved slots: the slot IS a variable and a witness IS in
+scope. Looking the witness up under BOTH spellings (`tv.Id` and
+`prunedId tv`) was tried and is a NO-OP — the variable already is its own
+representative. `hasW` only ever meant "some witness is in scope", never one
+for THIS variable. These are the leftover free variables of a stamped clone:
+its body carries twenty where its scheme quantifies two, and the stamp
+substitutes only the two.
+
 ## THE CRASH IS A CELL AND A UNION CASE, NOT THE ROOTS (2026-09-15)
 
 Checked instead of assumed, and it moves the target again. The 32595 raw
