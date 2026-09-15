@@ -3776,6 +3776,27 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         | TTuple ts -> List.iter go ts
                         | _ -> ()
                     for (_, sch) in caps do go sch.Body
+                    // ... AND THE TYPE VARIABLES ITS MEMBERS MENTION. Computed
+                    // from the CAPTURES alone, an object expression that
+                    // captures nothing recorded no type parameters at all — so
+                    // it got no witness area, and its members had no channel
+                    // for the enclosing `'a`. The prelude's
+                    // `DefaultEqualityComparer<'a>.Instance` is exactly that
+                    // shape: it captures nothing and closes over `'a` purely
+                    // through the interface it implements and its members'
+                    // signatures. Its `Equals` then met a raw int with a
+                    // witness bound to the padding id -1, and rooting the
+                    // operand put a small integer in a root slot.
+                    for mem in nodesOf n |> List.filter (fun m -> m.NodeKind = MemberDecl) do
+                        let idents = tokensOf mem |> List.filter (fun t -> t.Kind = Ident)
+                        let nameTok =
+                            match idents with
+                            | [ _; nm ] -> Some nm
+                            | [ nm ] -> Some nm
+                            | _ -> (match idents with _ :: nm :: _ -> Some nm | _ -> None)
+                        match nameTok |> Option.bind (fun t -> dictTryFind defsAt t.Offset) with
+                        | Some d -> go (schemeOf d).Body
+                        | None -> ()
                     vecToList acc
                 let objTyParams = objTyVars |> List.map (fun id -> "#" + string id)
                 vecAdd decls (DRecord (synth, objTyParams, caps |> List.map capFieldTy, false))

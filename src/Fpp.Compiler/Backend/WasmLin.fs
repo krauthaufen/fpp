@@ -10948,28 +10948,23 @@ and private evalRooted (ctx : LowCtx) (a : Expr) (b : Expr) : int * int * LStmt 
         // `int` field (`currentLevel` on a Transaction) was rooted. The
         // st-aware one reads the field's declared type and says RKRaw.
         let aKind = refKindOfExprC ctx.LSt a
-        (if spushChk && gc && aKind <> RKRaw then
-            eprintfn "EVALROOTED %s kind=%A a=%s wit=%b classwit=%b wits=%d" curFnDbg aKind (exprTag a)
-                (slotWitness ctx a).IsSome ctx.ClassWit.IsSome (List.length (dictPairs ctx.Witness))
-            (match a with
-             | EVar (_, sa) | EVarI (_, sa, _) ->
-                 eprintfn "EVALROOTED-TV %s ty=%s keys=%s" curFnDbg
-                     (match prune sa.Body with TVar v -> "tv" + string v.Id | TCon (n, _) -> "con:" + n | _ -> "oth")
-                     (dictPairs ctx.Witness |> List.map (fst >> string) |> String.concat ",")
-             | _ -> ()))
-        // CONSULTING THE WITNESS HERE WAS TRIED AND REVERTED. A generic
-        // operand may be a raw scalar at runtime, and the witness knows which
-        // — the test `lowGenericCons` already uses. But at the site that
-        // needs it (`DefaultEqualityComparer<'a>`'s object-expression
-        // `Equals`) `slotWitness` answers None: the slot's witness is bound to
-        // the PADDING id -1, not to the member's `'a`, because a member of a
-        // generic type quantifies NOTHING and `methodQuant` filters the
-        // receiver's parameters out on purpose (the receiver is supposed to
-        // supply them). So the guard changed nothing there while adding a
-        // branch to 3680 sites that do have a witness. Bind the slot witness
-        // to the member's free class parameters first; then this is worth
-        // revisiting.
-        if gc && aKind <> RKRaw then
+        // AND A GENERIC OPERAND MAY BE RAW AT RUNTIME. The witness knows which
+        // — the same refMask test `lowGenericCons` uses to pick a scan map.
+        // This was written once and reverted, because at the site that needs
+        // it (`DefaultEqualityComparer<'a>`'s object-expression `Equals`)
+        // `slotWitness` answered None: the object expression recorded NO type
+        // parameters, so its members had no witness channel for `'a`. With
+        // that fixed in Lower the witness is in scope and the test is worth
+        // making. Evaluate `a` FIRST and push conditionally — branching around
+        // both operands would duplicate `b`'s evaluation and its side effects.
+        if gc && aKind = RKGen && (slotWitness ctx a).IsSome then
+            let w = optGet (slotWitness ctx a)
+            let isRef = LPrim (NeW, [ LLoad (W, w, 8); LConstW 0 ])
+            [ LSet (wReg ra, coreToLowE ctx a)
+              LIf (isRef, gcPushStmts (LGet (wReg ra)), [])
+              LSet (wReg rb, coreToLowE ctx b)
+              LIf (isRef, [ LSet (wReg ra, LCall ("$spop", [])) ], []) ]
+        elif gc && aKind <> RKRaw then
             spushCheckedAt "B" (coreToLowE ctx a) @ [
               LSet (wReg rb, coreToLowE ctx b)
               LSet (wReg ra, LCall ("$spop", [])) ]

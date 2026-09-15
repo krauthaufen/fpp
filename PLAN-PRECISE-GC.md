@@ -264,6 +264,36 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## AN OBJECT EXPRESSION'S TYPE PARAMETERS CAME FROM ITS CAPTURES (2026-09-15)
+
+`objTyVars` (Lower) walked the CAPTURED values' types and nothing else. An
+object expression that captures nothing therefore recorded NO type parameters,
+got no witness area, and its members had no channel for the enclosing `'a`.
+
+The prelude's `DefaultEqualityComparer<'a>.Instance` is exactly that shape: it
+captures nothing and closes over `'a` purely through the interface it
+implements and its members' signatures. Measured:
+
+    OBJREC obj@33481 ps=[]                     before
+    OBJREC obj@33481 ps=[#1421,#1422,#1424]    after
+
+and the member's witness keys went `-1` (the padding id, which nothing can look
+up) to `1421,1422,1424`, which includes the variable its parameter actually
+has. Across the adaptive port, object-expression records carrying type
+parameters went 56 -> 68.
+
+That made the witness available, and only then was it worth testing: a generic
+operand in `evalRooted` is now pushed **only when its witness says pointer**,
+the same refMask test `lowGenericCons` uses to pick a scan map. Written once
+before this and reverted, because without the Lower fix `slotWitness` answered
+None precisely where it mattered and the guard was a branch that bought
+nothing. Order matters: make the witness reachable, then consult it.
+
+IT DID NOT MOVE THE CRASH SET. 64/72/80 MB still fail, 56/96/112/128 still
+pass. What it did do is verified and not cosmetic — `FPP_SPUSHCHK`'s trap moved
+off that site onto the next one, which is the only honest evidence a rooting
+fix can offer.
+
 ## THE DISPATCH CONTRACT, MEASURED (2026-09-15)
 
 The question was whether a vtable slot can be reached by a RAW-SPECIALISED
