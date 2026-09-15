@@ -6633,19 +6633,28 @@ let rec private slotWitness (ctx : LowCtx) (e : Expr) : LExpr option =
     let ofName (nm : string) =
         let bare = layStripGen nm
         witnessPtrRMKT st 4 4 (if rawReprName bare then 0 else 1) (cmpKindOfName bare) nm
-    // LOOKING THE WITNESS UP UNDER BOTH SPELLINGS (`tv.Id` and `prunedId tv`)
-    // WAS TRIED AND IS A NO-OP: at the 160 `slot:hasW:EVar` sites the variable
-    // already IS its own representative, so `hasW` only ever meant "some
-    // witness is in scope", not one for THIS variable. The witness genuinely
-    // does not exist — see the note on leftover free variables in a stamped
-    // clone.
+    // BOTH SPELLINGS OF THE VARIABLE. A witness is registered under the id it
+    // was declared with; the expression naming it may carry a DIFFERENT id
+    // that unification later pointed at the same variable. Looking up `tv.Id`
+    // alone then answers "no witness" for a variable that has one — which is
+    // how a lambda's `v` missed the witness its own closure carries.
+    //
+    // (Tried once BEFORE lambdas had witnesses at all, where it was a no-op
+    // because there was nothing to find. It is not a no-op now.)
+    let witOfVar (tv : Var) : LExpr option =
+        match dictTryFind ctx.Witness tv.Id with
+        | Some r -> Some (LGet (wReg r))
+        | None ->
+            let pid = prunedId tv
+            if pid = tv.Id then None
+            else (match dictTryFind ctx.Witness pid with Some r -> Some (LGet (wReg r)) | None -> None)
     let ofTy (t : Type) : LExpr option =
         match prune t with
-        | TVar tv -> (match dictTryFind ctx.Witness tv.Id with Some r -> Some (LGet (wReg r)) | None -> None)
+        | TVar tv -> witOfVar tv
         | TCon (n, _) -> Some (ofName n)
         | TApp (h, _) ->
             (match prune h with
-             | TVar tv -> (match dictTryFind ctx.Witness tv.Id with Some r -> Some (LGet (wReg r)) | None -> None)
+             | TVar tv -> witOfVar tv
              | _ -> Some (witnessPtrRM st 4 4 1))
         | _ -> None
     match e with
@@ -11639,6 +11648,11 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
                         | Some ks -> ks |> List.map (fun k -> match k with RKRef -> "r" | RKRaw -> "s" | RKGen -> "g") |> String.concat ""
                         | None -> "-"
                     eprintfn "SCANWHY %s n=%d kinds=%s in %s" what n kinds curFnDbg)
+                // FPP_SHAPEDBG=1: one tid per CREATING FUNCTION, so a runtime
+                // BADFIELD on an unresolved shape names its builder — the same
+                // trick FPP_CELLDBG plays for cells, which is the only reason
+                // the cell cases in this file were ever traceable.
+                let sk = if System.Environment.GetEnvironmentVariable "FPP_SHAPEDBG" = "1" then sk + "@" + curFnDbg else sk
                 gcTid st sk (HDR + 4 * n) FK_TAGGED (1 + raw)
         // built-in cids skip the tid->cid table, EXCEPT CID_LIST: $isBuiltinSeq
         // recovers a cons cell's class-id from it, so every FK_STRUCT cons variant
@@ -12795,6 +12809,8 @@ and private lowClosure (ctx : LowCtx) (name : string) : LExpr =
     // generic (non-empty Witness); non-generic closures are unchanged.
     let encWits = ctx.Witness |> dictPairs |> Seq.sortBy fst |> Seq.toList
     let ncaps = List.length caps
+    (if System.Environment.GetEnvironmentVariable "FPP_LAMWIT" = "1" then
+        eprintfn "LAMWIT %s enc=%d in %s" name (List.length encWits) curFnDbg)
     (if not (List.isEmpty encWits) then
         dictSet st.LamWits name (encWits |> List.mapi (fun j (tvId, _) -> (tvId, ncaps + j))))
     let witVals = encWits |> List.map (fun (_, r) -> LGet (wReg r))
@@ -14481,6 +14497,12 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     // `instance_777078$obj`, whose body is a single constructor call. Every
     // census in this file that groups by function was wrong for lambdas.
     curFnDbg <- lamName
+    (if System.Environment.GetEnvironmentVariable "FPP_LAMTV" = lamName then
+        eprintfn "LAMTV %s param=%s wits=[%s]" lamName
+            (match prune psch.Body with TVar v -> "tv" + string v.Id + "/pruned" + string (prunedId v) | TCon (n, _) -> "con:" + n | _ -> "oth")
+            (match dictTryFind st.LamWits lamName with
+             | Some ws -> ws |> List.map (fun (a, b) -> string a + "@" + string b) |> String.concat ","
+             | None -> "-"))
     curNoWitnessChannel <- true
     curChannelKind <- "lambda"
     // A LIFTED LAMBDA IS ITS OWN FUNCTION. Left as the enclosing definition's,
@@ -14532,7 +14554,70 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     // point into immortal g_witnesses, so they never relocate.
     let witLoads =
         match dictTryFind st.LamWits lamName with
-        | Some wits -> wits |> List.map (fun (tvId, slot) -> let r = freshTmp ctx in dictSet ctx.Witness tvId r; LSet (wReg r, LLoad (W, LGet (wReg envId), HDR + 8 + 4 * slot)))
+        | Some wits ->
+            let loads =
+                wits |> List.map (fun (tvId, slot) ->
+                    let r = freshTmp ctx
+                    dictSet ctx.Witness tvId r
+                    LSet (wReg r, LLoad (W, LGet (wReg envId), HDR + 8 + 4 * slot)))
+            // AND BIND THE LAMBDA'S OWN SPELLING OF THOSE VARIABLES.
+            //
+            // The witnesses are recorded under the ENCLOSING function's
+            // variable ids, and the lambda's body names the same parameters
+            // under its own: `fun v -> Set v` has `v : tv126120` while the
+            // witness its enclosing scope encoded is keyed 126114. So the
+            // lookup missed, the `Set` fell to the tag-scanning shape, and the
+            // raw int in its payload was traced as a pointer — this is the
+            // construction the collector actually dies on (`s:91:2:1`,
+            // ElementOperation, built in `$blam2825` and friends).
+            //
+            // Bound BY POSITION, and only when the counts agree: the lambda's
+            // own free type variables in order against the encoded ones in
+            // order. An id cannot relate them — the two scopes freshened
+            // independently — and position is what the closure ABI already
+            // relies on for the slots themselves.
+            let mine =
+                let acc = vecNew<int> ()
+                let seen = dictNew<int, bool> ()
+                let rec go (t : Type) =
+                    match prune t with
+                    | TVar v ->
+                        let i = prunedId v
+                        if (dictTryFind seen i).IsNone then (dictSet seen i true; vecAdd acc i)
+                    | TCon (_, args) -> List.iter go args
+                    | TApp (h, args) -> go h; List.iter go args
+                    | TFun (a, b) -> go a; go b
+                    | TTuple ts -> List.iter go ts
+                go psch.Body
+                // INCLUDING THE CAPTURES' variables was tried, to make a
+                // curried pair's inner lambda line up with its enclosing
+                // scope's two witnesses. It pairs them BY SORTED ID, which is
+                // a guess, and it behaved like one: 24 MB started passing and
+                // 80 MB regressed to out-of-heap. Removed — a wrong witness
+                // picks a wrong shape, which is worse than no witness.
+                vecToList acc |> List.filter (fun i -> (dictTryFind ctx.Witness i).IsNone)
+            // ONLY WHEN THE COUNTS AGREE. The TAIL RULE was tried here — this
+            // file's convention for slot witnesses, "its OWN variables are the
+            // last of the k" — and it is WRONG for closures: it regressed
+            // 80 MB from passing to out-of-heap and fixed nothing, because a
+            // lambda's leftover variable is not reliably the last of its
+            // enclosing scope's. A wrong witness picks a wrong SHAPE, which is
+            // worse than no witness at all.
+            // ONLY WHEN THE COUNTS AGREE, pairing in order. Two narrower and
+            // two wider rules were tried and are recorded so they are not
+            // retried: the TAIL rule (this file's convention for slot
+            // witnesses) regressed 80 MB to out-of-heap; including the
+            // CAPTURES' variables sorted by id fixed 24 MB and regressed 80;
+            // and restricting to the FORCED case (one variable, one witness)
+            // turned 80 MB into a WRONG ANSWER, which is the worst of the
+            // four. A witness that names the wrong type is worse than none —
+            // it turns "scan conservatively" into a confident wrong shape.
+            (if List.length mine = List.length wits then
+                List.iter2 (fun myId (tvId, _) ->
+                    match dictTryFind ctx.Witness tvId with
+                    | Some r -> dictSet ctx.Witness myId r
+                    | None -> ()) mine wits)
+            loads
         | None -> []
     // an UNRESOLVED (`'a`-typed) arg with a captured witness in scope: root it
     // conditionally on the witness refMask, exactly like a generic let (a raw
@@ -17326,7 +17411,23 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             // ONCE, so it takes no parameters and there is no caller to forward
             // from — and being emitted once it serves every instantiation, so
             // nothing stamped its slots and they hold uniform words.
-            curNoWitnessChannel <- gc && not (List.isEmpty vsch.Quantified)
+            //
+            // ... EXCEPT A STAMPED ONE, WHICH IS CONCRETE. `monoid_568778$int`
+            // is a clone of a class static, initialised per instantiation, and
+            // Link already recorded what its type variables became
+            // (`stampedClassWits`). This site passed EMPTY witness lists
+            // regardless, so the clone built its records with no witness at
+            // all: the slot fell to the tag-scanning shape and a raw int in it
+            // was traced as a pointer. The FUNCTION path a few lines up has
+            // seeded these all along; only the VALUE path did not.
+            let valConstWits =
+                match (if gc then dictTryFind stampedClassWits (v.Path, v.Offset) else None) with
+                | Some pairs ->
+                    pairs |> List.map (fun (vid, nm) ->
+                        let bare = layStripGen nm
+                        vid, witnessPtrRMKT st 4 4 (if rawReprName bare then 0 else 1) (cmpKindOfName bare) nm)
+                | None -> []
+            curNoWitnessChannel <- gc && not (List.isEmpty vsch.Quantified) && List.isEmpty valConstWits
             curChannelKind <- "generic-value"
             curFnQuantIds <-
                 (vsch.Quantified |> List.map (fun q -> q.Id))
@@ -17344,7 +17445,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             if v.Name = "_it" then dictSet st.StmtInits (gl v) true
             (if System.Environment.GetEnvironmentVariable "FPP_GINIT" = "1" then
                 eprintfn "GINIT %s = %s at %s:%d" (gl v) v.Name v.Path v.Offset)
-            emitFuncLow st m (gl v) (dictNew ()) true initSig [] [] structG [] [] [] [] [] rhs (fun f ->
+            emitFuncLow st m (gl v) (dictNew ()) true initSig [] [] structG [] [] valConstWits [] [] rhs (fun f ->
                 // GC: the init's result is on the stack — stash it via the
                 // dedicated $gstash global, then store into the root slot
                 match structG, (if gc then dictTryFind st.GlobalSlot (key v) else None) with
