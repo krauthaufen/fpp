@@ -960,6 +960,21 @@ let rec private rawScalarNameOfExpr (e : Expr) : string =
 /// answering RKGen there keeps today's behaviour rather than picking one.
 let mutable private ifaceResultKind : Dict<string, RefKind> = dictNew ()
 
+/// (interface|member) -> the declared PARAMETER types of that slot, after the
+/// receiver. A position whose declared type is a type VARIABLE takes a UNIFORM
+/// value, and in the wasm-linear model a uniform value is a POINTER: the
+/// raw-i32 arc removed tagging, which `$hashv` confirms — under GC an odd word
+/// hashes to ITSELF rather than being untagged, so an odd word is an odd raw
+/// int and not a tagged scalar. There is therefore no way to pass a raw scalar
+/// through a uniform slot and no way to tell one from a pointer afterwards.
+///
+/// So a raw scalar crossing into such a position must be BOXED into a real
+/// object with its own class id. Every vtable row is canonical (`FPP_VTRAW`
+/// counts zero raw-specialised fillers), so no implementation is expecting the
+/// raw form, and `$eqv`/`$hashv` dispatch a box by its class id onto its
+/// payload — so equality and hashing agree with the unboxed path.
+let mutable private ifaceParamTys : Dict<string, Type list> = dictNew ()
+
 let rec private refKindOfExpr (e : Expr) : RefKind =
     match e with
     | ELit (LInt s) -> if s.EndsWith "L" || s.EndsWith "l" then RKRef else RKRaw
@@ -10807,10 +10822,30 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             let nm = rawScalarNameOfExpr e2
             lowBoxW ctx (scalarKindOf (if nm = "" then "int" else nm)) (coreToLowE ctx e2)
         else coreToLowE ctx e2
-    | EIfaceCall (iface, method0, recv, args) ->
+    | EIfaceCall (iface, method0, recv, args0) ->
         let bi = bareIfaceOf iface
         // the name may carry the call's instantiation; the SLOT is the bare one
         let method = bareMemberOf method0
+        // BOXING A RAW SCALAR INTO A UNIFORM SLOT POSITION WAS IMPLEMENTED
+        // HERE AND REMOVED. It is the right idea and it WORKS on the symptom:
+        // with arguments boxed at `IEqualityComparer|Equals` and
+        // `IComparer|Compare` (69 + 20 sites) the adaptive suite stopped
+        // crashing at EVERY heap size — the GC defect was gone.
+        //
+        // It also broke 34 tests, all of them set lookups missing ("contains
+        // 1", "after remove: expected 3 got 4"), because the boxing is
+        // PARTIAL. An argument that is statically raw gets boxed; a sibling
+        // argument read out of a generic container is RKGen and does not — so
+        // `$eqv (box 2) 2` compares a box against a raw word and answers
+        // false, and an element can never be found again.
+        //
+        // So the boundary conversion cannot be done one call site at a time.
+        // Either every scalar entering a uniform position is boxed — including
+        // the ones arriving through generic containers, which needs a runtime
+        // witness test rather than a static one — or none is. Half of it is
+        // worse than neither, because it trades a crash for a silently wrong
+        // answer, which this repo does not ship.
+        let args = args0
         let t = freshTmp ctx
         // dispatch through the vtable: the receiver's class-id header indexes a
         // row, the slot the column; the word there is the impl's table index.
@@ -15492,6 +15527,15 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
          let rec peel (t : Type) =
              match prune t with TFun (_, r) -> peel r | other -> other
          peel sch.Body
+     let paramTysOf (sch : Scheme) : Type list =
+         // `self -> a -> ... -> r`; drop the receiver, keep the rest
+         let rec peel (t : Type) (acc : Type list) =
+             match prune t with
+             | TFun (a, r) -> peel r (a :: acc)
+             | _ -> List.rev acc
+         match peel sch.Body [] with
+         | _ :: rest -> rest
+         | [] -> []
      let agreed = dictNew<string, RefKind> ()
      let conflicted = dictNew<string, bool> ()
      for (_, _, _, impls) in classDecls do
@@ -15500,6 +15544,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                  let key = bareIfaceOf ifn + "|" + Fpp.Core.Ir.bareMemberOf mn
                  match dictTryFind schemeByKey (mv.Path + ":" + string mv.Offset) with
                  | Some sch ->
+                     (if (dictTryFind ifaceParamTys key).IsNone then
+                         dictSet ifaceParamTys key (paramTysOf sch))
                      let k = refKindOfTy (resultTyOf sch)
                      (if System.Environment.GetEnvironmentVariable "FPP_IFACEKIND" = key then
                          eprintfn "IFACEKIND-IMPL %s <- %s:%d kind=%A ty=%s"

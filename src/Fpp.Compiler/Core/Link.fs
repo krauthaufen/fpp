@@ -1086,6 +1086,96 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                 (match stampClassStatic v with
                  | Some nv -> EAssign (nv, rhs)
                  | None -> x)
+            // A MEMBER OF A GENERIC CLASS IS STAMPED FROM ITS RECEIVER.
+            //
+            // Its scheme quantifies NOTHING — the class' parameters are free in
+            // it — so the USE carries no instantiation and the Canon-to-Stamp
+            // rule below has nothing to stamp on. Meanwhile the CONSTRUCTOR is
+            // stamped (`ChangeableValue$int` exists), so the object's field is
+            // a RAW int while this member reads it as a uniform word. That is
+            // the split CLAUDE.md already forbids — "the constructor and the
+            // members must be stamped at the SAME instantiation, or the
+            // object's storage and its accessors disagree" — and it is how a
+            // raw int reached canonical `equals` and then a root slot, where
+            // the collector traced it as a pointer.
+            //
+            // The receiver names the instantiation, so match the member's
+            // DECLARED receiver type against the ACTUAL one and stamp on that.
+            | EApp ((EVar (mv, msch) | EVarI (mv, msch, _)), (recvArg :: _ as callArgs)) when
+                    stampScalars
+                    && (dictTryFind classMemberDef (mv.Path, mv.Offset)).IsSome
+                    && mv.Offset < 800000000
+                    && (dictTryFind bodies (mv.Path, mv.Offset)).IsSome ->
+                let declRecv =
+                    match prune msch.Body with TFun (a, _) -> Some (prune a) | _ -> None
+                let actualRecv =
+                    match recvArg with
+                    | EVar (_, rs) | EVarI (_, rs, _) -> Some (prune rs.Body)
+                    | _ -> None
+                let names = dictNew<int, string> ()
+                let rec matchNames (d : Type) (a : Type) : bool =
+                    let rec allPairs (xs : Type list) (ys : Type list) : bool =
+                        match xs with
+                        | [] -> (match ys with [] -> true | _ -> false)
+                        | x :: xr ->
+                            (match ys with
+                             | [] -> false
+                             | y :: yr -> matchNames x y && allPairs xr yr)
+                    match prune d with
+                    | TVar dv ->
+                        let nm = Types.typeConName (prune a)
+                        if nm = "" || nm.Contains "#" then false
+                        else
+                            (match dictTryFind names (prunedId dv) with
+                             | Some prev -> prev = nm
+                             | None -> dictSet names (prunedId dv) nm; true)
+                    | TCon (dn, da) ->
+                        (match prune a with
+                         | TCon (an, aa) -> dn = an && allPairs da aa
+                         | _ -> false)
+                    | _ -> false
+                let ok =
+                    match declRecv, actualRecv with
+                    | Some d, Some a -> matchNames d a
+                    | _ -> false
+                // The INSTANTIATION is keyed on `Quantified`, so its length
+                // matches what `substScheme` expects and the clone's SIGNATURE
+                // specialises with its body; the free variables ride the
+                // explicit substitution beside it, the way a class static's
+                // stamp does. A member of a generic class has both: the class'
+                // parameter is quantified here AND free in the members that
+                // merely mention it.
+                let qs = msch.Quantified |> List.map prunedId
+                let fvs = (qs @ (Types.freeVars msch.Body |> List.map prunedId)) |> List.distinct
+                let resolved = fvs |> List.map (fun f -> f, (match dictTryFind names f with Some n -> n | None -> "#"))
+                let instNames = qs |> List.map (fun q -> match dictTryFind names q with Some n -> n | None -> "#")
+                (if System.Environment.GetEnvironmentVariable "FPP_MEMSTAMP" = "1" then
+                    eprintfn "MEMSTAMP %s ok=%b fvs=%d resolved=[%s] decl=%s actual=%s"
+                        mv.Name ok (List.length fvs)
+                        (resolved |> List.map snd |> String.concat ",")
+                        (match declRecv with Some d -> typeString d | None -> "-")
+                        (match actualRecv with Some a -> typeString a | None -> "-"))
+                if not ok || List.isEmpty qs
+                   || instNames |> List.exists (fun n -> n.Contains "#")
+                   || resolved |> List.exists (fun (_, n) -> n.Contains "#") then x
+                else
+                    // only where the representation actually differs: a
+                    // reference instantiation shares the canonical body on
+                    // purpose, and stamping every generic member at every
+                    // reference type is the explosion the Canon path exists
+                    // to avoid.
+                    (match classify stampScalars isStructName instNames with
+                     | Stamp _ ->
+                         let i = capInst instNames
+                         let mangled = mangleFor mv i
+                         if not (dictTryFind seen mangled).IsSome then
+                             dictSet seen mangled true
+                             vecAdd queue ((mv.Path, mv.Offset), i,
+                                           resolved |> List.map (fun (f, n) -> "#" + string f, n))
+                         EApp (EVar ({ Path = mv.Path
+                                       Offset = stampOffsetOf mv.Offset mangled
+                                       Name = mangled }, msch), callArgs)
+                     | _ -> x)
             // WITNESS-ONLY: keep the names, make no demand. Stripped here, so
             // no later pass ever sees the marker.
             | EVarI (v, sch, m :: rest) when m = witnessOnly ->

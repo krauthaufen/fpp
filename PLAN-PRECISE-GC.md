@@ -264,6 +264,67 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## THE FIX IS BOXING, AND IT CANNOT BE PARTIAL (2026-09-15)
+
+This is the answer to "what actually fixes it", established by running it.
+
+`$hashv` settles the representation question. Under GC an odd word hashes to
+ITSELF rather than being untagged — the raw-i32 arc removed tagging, so there
+is no tagged form in this backend and a uniform slot holds a POINTER. A raw
+scalar therefore cannot cross into a uniform position at all; it has to be
+BOXED into a real object, which is exactly the fallback the brief allows when
+specialisation is impossible.
+
+IMPLEMENTED, AND IT WORKS ON THE DEFECT. Boxing statically-raw arguments at
+interface slot positions whose declared type is a type variable (69 sites at
+`IEqualityComparer|Equals`, 20 at `IComparer|Compare`) made the adaptive suite
+**stop crashing at every heap size** — 56/64/72/80/96/112/128 all ran to
+completion. The GC defect this whole plan is about was gone.
+
+AND IT BROKE 34 TESTS, so it is reverted. Every failure is a set lookup missing
+("contains 1", "after remove: expected 3 got 4"), because the boxing is
+PARTIAL: an argument that is statically raw gets boxed, while a sibling
+argument read out of a generic container is RKGen and does not, so
+`$eqv (box 2) 2` compares a box against a raw word and answers false. A crash
+traded for a silently wrong answer is not a trade this repo makes.
+
+    boxing only:            every heap size RUNS, 34 tests FAIL
+    member stamping only:   64/72/80 still crash, 100 tests pass
+    neither (baseline):     64/72/80 crash, 100 tests pass
+
+So the conversion has to be TOTAL. Every scalar entering a uniform position
+must be boxed — including the ones arriving through generic containers, which
+needs a RUNTIME witness test rather than a static kind, and a matching unboxing
+on the way back out. That is a representation change across the uniform
+boundary, not a local patch, and it is now the known shape of the fix rather
+than a guess.
+
+## A MEMBER OF A GENERIC CLASS IS STAMPED FROM ITS RECEIVER (2026-09-15)
+
+Kept, because it is the documented invariant and it is measurably safe — but it
+does NOT fix the crash on its own, and the measurement above says so plainly.
+
+`ChangeableValue$int` was stamped while `set_Value` stayed canonical: the
+constructor built an object with a RAW field and a canonical member read it as
+a uniform word. CLAUDE.md already forbids exactly that — "the constructor and
+the members must be stamped at the SAME instantiation, or the object's storage
+and its accessors disagree about the layout".
+
+It was not stamped because the USE carries no usable instantiation. The member
+DOES quantify its class parameter (`ChangeableValue<'a> -> 'a -> unit`,
+quantified 1), but nothing at the call site names it. The RECEIVER does, so the
+member's declared receiver type is matched against the actual one and the
+instantiation read off that; the instantiation is keyed on `Quantified` so
+`substScheme` specialises the signature, with the remaining free variables
+riding the explicit substitution beside it, as a class static's stamp does.
+`set_Value_544262$int` exists now.
+
+A FIRST ATTEMPT GUARDED ON `List.isEmpty msch.Quantified` and never fired —
+these members quantify their class parameter rather than nothing, unlike the
+statics and object-expression members above. Four different shapes of "a member
+of a generic type and its parameters" have now needed four different tests;
+none of them is `Quantified` alone.
+
 ## THE OBJECT-EXPRESSION WITNESS FIX WAS WRONG, AND IS REVERTED (2026-09-15)
 
 Recording the members' type variables (below) MADE THINGS MORE DANGEROUS, not
