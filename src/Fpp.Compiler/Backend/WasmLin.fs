@@ -944,6 +944,22 @@ let rec private rawScalarNameOfExpr (e : Expr) : string =
 // anything it cannot pin down is RKGen (→ the container falls back to the safe
 // tagged form). It NEVER answers RKRaw unless sure — a ref mis-classified raw
 // would drop a live pointer from the scan.
+/// (interface|member) -> the ref-kind of that slot's RESULT, agreed by every
+/// implementation. Filled from the impls' schemes when lowering starts.
+///
+/// WITHOUT IT AN INTERFACE CALL ANSWERS RKGen, and an RKGen with no witness in
+/// scope is ROOTED — pushed on the shadow stack, which holds pointers only. So
+/// `e.Level` on `IAdaptiveObject`, an interface property returning `int`, put a
+/// small raw integer in a root slot and the collector traced it as a pointer.
+/// The dispatch signature is by ARITY, all words, so a slot declared `int`
+/// really does hand back a raw i32 — the caller has to know that, and the
+/// member's declaration is the only thing that says so.
+///
+/// Only claimed when EVERY implementation agrees: two impls of one slot
+/// disagreeing about raw-vs-pointer is unsound at the dispatch itself, and
+/// answering RKGen there keeps today's behaviour rather than picking one.
+let mutable private ifaceResultKind : Dict<string, RefKind> = dictNew ()
+
 let rec private refKindOfExpr (e : Expr) : RefKind =
     match e with
     | ELit (LInt s) -> if s.EndsWith "L" || s.EndsWith "l" then RKRef else RKRaw
@@ -1020,6 +1036,10 @@ let rec private refKindOfExpr (e : Expr) : RefKind =
          // a float/int64-suffixed op yields a boxed scalar (pointer)
          | _ when op <> b -> RKRef
          | _ -> RKGen)
+    | EIfaceCall (i, mn, _, _) ->
+        (match dictTryFind ifaceResultKind (bareIfaceOf i + "|" + Fpp.Core.Ir.bareMemberOf mn) with
+         | Some k -> k
+         | None -> RKGen)
     | EIndex (k, _, _) ->
         // `arr.[i]` rides the array's ELEMENT kind, carried as the node's kind
         // string `k`. A concrete raw scalar (int/char/bool/…) is an even RAW word,
@@ -2406,6 +2426,9 @@ let private emitSpush (m : Mod) : unit =
     // that reached a reference path untagged — the collector would later trace
     // it as a pointer. Trapping at the PUSH keeps the storing function and its
     // callers in the backtrace; found at collection time they are long gone.
+    // FPP_SPUSHCHK=sites defers to the NUMBERED checks at the call sites: this
+    // one traps first and names neither the value nor the site, which is
+    // exactly what is needed once a raw push is known to exist.
     if System.Environment.GetEnvironmentVariable "FPP_SPUSHCHK" = "1" then
         lg f "$v"; ic f 0; ins f "i32.ne"
         lg f "$v"; ic f 1; ins f "i32.and"; ins f "i32.eqz"; ins f "i32.and"
@@ -5906,18 +5929,72 @@ let private lowHeaderCid (t : LReg) : LExpr =
 // pointer later, by which time the storing frame is gone. Trapping at the PUSH
 // keeps that function and its callers in the backtrace. Note this push is
 // INLINED here rather than calling $spush, so instrumenting $spush misses it.
-let private spushChk = System.Environment.GetEnvironmentVariable "FPP_SPUSHCHK" = "1"
+let private spushChk =
+    match System.Environment.GetEnvironmentVariable "FPP_SPUSHCHK" with
+    | "1" | "sites" -> true
+    | _ -> false
+/// FPP_SPUSHCHK: every push gets a NUMBER, printed at compile time beside the
+/// function that emits it. A bare `unreachable` names the function the push is
+/// IN, which for a body with thirty pushes is not enough to say WHICH value
+/// reached a reference path untagged.
+let mutable private spushSite = 0
 let private gcPushStmts (v : LExpr) : LStmt list =
     let slot () = LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0)
     [ LStore (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0, v) ]
     @ (if spushChk then
+        spushSite <- spushSite + 1
+        let site = spushSite
+        let rec tagOf (x : LExpr) : string =
+            match x with
+            | LGet r -> "reg" + string r.Id
+            | LCall (n, _) -> "call " + n
+            | LLoad (_, _, off) -> "load+" + string off
+            | LGetGlobal g -> "global " + g
+            | LConstW c -> "const " + string c
+            | LPrim _ -> "prim"
+            // an LDo yields its TAIL: the statements are the setup, and the
+            // value actually pushed is what the tail evaluates to
+            | LDo (_, t) -> "do:" + tagOf t
+            | LCallIndirect (_, _, _) -> "callind"
+            | LCallIdx (_, _, _) -> "vtable-call"
+            | LAlloc _ -> "alloc"
+            | LConstL _ -> "constL"
+            | LConstF _ -> "constF"
+        let tag = tagOf v
+        eprintfn "SPUSHSITE %d = %s [%s]" site curFnDbg tag
         [ LIf (LPrim (AndW,
                       [ LPrim (AndW, [ LPrim (NeW, [ slot (); LConstW 0 ])
                                        LPrim (EqW, [ LPrim (AndW, [ slot (); LConstW 1 ]); LConstW 0 ]) ])
                         LPrim (LtUW, [ slot (); LConstW 65536 ]) ]),
-               [ LTrap ], []) ]
+               [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LConstW site ]) ])
+                 LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ slot () ]) ])
+                 LTrap ], []) ]
        else [])
     @ [ LSetGlobal ("$sp", LPrim (AddW, [ LGetGlobal "$sp"; LConstW 4 ])) ]
+/// `$spush` out of line, with the SAME numbered check the inlined push has.
+/// Seven call sites use the helper rather than the inlined form, and they had
+/// no check at all — so a raw scalar pushed through one of them trapped inside
+/// `$spush` itself, a frame that names neither the value nor the site.
+let private spushCheckedAt (what : string) (v : LExpr) : LStmt list =
+    let slot () =
+        LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"
+                                 LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]) ]), 0)
+    [ LCallVoidS ("$spush", [ v ]) ]
+    @ (if spushChk then
+        spushSite <- spushSite + 1
+        let site = spushSite
+        eprintfn "SPUSHSITE %d = %s [spush:%s]" site curFnDbg what
+        [ LIf (LPrim (AndW,
+                      [ LPrim (AndW, [ LPrim (NeW, [ slot (); LConstW 0 ])
+                                       LPrim (EqW, [ LPrim (AndW, [ slot (); LConstW 1 ]); LConstW 0 ]) ])
+                        LPrim (LtUW, [ slot (); LConstW 65536 ]) ]),
+               [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LConstW site ]) ])
+                 LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ slot () ]) ])
+                 LTrap ], []) ]
+       else [])
+
+let private spushChecked (v : LExpr) : LStmt list = spushCheckedAt "?" v
+
 let private gcPopInto (addr : LExpr) (off : int) : LStmt list =
     [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
       LStore (W, addr, off, LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0)) ]
@@ -7812,7 +7889,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         if gc then
             let ra = freshTmp ctx
             let rb = freshTmp ctx
-            LDo ([ LCallVoidS ("$spush", [ coreToLowE ctx a ])
+            LDo (spushCheckedAt "A" (coreToLowE ctx a) @ [
                    LSet (wReg rb, coreToLowE ctx b)
                    LSet (wReg ra, LCall ("$spop", [])) ],
                  LCall ("$str_cat", [ LGet (wReg ra); LGet (wReg rb) ]))
@@ -8952,7 +9029,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let alloc = if gc then LCall ("$fpallocn", [ LConstW (gcArrTidReg ctx.LSt ("pa:" + ek) stride FK_SCALAR_ARRAY); LGet (wReg cnt) ]) else LAlloc (LPrim (AddW, [ LConstW ARRHDR; LPrim (MulW, [ LGet (wReg cnt); LConstW stride ]) ]))
         let stmts =
             [ LSet (wReg cnt, (coreToLowE ctx n)); LSet (wReg vr, coreToLowE ctx init) ]
-            @ (if gc then [ LCallVoidS ("$spush", [ LGet (wReg vr) ]) ] else [])
+            @ (if gc then spushCheckedAt "vr" (LGet (wReg vr)) else [])
             @ [ LSet (wReg bs, alloc) ]
             @ (if gc then [ LSet (wReg vr, LCall ("$spop", [])) ] else [])
             @ (if gc then [] else [ LStore (W, LGet (wReg bs), 0, LConstW CID_ARRAY); LStore (W, LGet (wReg bs), HDR, LGet (wReg cnt)) ])
@@ -9086,7 +9163,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             let ir = freshTmp ctx
             let rv = freshTmp ctx
             let ra = freshTmp ctx
-            LDo ([ LCallVoidS ("$spush", [ coreToLowE ctx arr ])
+            LDo (spushCheckedAt "arr" (coreToLowE ctx arr) @ [
                    LSet (wReg ir, coreToLowE ctx i)
                    LSet (wReg rv, coreToLowE ctx v)
                    LSet (wReg ra, LCall ("$spop", [])) ]
@@ -9178,7 +9255,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
               LSet (wReg iv, coreToLowE ctx init) ]
             // GC: the fill value may be a heap pointer live across the array
             // allocation — push it over the safepoint and read it back
-            @ (if gc then [ LCallVoidS ("$spush", [ LGet (wReg iv) ]) ] else [])
+            @ (if gc then spushCheckedAt "iv" (LGet (wReg iv)) else [])
             @ [ LSet (wReg bs, (if gc then LCall ("$fpallocn", [ LConstW (gcTid ctx.LSt "arr" 4 FK_REF_ARRAY 2); LGet (wReg cnt) ]) else LAlloc (LPrim (AddW, [ LConstW (HDR + 4); LPrim (MulW, [ LGet (wReg cnt); LConstW 4 ]) ])))) ]
             @ (if gc then [ LSet (wReg iv, LCall ("$spop", [])) ] else [])
             @ (if gc then [] else [ LStore (W, LGet (wReg bs), 0, LConstW CID_ARRAY); LStore (W, LGet (wReg bs), HDR, LGet (wReg cnt)) ])
@@ -10859,8 +10936,21 @@ and private evalRooted (ctx : LowCtx) (a : Expr) (b : Expr) : int * int * LStmt 
     let ra = freshTmp ctx
     let rb = freshTmp ctx
     let stmts =
-        if gc then
-            [ LCallVoidS ("$spush", [ coreToLowE ctx a ])
+        // A RAW SCALAR HAS NOTHING TO ROOT, and the shadow stack holds
+        // pointers ONLY. This pushed the first operand unconditionally, so
+        // `compare l r` on ints put a small integer in a root slot and the
+        // collector traced it as a pointer — the defect FPP_SPUSHCHK exists to
+        // catch, and it was catching it. A raw value also cannot go stale
+        // across the second operand's evaluation (nothing moves it), so
+        // evaluating it into its register is both correct and cheaper.
+        // `refKindOfExprC`, NOT `refKindOfExpr`: the st-free one has no EField
+        // case at all and answers RKGen for every field read, so reading an
+        // `int` field (`currentLevel` on a Transaction) was rooted. The
+        // st-aware one reads the field's declared type and says RKRaw.
+        (if spushChk && gc && refKindOfExprC ctx.LSt a <> RKRaw then
+            eprintfn "EVALROOTED %s kind=%A a=%s" curFnDbg (refKindOfExprC ctx.LSt a) (exprTag a))
+        if gc && refKindOfExprC ctx.LSt a <> RKRaw then
+            spushCheckedAt "B" (coreToLowE ctx a) @ [
               LSet (wReg rb, coreToLowE ctx b)
               LSet (wReg ra, LCall ("$spop", [])) ]
         else
@@ -11899,7 +11989,7 @@ and private lowCallR (ctx : LowCtx) (fn : string) (args : Expr list) : LExpr =
         let pairs = List.zip args regs
         let head = List.truncate (n - 1) pairs
         let lastA, lastR = List.item (n - 1) pairs
-        LDo ((head |> List.map (fun (a, _) -> LCallVoidS ("$spush", [ coreToLowE ctx a ])))
+        LDo ((head |> List.collect (fun (a, _) -> spushCheckedAt "head" (coreToLowE ctx a)))
              @ [ LSet (wReg lastR, coreToLowE ctx lastA) ]
              @ (head |> List.rev |> List.map (fun (_, r) -> LSet (wReg r, LCall ("$spop", [])))),
              LCall (fn, regs |> List.map (fun r -> LGet (wReg r))))
@@ -12489,7 +12579,7 @@ and private lowMkCell (ctx : LowCtx) (kind : RefKind) (v : LExpr) : LExpr =
             // mis-kinded cell names its creator via FPP_TIDDUMP
             let key = if System.Environment.GetEnvironmentVariable "FPP_CELLDBG" = "1" then "cell@" + curFnDbg else "cell"
             let tid = gcTid ctx.LSt key (HDR + 4) FK_TAGGED 1
-            LDo ([ LCallVoidS ("$spush", [ v ]); LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LCall ("$spop", [])) ], LGet (wReg b))
+            LDo (spushCheckedAt "cell" v @ [ LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LCall ("$spop", [])) ], LGet (wReg b))
     else
         LDo ([ LSet (wReg b, LAlloc (LConstW 4)); LStore (W, LGet (wReg b), 0, v) ], LGet (wReg b))
 
@@ -15355,6 +15445,58 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     let classDecls = decls0 |> List.choose (fun d -> match d with DClass (n, b, own, impls) -> Some (n, b, own, impls) | _ -> None)
     let interfaceDecls = decls0 |> List.choose (fun d -> match d with DInterface (n, ms) -> Some (n, ms) | _ -> None)
     let bareIface = bareIfaceOf
+    // THE SLOT'S RESULT KIND, from the implementations' own schemes (see
+    // `ifaceResultKind`). An interface declaration carries names and arities
+    // only, so the impls are the only place the result TYPE is written down.
+    (let schemeByKey = dictNew<string, Scheme> ()
+     for d in decls0 do
+         match d with
+         | DLet (_, v, sch, _) -> dictSet schemeByKey (v.Path + ":" + string v.Offset) sch
+         | _ -> ()
+     let resultTyOf (sch : Scheme) : Type =
+         // a member's scheme is `self -> a -> ... -> r`; peel to the result
+         let rec peel (t : Type) =
+             match prune t with TFun (_, r) -> peel r | other -> other
+         peel sch.Body
+     let agreed = dictNew<string, RefKind> ()
+     let conflicted = dictNew<string, bool> ()
+     for (_, _, _, impls) in classDecls do
+         for (ifn, ms) in impls do
+             for (mn, mv) in ms do
+                 let key = bareIfaceOf ifn + "|" + Fpp.Core.Ir.bareMemberOf mn
+                 match dictTryFind schemeByKey (mv.Path + ":" + string mv.Offset) with
+                 | Some sch ->
+                     let k = refKindOfTy (resultTyOf sch)
+                     (if System.Environment.GetEnvironmentVariable "FPP_IFACEKIND" = key then
+                         eprintfn "IFACEKIND-IMPL %s <- %s:%d kind=%A ty=%s"
+                             key mv.Path mv.Offset k (typeString (resultTyOf sch)))
+                     // AN RKGen IMPL IS NOT A DISAGREEMENT, it is an absence
+                     // of information: an interface member has exactly ONE
+                     // declared result type, so an impl whose own scheme never
+                     // resolved (`member x.Level with get() = input.Level`
+                     // typed `'a`) says nothing about the slot. Counting it as
+                     // a conflict is what kept `IAdaptiveObject|Level` — four
+                     // impls saying `int`, one saying `'a` — out of the table,
+                     // and its raw result rooted. Two impls naming DIFFERENT
+                     // concrete kinds is a real conflict and still one.
+                     if k <> RKGen then
+                         (match dictTryFind agreed key with
+                          | Some prev -> if prev <> k then dictSet conflicted key true
+                          | None -> dictSet agreed key k)
+                 | None -> ()
+     ifaceResultKind <- dictNew ()
+     // ONLY THE RKRaw CLAIM IS RECORDED. Answering RKRef where the code
+     // answers RKGen today would change rooting on paths this has no evidence
+     // about; the claim that pays is "this slot hands back a raw scalar, do
+     // not root it", which is the defect being fixed.
+     for key, k in dictPairs agreed do
+         if k = RKRaw && (dictTryFind conflicted key).IsNone then dictSet ifaceResultKind key k
+     if System.Environment.GetEnvironmentVariable "FPP_IFACEKIND" = "1" then
+         eprintfn "IFACEKIND %d slots agreed, %d conflicted"
+             (List.length (dictPairs ifaceResultKind)) (List.length (dictPairs conflicted))
+         for key, k in dictPairs ifaceResultKind do
+             if k = RKRaw then eprintfn "IFACEKIND raw %s" key
+         for key, _ in dictPairs conflicted do eprintfn "IFACEKIND conflict %s" key)
     // Indexed by NAME, keeping every declaration under it in order: the
     // walks below are `tryPick` over the whole list, and two declarations
     // can share a name (a stamped clone beside its origin), where the
