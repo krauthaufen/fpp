@@ -9212,7 +9212,16 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
              @ boundsGuard ctx e ar ir
              @ [ LStore (sty, LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW w ]) ]), HDR + 4, LGet { Id = fv; RTy = vty }) ],
              lowInt 0)
-    | EArray (_, xs) -> lowObj ctx CID_ARRAY 0 (LConstW (List.length xs) :: List.map (coreToLowE ctx) xs)
+    // AN ARRAY LITERAL'S ELEMENT KINDS, which this used to drop. Without them
+    // `lowObjR` falls to "every slot is a reference" and pushes each element
+    // onto the pointer-only shadow stack — so an `int[]` literal rooted every
+    // one of its raw elements and the collector traced them. The leading slot
+    // is the LENGTH, which is raw by construction.
+    | EArray (_, xs) ->
+        lowObjR ctx CID_ARRAY 0
+            (LConstW (List.length xs) :: List.map (coreToLowE ctx) xs)
+            (Some (RKRaw :: List.map (refKindOfElemC ctx) xs))
+            (genWitsOf ctx 1 xs)
     // `s.[i]` on a STRING: its element type comes through as a symbolic `#id`
     // (not "char"), so storLTy misses it and the general ref-array path below
     // would read a 4-byte WORD (two units) as a pointer — garbage char codes,
@@ -11581,8 +11590,22 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         // first payload word), which needs its scalars TAGGED — the pre-raw-int
         // world, still the fallback for a generic slot.
         let concrete = match refKinds with Some ks -> List.length ks = n && not (List.contains RKGen ks) | None -> false
+        // A STATICALLY RAW SLOT IS NEVER ROOTED, concrete shape or not.
+        //
+        // This answered TRUE for every slot whenever the shape was not fully
+        // concrete — one RKGen slot among ten made the other nine "references"
+        // — so a raw scalar went onto the shadow stack, which holds pointers
+        // only, and the collector traced it. That single `| _ -> true` is 57%
+        // of every raw push in the adaptive suite (~18500 of 32595), all of
+        // them through one large initializer.
+        //
+        // RKGen still roots: its rawness is a runtime fact and rooting is the
+        // safe half of the guess. RKRaw is not a guess at all.
         let isRefSlot (i : int) : bool =
-            match refKinds with Some ks when concrete -> (List.item i ks) = RKRef | _ -> true
+            match refKinds with
+            | Some ks when concrete -> (List.item i ks) = RKRef
+            | Some ks when List.length ks = n -> (List.item i ks) <> RKRaw
+            | _ -> true
         let sk =
             if concrete then
                 let pat = optGet refKinds |> List.map (fun k -> if k = RKRef then "r" else "s") |> String.concat ""

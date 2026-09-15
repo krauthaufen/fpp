@@ -264,6 +264,43 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## THE CRASH IS A CELL AND A UNION CASE, NOT THE ROOTS (2026-09-15)
+
+Checked instead of assumed, and it moves the target again. The 32595 raw
+shadow-stack pushes are NOT what kills the run. At the sizes that fail, the
+collector reports:
+
+    64 MB  BADFIELD tid=3240  cellW@$f54094503        (a cell, raw 0x24)
+    72 MB  BADFIELD tid=77    s:91:2:1 = ElementOperation
+    80 MB  BADFIELD tid=77    s:91:2:1 = ElementOperation
+
+`ElementOperation<'T>` is `Set of 'T | Remove`. Its object is interned at the
+UNRESOLVED shape — two slots, one leading raw tag, no ref pattern — so
+FK_TAGGED scans the payload word, and at `'T = int` that payload is a raw int.
+The construction passes kinds; the payload is RKGen with no witness in scope,
+which is what selects the tagged shape.
+
+AND IT IS NOT A SEMI-ONLY PROBLEM. CLAUDE.md says the uniform-word forms are
+traced conservatively under mmc — validated and pinned — which would make the
+tagged shape safe there. Measured, mmc fails too, at different sizes:
+
+    semi  48 X   56 ok  64 X   72 X   80 X   96 ok
+    mmc   48 X   56 ok  64 ok  72 ok  80 X   96 ok
+
+So the conservative path does not rescue it either, and the tagged shape
+carrying a raw scalar is a defect under both collectors.
+
+TWO SOUNDNESS FIXES LANDED while chasing this, neither of which moves the
+crash and both of which are right:
+
+* `lowObjR`'s `isRefSlot` answered TRUE for every slot whenever the shape was
+  not fully concrete — one RKGen slot among ten made the other nine
+  "references" — so a statically RAW slot was pushed onto the pointer-only
+  shadow stack. RKGen still roots (its rawness is a runtime fact and rooting
+  is the safe half of that guess); RKRaw is not a guess at all.
+* an ARRAY LITERAL passed no element kinds, so `lowObjR` fell to the same
+  "everything is a reference" and rooted every element of an `int[]`.
+
 ## THE `obj` COLLAPSE IS NOT THE CAUSE (2026-09-15)
 
 Correcting the section below, which named it as the cause and the last route.
