@@ -10947,9 +10947,29 @@ and private evalRooted (ctx : LowCtx) (a : Expr) (b : Expr) : int * int * LStmt 
         // case at all and answers RKGen for every field read, so reading an
         // `int` field (`currentLevel` on a Transaction) was rooted. The
         // st-aware one reads the field's declared type and says RKRaw.
-        (if spushChk && gc && refKindOfExprC ctx.LSt a <> RKRaw then
-            eprintfn "EVALROOTED %s kind=%A a=%s" curFnDbg (refKindOfExprC ctx.LSt a) (exprTag a))
-        if gc && refKindOfExprC ctx.LSt a <> RKRaw then
+        let aKind = refKindOfExprC ctx.LSt a
+        (if spushChk && gc && aKind <> RKRaw then
+            eprintfn "EVALROOTED %s kind=%A a=%s wit=%b classwit=%b wits=%d" curFnDbg aKind (exprTag a)
+                (slotWitness ctx a).IsSome ctx.ClassWit.IsSome (List.length (dictPairs ctx.Witness))
+            (match a with
+             | EVar (_, sa) | EVarI (_, sa, _) ->
+                 eprintfn "EVALROOTED-TV %s ty=%s keys=%s" curFnDbg
+                     (match prune sa.Body with TVar v -> "tv" + string v.Id | TCon (n, _) -> "con:" + n | _ -> "oth")
+                     (dictPairs ctx.Witness |> List.map (fst >> string) |> String.concat ",")
+             | _ -> ()))
+        // CONSULTING THE WITNESS HERE WAS TRIED AND REVERTED. A generic
+        // operand may be a raw scalar at runtime, and the witness knows which
+        // — the test `lowGenericCons` already uses. But at the site that
+        // needs it (`DefaultEqualityComparer<'a>`'s object-expression
+        // `Equals`) `slotWitness` answers None: the slot's witness is bound to
+        // the PADDING id -1, not to the member's `'a`, because a member of a
+        // generic type quantifies NOTHING and `methodQuant` filters the
+        // receiver's parameters out on purpose (the receiver is supposed to
+        // supply them). So the guard changed nothing there while adding a
+        // branch to 3680 sites that do have a witness. Bind the slot witness
+        // to the member's free class parameters first; then this is worth
+        // revisiting.
+        if gc && aKind <> RKRaw then
             spushCheckedAt "B" (coreToLowE ctx a) @ [
               LSet (wReg rb, coreToLowE ctx b)
               LSet (wReg ra, LCall ("$spop", [])) ]
@@ -16564,6 +16584,18 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     // x.Equals o` is a DMembers on the union name, and all its cases share the
     // union's class-id, so one row serves them all. Without this a Map compared
     // by its TREE and two equal maps built in different orders came out unequal.
+    // FPP_VTRAW=1: does any vtable row get filled by a member STAMPED AT A RAW
+    // SCALAR? A slot takes uniform words by contract, so a raw-specialised
+    // filler would mean one row expecting raw and another expecting tagged for
+    // the same slot — and the caller cannot tell which, because it does not
+    // know the receiver's instantiation. Measure before designing.
+    let vtRawNames = dictNew<string, bool> ()
+    let noteRowFiller (owner : string) (mn : string) (v : VarId) : unit =
+        if System.Environment.GetEnvironmentVariable "FPP_VTRAW" = "1" then
+            let nm = fn v
+            let raws = [ "$int"; "$float"; "$int64"; "$uint64"; "$bool"; "$char"; "$byte"; "$sbyte"; "$uint32"; "$float32"; "$int16"; "$uint16" ]
+            if raws |> List.exists (fun r -> nm.Contains r) then
+                dictSet vtRawNames (owner + "." + mn + " -> " + nm) true
     let fillIdentity (owner : string) (own : (string * VarId) list) =
         match dictTryFind st.ClassId owner with
         | Some cid when st.NSlots > 0 ->
@@ -16571,6 +16603,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             |> List.iter (fun (slot, mn) ->
                 match own |> List.tryPick (fun (mm, v) -> if mm = mn then Some v else None) with
                 | Some v when (dictTryFind st.Funcs (key v)) = Some 2 ->
+                    noteRowFiller owner mn v
                     vtRows.[cid * st.NSlots + slot] <- tblIdx m (fn v)
                 | Some v ->
                     if System.Environment.GetEnvironmentVariable "FPP_VTDBG" = "1" then
@@ -16613,6 +16646,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             |> List.iter (fun (slot, mn) ->
                 match ownMemberNamed cn mn with
                 | Some v when (dictTryFind st.Funcs (key v)) = Some 2 ->
+                    noteRowFiller cn mn v
                     vtRows.[cid * st.NSlots + slot] <- tblIdx m (fn v)
                 | _ -> ())
             vtableSlots |> List.iteri (fun slot (ifn, mn) ->
@@ -16660,7 +16694,9 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                          | 1 -> vtRows.[cid * st.NSlots + slot] <- tblIdx m "$novt3"
                          | 2 -> vtRows.[cid * st.NSlots + slot] <- tblIdx m "$novt4"
                          | _ -> ())
-                    else vtRows.[cid * st.NSlots + slot] <- tblIdx m (fn v)
+                    else
+                        noteRowFiller cn (ifn + "." + mn) v
+                        vtRows.[cid * st.NSlots + slot] <- tblIdx m (fn v)
                 | Some v ->
                     // The impl exists as a DECLARATION but no function was
                     // emitted for it. That means dead-code elimination dropped
@@ -17268,6 +17304,9 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 gg rf "$tiidx"; ic rf (4 * tid); ins rf "i32.add"
                 gg rf "$ti"; ic rf (4 * ix); ins rf "i32.add"
                 mem rf "i32.store"
+        if System.Environment.GetEnvironmentVariable "FPP_VTRAW" = "1" then
+            eprintfn "VTRAW %d rows filled by a raw-stamped member" (List.length (dictPairs vtRawNames))
+            for k, _ in dictPairs vtRawNames do eprintfn "VTRAW %s" k
         if System.Environment.GetEnvironmentVariable "FPP_TIDUMP" = "1" then
             eprintfn "TIDUMP %d tids mapped, %d descriptor words" (List.length tiPairs) (List.length tiData)
             // HOW MUCH IS STILL SCANNED BY TAG? FK_STRUCT carries an explicit

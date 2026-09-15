@@ -264,8 +264,46 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
-THE OTHER THREAD, which `FPP_SPUSHCHK` now points straight at, is the DISPATCH
-CONTRACT. `DefaultEqualityComparer<'a>.Instance` is an object expression
+## THE DISPATCH CONTRACT, MEASURED (2026-09-15)
+
+The question was whether a vtable slot can be reached by a RAW-SPECIALISED
+implementation — in which case one row would expect raw and another tagged for
+the same slot, and the caller could not tell, because it does not know the
+receiver's instantiation. `FPP_VTRAW=1` counts rows filled by a member stamped
+at a raw scalar:
+
+    VTRAW 0 rows filled by a raw-stamped member
+
+**Zero.** Every row is canonical, so the CALLEE side of the contract holds:
+a slot parameter declared as a type variable takes a uniform word, and one
+declared a concrete scalar takes a raw i32. That settles the design question —
+the fix belongs at the caller or at the witness, not in the vtable ABI.
+
+TAGGING AT THE CALL IS NOT THE ANSWER, and this is worth recording before
+anyone reaches for it. The canonical member already handles RAW ints correctly
+for both equality and hashing — a four-line probe of exactly that shape answers
+correctly today — so tagging arguments at the boundary would make `hash` on the
+canonical path disagree with `hash` on the stamped path for the same value, and
+hash tables would silently miss. The harm from a raw scalar here is confined to
+the COLLECTOR treating it as a pointer.
+
+Which leaves the witness. Consulting it in `evalRooted` (the test
+`lowGenericCons` already uses) was implemented and REVERTED, because at the
+site that needs it `slotWitness` answers None:
+
+    EVALROOTED-TV $f2029193434 ty=tv1421 keys=-1
+
+The slot's witness is bound to the PADDING id `-1`, not to the member's `'a`.
+`methodQuant` filters the receiver's type parameters out of a member's own
+witnesses on purpose — the receiver is supposed to supply them, off its
+descriptor — and for `DefaultEqualityComparer<'a>`'s object-expression `Equals`
+that supply never arrives. So the next concrete step is to bind a slot witness
+to the member's FREE class parameters rather than to ids nothing can look up,
+which is the SAME root cause as the three monomorphization fixes above: **a
+member of a generic type quantifies nothing.** That sentence has now been the
+answer four times.
+
+THE ORIGINAL FRAMING OF THIS SECTION, kept because the conclusion changed: `DefaultEqualityComparer<'a>.Instance` is an object expression
 implementing `IEqualityComparer<'a>`, and `member _.Equals (a, b) = a = b` is
 reached at `'a = int` with RAW ints. A vtable slot takes uniform words by
 contract — an odd tagged scalar or an even pointer — so either the caller
