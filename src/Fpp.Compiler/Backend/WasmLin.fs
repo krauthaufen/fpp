@@ -10826,25 +10826,33 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let bi = bareIfaceOf iface
         // the name may carry the call's instantiation; the SLOT is the bare one
         let method = bareMemberOf method0
-        // BOXING A RAW SCALAR INTO A UNIFORM SLOT POSITION WAS IMPLEMENTED
-        // HERE AND REMOVED. It is the right idea and it WORKS on the symptom:
-        // with arguments boxed at `IEqualityComparer|Equals` and
-        // `IComparer|Compare` (69 + 20 sites) the adaptive suite stopped
-        // crashing at EVERY heap size — the GC defect was gone.
+        // BOXING A RAW SCALAR HERE WAS IMPLEMENTED TWICE AND REMOVED BOTH
+        // TIMES. Recording it so the third attempt starts from the evidence.
         //
-        // It also broke 34 tests, all of them set lookups missing ("contains
-        // 1", "after remove: expected 3 got 4"), because the boxing is
-        // PARTIAL. An argument that is statically raw gets boxed; a sibling
-        // argument read out of a generic container is RKGen and does not — so
-        // `$eqv (box 2) 2` compares a box against a raw word and answers
-        // false, and an element can never be found again.
+        // A uniform slot holds a POINTER (`$hashv` proves there is no tagged
+        // form: under GC an odd word hashes to itself rather than being
+        // untagged), and a box is transparent to the walkers — measured,
+        // `hash (box 2) = hash 2 = 2` and `box 2 = box 2`. Boxing the
+        // arguments at these slots made the adaptive suite STOP CRASHING AT
+        // EVERY HEAP SIZE: the GC defect was gone.
         //
-        // So the boundary conversion cannot be done one call site at a time.
-        // Either every scalar entering a uniform position is boxed — including
-        // the ones arriving through generic containers, which needs a runtime
-        // witness test rather than a static one — or none is. Half of it is
-        // worse than neither, because it trades a crash for a silently wrong
-        // answer, which this repo does not ship.
+        // It also broke the same 34 tests both times, all set and map lookups
+        // missing. First attempt boxed only the STATICALLY raw arguments, so a
+        // sibling read out of a generic container stayed raw and
+        // `$eqv (box 2) 2` answered false. Second attempt boxed the generic
+        // ones too, at runtime off the witness (868 sites, `TIW_BOXTID`
+        // carrying the shape) — and failed IDENTICALLY, because the container
+        // itself still compares and orders the values it STORED, which are
+        // raw, against the ones boxed at this boundary. `compare` is not even
+        // defined on `obj`, so the canonical member's `compare a b` reaches
+        // `$cmpv` on two boxes while the container's own paths reach it on raw
+        // words.
+        //
+        // So the boundary is not the interface call — it is every place a
+        // stored scalar meets a compared one, which is a representation change
+        // across the whole uniform model rather than a conversion at a call.
+        // The GC defect does NOT need that: it needs the SLOT not to be
+        // scanned, which is a witness question, not a value question.
         let args = args0
         let t = freshTmp ctx
         // dispatch through the vtable: the receiver's class-id header indexes a

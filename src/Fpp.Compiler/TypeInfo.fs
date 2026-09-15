@@ -169,6 +169,14 @@ module TypeInfo =
     /// rows — and a type with no row points at a zero one, so a dispatch on it
     /// reads 0 exactly as an empty matrix row did.
     let TIW_VTABLE = 17
+    // A TIW_BOXTID WORD WAS ADDED HERE AND REMOVED. It carried the tid of a
+    // scalar's box, so that code boxing a generic value at a uniform boundary
+    // could pick the shape at RUNTIME off the witness. The boxing it existed
+    // for is reverted (see the note at `EIfaceCall` in WasmLin): boxing fixes
+    // the GC defect and breaks 34 container tests, because the container
+    // compares the values it STORED — raw — against the ones boxed at the
+    // boundary. Re-add it when the whole uniform boundary is converted, not
+    // before; an unused word costs a slot in every descriptor.
     let TI_WORDS = 18
 
     /// the witness ABI's ref-mask, derived from the kind rather than listed:

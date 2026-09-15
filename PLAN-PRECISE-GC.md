@@ -264,6 +264,59 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## BOXING FIXES IT AND CANNOT BE CONFINED TO THE BOUNDARY (2026-09-15, final)
+
+Second attempt, and the conclusion is now measured rather than inferred. Both
+attempts are reverted; the numbers below are the reason.
+
+    boxing (static args only):        every heap size RUNS, 34 tests FAIL
+    boxing (+ generic args, runtime): every heap size RUNS, 34 tests FAIL
+    member stamping only:             64/72/80 crash, 100 tests pass
+    neither (baseline):               64/72/80 crash, 100 tests pass
+
+The second attempt was total AT THE BOUNDARY — 868 sites, generic arguments
+boxed at runtime off the witness with the box shape carried in a new
+`TIW_BOXTID` descriptor word, and only ONE site left without a witness. It
+failed identically to the partial one, on the same 34 tests.
+
+That identity is the finding. The boundary is NOT the interface call. A
+container compares and orders the values it STORED — raw, put there by stamped
+code — against the ones converted at the call: `compare` is not defined on
+`obj` at all, so the canonical member's `compare a b` reaches `$cmpv` on two
+boxes while the container's own paths reach it on raw words. Converting at
+every call site cannot fix that, because the stored values were never
+converted.
+
+So boxing is a change to the whole uniform model, not a conversion at a call.
+And the GC defect does not require it: what the collector needs is for the SLOT
+not to be scanned, which is a WITNESS question, not a value question. The
+witness thread is the one to pull.
+
+WHY THE WITNESS THREAD IS STUCK, precisely. An object expression's witness area
+is filled by the CONSTRUCTION and read by its MEMBERS, and `ObjWit` holds ONE
+list of variable ids for both — which only works when the two scopes agree on
+those ids. They agree for a CAPTURED variable, whose scheme is shared. They do
+not agree for a non-capturing object expression: the members' schemes are
+freshened, so `Equals` names `'a` as #1421 while the enclosing `Instance` names
+it #1419. Recording the member-side ids makes the members' lookup work and the
+construction's fail (measured: `found=false`, falling back to a witness that
+claims POINTER); recording the enclosing-side ids does the reverse.
+
+The fix is therefore one of:
+  * `ObjWit` records PAIRS — the member-side id to bind in the member, the
+    enclosing-side id to read at the construction — which needs Lower to
+    compute the correspondence, and the only anchor written in the enclosing
+    scope is the interface type node (Lower has no type-node-to-`Type`
+    conversion today); or
+  * an object expression's members do not freshen the enclosing type
+    parameters at all, which is arguably what they mean — they are not generic
+    in `'a`, they are fixed by the scope they close over. That is an Infer
+    change to generalization.
+
+The second is the smaller statement and the larger blast radius. Neither is a
+patch, and attempting either without the conversion above is what produced the
+last two reverts.
+
 ## THE FIX IS BOXING, AND IT CANNOT BE PARTIAL (2026-09-15)
 
 This is the answer to "what actually fixes it", established by running it.
