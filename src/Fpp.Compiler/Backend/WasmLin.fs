@@ -6144,6 +6144,22 @@ let private coerceToResult (sch : Scheme) (nps : int) (body : Expr) : Expr =
 /// unsoundnesses in principle and NEITHER changed the adaptive suite's
 /// failure — the raw scalar does not cross at a call this sees. Boxing costs
 /// allocation, so neither was kept without a repro that needs it.
+/// BOXING AT AN `obj`-NAMED SLOT WAS TRIED HERE AND REMOVED — it is correct
+/// and it is a NO-OP, which is itself the finding.
+///
+/// When Link cannot resolve a type variable it collapses the call's
+/// instantiation to `obj`, and `obj` IS a pointer: every one of the 9395 raw
+/// scalars this backend roots through `rootActiveGen` carries the `obj`
+/// witness (typeid 4, refMask 1) and not one carries the UNKNOWN sentinel. So
+/// boxing a raw argument at such a slot looks like the fix. It changes
+/// nothing: measured, 32595 raw pushes and 187 sites before and after,
+/// because the arguments are RKGen at every one of those call sites — the
+/// value is not statically a scalar THERE. It became a scalar further
+/// upstream, in code that is generic all the way down.
+///
+/// Which is the whole difficulty in one sentence: no STATIC rule at a call can
+/// see these, and the runtime witness that could is the very thing that is
+/// wrong.
 let private coerceToParams (sch : Scheme) (args : list<Expr>) : list<Expr> =
     let rec paramTys (t : Type) (n : int) : list<Type> =
         if n = 0 then []
@@ -7289,8 +7305,22 @@ let private rootActiveGen (ctx : LowCtx) (inner : LExpr) : LExpr =
     | gens ->
         let refMask w = LLoad (W, LGet (wReg w), 8)
         let res = freshTmp ctx
+        // FPP_SPUSHCHK=count: when this pushes a RAW scalar, report the
+        // witness's refMask beside it. 1 means the witness LIES (it names a
+        // pointer for a scalar) and is fixable upstream; 2 is the UNKNOWN
+        // sentinel, meaning no witness reached here at all. The two need
+        // opposite work, and ~110 of the 187 remaining sites are this one
+        // path, so which it is decides the whole approach.
         let pushes = gens |> List.map (fun (r, w) ->
-            LIf (LPrim (EqW, [ refMask w; LConstW 0 ]), [], gcPushAt "activegen" (LGet (wReg r))))
+            LIf (LPrim (EqW, [ refMask w; LConstW 0 ]), [],
+                 (if spushCount then
+                     [ LIf (LPrim (AndW,
+                                   [ LPrim (AndW, [ LPrim (NeW, [ LGet (wReg r); LConstW 0 ])
+                                                    LPrim (EqW, [ LPrim (AndW, [ LGet (wReg r); LConstW 1 ]); LConstW 0 ]) ])
+                                     LPrim (LtUW, [ LGet (wReg r); LConstW 65536 ]) ]),
+                            [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LPrim (AddW, [ LConstW 8000000; LLoad (W, LGet (wReg w), 4 * TypeInfo.TIW_TYID) ]) ]) ]) ], []) ]
+                  else [])
+                 @ gcPushAt "activegen" (LGet (wReg r))))
         let reloads = gens |> List.rev |> List.map (fun (r, w) ->
             LIf (LPrim (EqW, [ refMask w; LConstW 0 ]), [],
                  [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
@@ -17370,6 +17400,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         // everything else passes (start, refoffs=0) — a NULL map with nrefs=0
         // scans nothing, which is exactly an all-scalar tuple/union.
         callf rf "$refoffsbase"; ls rf "$ro"
+        if System.Environment.GetEnvironmentVariable "FPP_TYID_DUMP" = "1" then
+            for nm, tid in dictPairs st.TypeIds do eprintfn "TYID %d = %s" tid nm
         if System.Environment.GetEnvironmentVariable "FPP_TID_DUMP" = "1" then
             // a shape key names a CID, not a type; without the cid->name map a
             // runtime BADFIELD tid resolves to "s:151:1:0:r" and stops there

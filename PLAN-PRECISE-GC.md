@@ -264,6 +264,45 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## WHAT THE 187 SITES ARE, EXACTLY (2026-09-15)
+
+The `activegen` family — ~110 of the 187 sites, 9395 of the raw pushes — is
+ONE cause, and it is now named:
+
+    activegen raw pushes by witness refMask: {1: 9395}
+    typeid 4 = obj                           9395
+
+Every one carries the `obj` witness. **Not one carries the UNKNOWN sentinel.**
+That matters because the two need opposite work, and it settles which: these
+are not missing witnesses, they are values labelled `obj`.
+
+And `obj` is not lying — `obj` IS a pointer, which is what `box` guarantees.
+The lie happened earlier: a raw scalar was handed to a slot the program calls
+`obj`. Link collapses a type variable it cannot resolve to `obj` ("Nothing
+stamped such a slot, so nothing put a raw scalar in it: it holds an ordinary
+uniform word, and `obj` names that honestly") — and that comment's premise is
+false 9395 times per run.
+
+BOXING AT THOSE SLOTS IS A NO-OP, which is the finding that closes the easy
+routes. Boxing a raw argument where the call's own instantiation says `obj` is
+correct, and changes NOTHING: 32595 raw pushes and 187 sites before and after,
+because the arguments are RKGen at every one of those call sites. The value is
+not statically a scalar THERE; it became one further upstream, in code that is
+generic all the way down.
+
+So: no static rule at a call site can see these, and the runtime witness that
+could is the thing that is wrong. Three routes are now closed by measurement
+rather than by argument —
+  * boxing at the interface boundary (fixes the crash, breaks 34 container
+    tests, cannot be confined);
+  * boxing at `obj`-named slots (correct, no-op);
+  * not rooting what the witness calls raw (right, and the witness says
+    pointer).
+The only route left is to stop producing the `obj` collapse — to forward a
+real witness for a variable the owner does not quantify, which means the owner
+must quantify it. That is a monomorphization/signature change, and it is the
+last one standing.
+
 ## HOW MUCH OF THIS IS THERE: 187 SITES (2026-09-15)
 
 The number that should have been measured first. `FPP_SPUSHCHK=count` reports
