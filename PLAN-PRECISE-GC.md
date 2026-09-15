@@ -264,6 +264,58 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## FIXED: A LIFTED LAMBDA NOW BINDS ITS OWN SPELLING OF ITS WITNESSES
+
+The adaptive suite under the SEMI shakeout, measured without
+`FPPRT_ROOTCHECK`, before this arc and after:
+
+    MB       32   40   48   56   64   72   80   96   112  128
+    before    X    -    X   ok    X    X    X   ok   ok   ok
+    after     X   ok   ok   ok    X   ok   ok   ok   ok   ok
+
+Four of the five failing sizes are fixed (40 was out-of-heap before, and now
+runs). 32 and 64 remain, and they are ONE construction — see below.
+
+THE CAUSE. A closure encodes its enclosing function's witnesses into trailing
+env slots (`LamWits`), keyed by the ENCLOSING function's variable ids. The
+lambda's body names the same parameters under ITS OWN ids — `fun v -> Set v`
+has `v : tv126120` while the witness its own closure carries is keyed 126114 —
+so every lookup missed, the `Set` fell to the tag-scanning shape, and the raw
+int in its payload was traced as a pointer. That is the object the collector
+actually died on (`s:91:2:1`, ElementOperation).
+
+Two halves were needed, and neither works alone:
+
+* a lambda now binds its own free type variables to the encoded witnesses,
+  pairing IN ORDER and only when the counts agree;
+* `slotWitness` looks a variable up under BOTH spellings (`tv.Id` and
+  `prunedId tv`). Tried once BEFORE lambdas had witnesses at all, where it was
+  a no-op because there was nothing to find; it is not a no-op now.
+
+And three wider pairings were tried and REVERTED, each measured:
+
+    tail rule (this file's slot-witness convention)  80 MB -> out of heap
+    include captures' vars, sorted by id            24 fixed, 80 -> out of heap
+    only the FORCED case (one var, one witness)     80 MB -> a WRONG ANSWER
+
+The last is the important one: a witness that names the wrong type is worse
+than no witness, because it turns "scan conservatively" into a confident wrong
+shape. There is no better in wrong.
+
+WHAT IS LEFT, exactly. `$blam2880` — the inner half of a curried pair,
+`λ_. λv. ValueSome (Set v)`, which is the port's `let inline apply _ o n` in
+`IndexList.applyDelta`. It has ONE type variable where its enclosing scope
+encoded TWO, so no pairing is forced and none is taken. Its variable is its
+own representative (`pruned125888`), genuinely unrelated to either witness:
+the lambda is let-bound and GENERALISED, so the closure is created once with
+no instantiation at all. `FPP_INLINE=1` does not rescue it — the inliner's
+guards decline it.
+
+So the remaining case needs a generic closure to carry a witness for its OWN
+type variables, supplied where it is CALLED rather than where it is created.
+That is an extension of the closure ABI, not another pairing rule, and no
+pairing rule can substitute for it — which the three reverts above demonstrate.
+
 ## EVERY PER-FUNCTION CENSUS IN THIS FILE WAS WRONG FOR LAMBDAS (2026-09-15)
 
 `curFnDbg` is set in `emitFuncLow` and NOWHERE ELSE, and a lifted lambda is
