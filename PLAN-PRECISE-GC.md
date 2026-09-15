@@ -264,6 +264,44 @@ into a body whose slots were decided as references. The witness at the failing
 cell reads refMask=1 — it says POINTER — so it is a wrong witness rather than a
 missing one, and the fix is again upstream, at whoever chose it.
 
+## THE `obj` COLLAPSE IS NOT THE CAUSE (2026-09-15)
+
+Correcting the section below, which named it as the cause and the last route.
+It is neither. Measured.
+
+`resolveInstsFromBinders` was built and it WORKS: run before the rewrite can
+collapse a marker, resolving a nested call's instantiation against the clone's
+already-specialised BINDERS (the uses keep their old schemes, the binders do
+not), it resolved **10673** instantiations. And it changed nothing:
+
+    raw pushes 32595, 187 sites, 9395 activegen — identical, before and after
+    clone collapses 2036 -> 2032
+
+So the instantiations it can resolve are not the ones that collapse, and the
+collapses that remain are not what produces the lying witnesses. Reverted.
+
+WHERE THE PUSHES ACTUALLY ARE. Mapping the heaviest sites back to functions:
+
+    4953  $g54302977  load+0/obj-ref
+    4953  $g54302977  load+12/obj-ref
+    4952  $g54302977  load+0/obj-ref
+    1376  $g54302977  reg47/obj-ref
+    1376  $g54302977  reg47/obj-ref
+     917  $g54302977  load+0/obj-ref
+
+ONE function carries ~18500 of the 32595 — 57% — and it does so through
+`obj-ref`, the STATIC family, not `activegen`. It holds 13751 distinct push
+sites, so it is a very large initializer rather than an ordinary global (118
+module globals were dumped and none is it). `obj-ref` is `lowObjR` pushing an
+object slot the compiler's own STATIC kind called a reference while the value
+is a raw scalar — a type-level misclassification upstream, not a witness.
+
+That reorders the work. The `activegen`/witness family is ~9395 pushes; the
+`obj-ref`/static family is larger and is a different bug. Anyone continuing
+should start by naming `$g54302977` and asking why `refKindOfExprC` calls
+those slots references, because it is more than half the problem and it is a
+STATIC question with a static answer — no runtime witness needed.
+
 ## WHY THE `obj` COLLAPSE CANNOT BE REPAIRED AFTER THE FACT (2026-09-15)
 
 Four mechanical routes were built and measured. All four are no-ops, and the
