@@ -902,3 +902,93 @@ object, its type tells it what it contains. A shape the compiler cannot
 describe is a compile-time error, not a conservative fallback — because a
 fallback is exactly what turns a compiler bug into a collector crash somewhere
 else entirely.
+
+## The moving-collector floor: 2026-09-15
+
+Measured on the adaptive port, semi (the moving shakeout), no `FPPRT_ROOTCHECK`,
+one merged build per reactor (`FPP_REACTOR=` at BUILD time — `--preload` is
+silently ignored by `fpp build --gc`):
+
+```
+MB      16  20  24  28  32  36  40  44  48  56  64  72  80  96 112 128
+before   -   X   -   -   X   -  ok   -  ok  ok   X  ok  ok  ok  ok  ok
+after   ok  ok  ok  ok  ok  ok   X  ok  ok  ok  ok  ok   X  ok  ok  ok
+collections at that size:
+         9   9   8   8   7   6   5   5   5   4   3   3   3   2   2   1
+```
+
+The mmc collector — the PRODUCT one, non-moving — is green at every size
+measured, with zero `BADFIELD`s. So what is left is staleness (a live pointer
+not rooted, or a field not traced), never a wrong shape.
+
+The gate moved from 96 MB to 24 MB: eight collections where it used to get two.
+
+### What was wrong
+
+1. **A nested `let`'s written type variable minted a fresh one.** `inferLet`
+   built a new named-tyvar scope for every binding and only published it as
+   `tyScope` at the top level, so an inner annotation naming the enclosing
+   binding's variable got a BRAND NEW one — and generalized over it.
+   `let f (v : 'T) = let idT (a : 'T) = a in idT "x"` type-checked. This is
+   also where the closure-witness mismatch came from: `let inline apply
+   (d : Op<'T>) = …` inside a member of a class generic in 'T came out generic
+   in a fresh variable, so the lifted lambda's type variables had no relation
+   to the witnesses its closure carried. FIXED: a nested let seeds its scope
+   from the enclosing binding's.
+2. **`$cmpv` validated only `$a`.** The "is this a managed object" guard
+   checked `$a`'s tid against the shape table and then used BOTH headers as
+   table indices — a real key compared against a raw scalar faulted out of
+   bounds in the class-id arm. FIXED: both sides, or order directly as words.
+3. **A null witness read as RAW.** `load(w + 8)` on a null `w` reads address 8,
+   which holds 0, which is the encoding for "raw" — so a missing witness left a
+   live pointer unrooted. FIXED at every consumer (`slotGenRaw`, `rootActiveGen`,
+   `lowObjR`'s `refMaskOf`) and at the producer: a closure never encodes a null
+   witness, it encodes the UNKNOWN one.
+4. **A lambda's witness-slot map was overwritten by a second creation site.**
+   The body is emitted once and reads fixed env slots; two creators with
+   different `ctx.Witness` contents left it reading whichever wrote last. 14
+   lambdas disagreed in the adaptive port, two of them four witnesses against
+   two. FIXED: keep only what every creator agrees on (bodies are emitted after
+   every enclosing body, so the intersection is complete).
+5. **A witness read out of an object was never validated.** The per-instance
+   witness area is found through a table indexed by the receiver's CLASS ID, so
+   an object whose cid has an entry but whose layout does not match read an
+   ORDINARY FIELD as a witness; an odd int field minus one is a wild pointer
+   (0x78400000 in the port, faulting inside MapExt). FIXED: a witness must be
+   tagged and must land inside the descriptor pool, else UNKNOWN. This is what
+   made 20 MB pass.
+
+### What the two remaining sizes are, and what they are NOT
+
+`$blam4850` — the port's `let inline apply` in `MapExt.ApplyDeltaAndGetEffective`
+— traps on `match n with Remove | Set v`. `FPP_MATCHDBG=1` names the value:
+`NOT-AN-OBJECT`, header a forwarding word. `FPP_ARGCHK=<$blamN>` shows it is
+ALREADY stale one frame up, at `$blam5628`'s entry, so the closure machinery is
+not the culprit — the stamped `applyDeltaSingletonStateEff` hands it over stale.
+
+Ruled out by measurement, so they are not retried:
+
+* **`stripLeafRoots`** — disabled wholesale, all three sizes still failed.
+* **the precise generic-aggregate shape** — forced to the conservative tagged
+  form for every generic aggregate, both sizes still failed.
+* **Whippet's large-object quarantine** (`hash_map_remove` on an absent key) —
+  instrumented, never reached.
+* **a wrong shape** — mmc is green everywhere with zero `BADFIELD`s.
+
+### Tooling added for this hunt
+
+* `FPP_MATCHDBG=1` — every match fallthrough names its scrutinee before
+  trapping: NULL, a raw scalar, an unregistered header, or a real object with
+  an unmapped class id. `unreachable` reports all four identically.
+* `FPP_ARGCHK=1|<$blamN>` — a lifted lambda checks its argument and env at
+  entry, QUIETLY unless already broken, so the first line on a call chain names
+  the earliest frame that held the stale pointer.
+* `FPP_WITARG=<$blamN>` — every witness that lambda holds, with refMask, type
+  id and class id. NOTE the ordering trap it cost: `LDo (stmts, e)` runs stmts
+  first, so the wrapper applied LAST runs FIRST — spliced the wrong way round,
+  the probe ran before the witness loads and reported every witness as NULL,
+  which reads exactly like a real missing-witness bug and sent two rounds of
+  work at a phantom.
+* `FPPRT_ROOTCHECK=2` now continues through a bad STRUCT field as it already
+  did for a tagged one, and prints the holder's first two payload words — which
+  is a closure's code-table index, the only handle back to the lambda.

@@ -477,6 +477,10 @@ let mutable private gcArrIterTid = 0
 // refMask: RAW head (scan tail only) vs REF head (scan head+tail). Both map to
 // CID_LIST so $isBuiltinSeq still recognises them.
 let mutable private curFnDbg = "?"
+/// FPP_MATCHDBG site counter: each match fallthrough gets an id the runtime
+/// prints, so a trap names the match rather than an address.
+let mutable private matchDbgSite = 0
+let private matchDbgOwner = dictNew<int, string> ()
 /// The type arguments of the STAMPED CLONE currently being emitted, read off
 /// its mangled name ("HashLeaf$string$int" -> ["string"; "int"]; a stamped
 /// member spells the class' parameters first). A stamped function has no
@@ -553,6 +557,16 @@ let private importFpprt (m : Mod) : unit =
         | "1" | "stores" -> true | _ -> false) then
         importFn m "fpprt" "fpprt_dbg_live" "$fpdbglive" [ "i32" ] [ "i32" ]
         importFn m "fpprt" "fpprt_slot_is_ref" "$fpslotref" [ "i32"; "i32" ] [ "i32" ]
+    // FPP_MATCHDBG=1: the match-fallthrough reporter (see the trap emission)
+    if System.Environment.GetEnvironmentVariable "FPP_MATCHDBG" = "1" then
+        importFn m "fpprt" "fpprt_dbgval" "$fpdbgval" [ "i32"; "i32" ] []
+    // FPP_WITARG=<$blamN>: the witness that lambda roots its argument from
+    if not (isNull (System.Environment.GetEnvironmentVariable "FPP_WITARG")) then
+        importFn m "fpprt" "fpprt_dbgwit" "$fpdbgwit" [ "i32"; "i32" ] []
+    // FPP_ARGCHK=1: every lifted lambda checks its argument at entry, quietly
+    // unless the pointer is already stale
+    if not (isNull (System.Environment.GetEnvironmentVariable "FPP_ARGCHK")) then
+        importFn m "fpprt" "fpprt_chkval" "$fpchkval" [ "i32"; "i32" ] []
     importFn m "fpprt" "fpprt_alloc_array" "$fpallocn" [ "i32"; "i32" ] [ "i32" ]
     importFn m "fpprt" "fpprt_register_type_s" "$fpreg" [ "i32"; "i32"; "i32"; "i32"; "i32"; "i32" ] []
     importFn m "fpprt" "fpprt_add_static_roots" "$fproots" [ "i32"; "i32" ] []
@@ -3638,16 +3652,30 @@ let private emitCmpv (m : Mod) : unit =
     // Different tids order by header. Standalone has no table -> equal (0).
     if gc then
         gg f "$roots"; ic f (4 * gcCmpTblSlot); ins f "i32.add"; mem f "i32.load"; ls f "$tbl"
-        // is $a a managed heap object? its header word must be an odd (tid<<1)|1
-        // with a tid inside the shape table. Otherwise $a is a RAW scalar — an
-        // even int under the raw-int model, whose value-as-address read a
-        // non-header — and $a/$b are compared DIRECTLY as signed words. Without
-        // this, $cmpv indexed `$tbl + 8 + 4*tid` with a raw int as the tid (OOB),
-        // and even the header comparison below was against garbage. (The value's
-        // own witness would say raw vs ref, but comparison sites are unwitnessed;
-        // the runtime shape table is the available discriminator.)
-        lg f "$ca"; ic f 1; ins f "i32.and"
-        lg f "$ca"; ic f 1; ins f "i32.shr_u"; lg f "$tbl"; ic f 4; ins f "i32.add"; mem f "i32.load"; ins f "i32.lt_u"
+        // are BOTH managed heap objects? a header word must be an odd
+        // (tid<<1)|1 with a tid inside the shape table. Otherwise the side that
+        // fails is a RAW scalar — an even int under the raw-int model, whose
+        // value-as-address read a non-header — and $a/$b are compared DIRECTLY
+        // as signed words. Without this, $cmpv indexed `$tbl + 8 + 4*tid` with
+        // a raw int as the tid (OOB), and even the header comparison below was
+        // against garbage. (The value's own witness would say raw vs ref, but
+        // comparison sites are unwitnessed; the runtime shape table is the
+        // available discriminator.)
+        //
+        // IT USED TO CHECK ONLY $a, and every path below reads $b's header as
+        // a tid just as freely: the `$ca <> $cb` arm two lines down turns BOTH
+        // into class ids by indexing the tid table, so a validated $a against a
+        // raw $b faulted out of bounds there instead. That is the adaptive
+        // port's MapExt comparer crash — `compare a b` reified as a closure,
+        // $a a real key and $b a raw scalar — and it moved with the heap size
+        // only because the garbage tid has to land outside linear memory to
+        // trap rather than read nonsense.
+        let plausible (hdr : string) =
+            lg f hdr; ic f 1; ins f "i32.and"
+            lg f hdr; ic f 1; ins f "i32.shr_u"; lg f "$tbl"; ic f 4; ins f "i32.add"; mem f "i32.load"; ins f "i32.lt_u"
+            ins f "i32.and"
+        plausible "$ca"
+        plausible "$cb"
         ins f "i32.and"; ins f "i32.eqz"
         ifE f; lg f "$a"; lg f "$b"; ins f "i32.gt_s"; lg f "$a"; lg f "$b"; ins f "i32.lt_s"; ins f "i32.sub"; ins f "return"; endB f
         // DIFFERENT headers are not necessarily different TYPES: one shape can
@@ -7318,7 +7346,12 @@ let private rootActiveGen (ctx : LowCtx) (inner : LExpr) : LExpr =
     match ctx.ActiveGen with
     | [] -> inner
     | gens ->
-        let refMask w = LLoad (W, LGet (wReg w), 8)
+        // a NULL witness is UNKNOWN, not raw: the bare load reads address 8,
+        // which holds 0, so a missing witness read as "raw" and the value was
+        // left unrooted. OR in 2 (the unknown sentinel) on null, which roots.
+        let refMask w =
+            LPrim (OrW, [ LLoad (W, LGet (wReg w), 8)
+                          LPrim (ShlW, [ LPrim (EqW, [ LGet (wReg w); LConstW 0 ]); LConstW 1 ]) ])
         let res = freshTmp ctx
         // FPP_SPUSHCHK=count: when this pushes a RAW scalar, report the
         // witness's refMask beside it. 1 means the witness LIES (it names a
@@ -7346,7 +7379,22 @@ let private rootActiveGen (ctx : LowCtx) (inner : LExpr) : LExpr =
 // ActiveGen's clobbering snapshot. `slotGenRaw` is the guard "the witness says
 // raw" — the slot is only pushed/written/reloaded/popped in the ELSE (ref) arm,
 // so a raw `'a` never reaches the pointer scanner and its `<-` is register-only.
-let private slotGenRaw (wit : int) : LExpr = LPrim (EqW, [ LLoad (W, LGet (wReg wit), 8); LConstW 0 ])
+/// "the witness says RAW", the guard that decides not to root a generic value.
+///
+/// A NULL witness is not a raw one. The load alone read address 8 — whatever
+/// the runtime happens to keep there, which is 0 — so a missing witness
+/// answered "raw" and the value was left unrooted: a live pointer stale across
+/// the next collection, used much later in an unrelated function. That is the
+/// adaptive port's `ElementOperation` trap under the moving collector; the
+/// closure env slot a lifted lambda reads its argument's witness from was 0.
+///
+/// Null means UNKNOWN, and unknown roots — the same answer refMask 2 (the
+/// explicit unknown sentinel) already gets. Rooting a raw scalar is the error
+/// to avoid; rooting a value that turns out to be raw is not possible here,
+/// because a null witness carries no claim either way.
+let private slotGenRaw (wit : int) : LExpr =
+    LPrim (AndW, [ LPrim (NeW, [ LGet (wReg wit); LConstW 0 ])
+                   LPrim (EqW, [ LLoad (W, LGet (wReg wit), 8); LConstW 0 ]) ])
 let private gcSlotPush (reg : int) (wit : int) (slotReg : int) : LStmt =
     LIf (slotGenRaw wit, [],
          [ LSet (wReg slotReg, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]))
@@ -10834,8 +10882,20 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             match joinTy with
             | Some t -> flatBox ctx t (LGet mrReg)
             | None -> LGet mrReg
+        // FPP_MATCHDBG=1: name the value before trapping. A match that falls
+        // through its last clause matched no case, which is either an UNMAPPED
+        // tid (the class id reads 0), a value of the WRONG shape, or a STALE
+        // pointer whose header is a forwarding word — three different bugs
+        // that `unreachable` reports identically.
+        let fallthrough =
+            if gc && System.Environment.GetEnvironmentVariable "FPP_MATCHDBG" = "1" then
+                matchDbgSite <- matchDbgSite + 1
+                dictSet matchDbgOwner matchDbgSite curFnDbg
+                eprintfn "MATCHSITE %d = %s" matchDbgSite curFnDbg
+                [ LCallVoidS ("$fpdbgval", [ LGet (wReg sc); LConstW matchDbgSite ]); LTrap ]
+            else [ LTrap ]
         LDo ([ LSet (wReg sc, coreToLowE ctx scrut) ] @ scPush
-             @ [ LBlock ("$mdone", clauseStmts @ [ LTrap ]) ] @ scPop, result)
+             @ [ LBlock ("$mdone", clauseStmts @ fallthrough) ] @ scPop, result)
     // `box e`: a RAW scalar gets a real box (header + word), anything else is
     // already a reference and passes straight through. float and int64 are
     // boxes of their own, so they take the second path.
@@ -11499,7 +11559,18 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         let isConst e = match e with LConstW _ -> true | _ -> false
         let staticRef i = List.item i ks = RKRef
         let staticRaw i = List.item i ks = RKRaw
-        let refMaskOf (w : LExpr) = LLoad (W, w, 8)
+        // A NULL WITNESS IS UNKNOWN, NOT RAW. The load alone reads address 8 on
+        // a null pointer — which holds 0, the encoding for "raw" — so a slot
+        // whose witness went missing was given a PRECISE shape declaring it a
+        // raw scalar, and the collector then never traced the live pointer in
+        // it. Answer 2 (the unknown sentinel) instead, which routes to the
+        // conservative tagged shape the `anyUnknownExpr` guard below selects.
+        // (a null pointer's word at 8 reads 0, so OR-ing in 2 on null is the
+        // whole correction; `w` is a register read at every call site, so
+        // evaluating it twice is free and side-effect-free)
+        let refMaskOf (w : LExpr) =
+            LPrim (OrW, [ LLoad (W, w, 8)
+                          LPrim (ShlW, [ LPrim (EqW, [ w; LConstW 0 ]); LConstW 1 ]) ])
         let g = List.length genIdx
         let staticRefOffs = [ 0 .. n - 1 ] |> List.filter staticRef |> List.map (fun i -> HDR + 4 * i)
         let pat = ks |> List.map (fun k -> match k with RKRef -> "r" | RKRaw -> "s" | RKGen -> "g") |> String.concat ""
@@ -12812,8 +12883,53 @@ and private lowClosure (ctx : LowCtx) (name : string) : LExpr =
     (if System.Environment.GetEnvironmentVariable "FPP_LAMWIT" = "1" then
         eprintfn "LAMWIT %s enc=%d in %s" name (List.length encWits) curFnDbg)
     (if not (List.isEmpty encWits) then
-        dictSet st.LamWits name (encWits |> List.mapi (fun j (tvId, _) -> (tvId, ncaps + j))))
-    let witVals = encWits |> List.map (fun (_, r) -> LGet (wReg r))
+        let here = encWits |> List.mapi (fun j (tvId, _) -> (tvId, ncaps + j))
+        // ONE LAMBDA, SEVERAL CREATION SITES. The body is emitted ONCE — and
+        // last, after every enclosing body — but the same syntactic lambda can
+        // be lowered from more than one scope, and each scope has its own
+        // `ctx.Witness`. The map used to be OVERWRITTEN, so the body read the
+        // slots the last creator happened to lay out; for every other creator's
+        // closures that names an unrelated word, or a slot past the end of a
+        // shorter env. A word that is not a witness reads a "refMask" of
+        // whatever lies at its offset 8 — and a null one reads address 8, which
+        // is 0, i.e. "raw". A live pointer whose witness says raw is never
+        // rooted, and goes stale at the next collection: that is the adaptive
+        // port's `ElementOperation` trap under the moving collector.
+        //
+        // KEEP ONLY WHAT EVERY CREATOR AGREES ON. An entry survives when the
+        // same variable sits at the same slot in all of them; the rest are
+        // dropped, and the body then has NO witness for those variables —
+        // which is the honest answer and the conservative one (an unwitnessed
+        // generic rides the tagged form and roots unconditionally). Measured on
+        // the adaptive port: 14 lambdas disagreed, two of them with FOUR
+        // witnesses against TWO.
+        (match dictTryFind st.LamWits name with
+         | Some prev ->
+             let agreed = prev |> List.filter (fun e -> List.contains e here)
+             (if agreed <> prev && System.Environment.GetEnvironmentVariable "FPP_LAMWIT" = "1" then
+                 eprintfn "LAMWITCONFLICT %s in %s: kept %d of %d" name curFnDbg
+                     (List.length agreed) (List.length prev))
+             dictSet st.LamWits name agreed
+         | None -> dictSet st.LamWits name here))
+    // NEVER ENCODE A NULL WITNESS. A witness register can hold 0 — a class
+    // that stores no witness area, a descriptor whose argument list has a gap,
+    // a register a preamble left unset — and the body on the other side of the
+    // closure has no way to tell that from a real one: it reads the refMask at
+    // offset 8, which on a null pointer is address 8, which holds 0, which
+    // means RAW. A live pointer whose witness says raw is never rooted, and is
+    // stale at the next collection, in a function far from the one that
+    // dropped the witness.
+    //
+    // Substitute the UNKNOWN witness (refMask 2), the answer every other
+    // missing-witness path already gives: conservative, and honest about not
+    // knowing. Arithmetic rather than a branch — the unknown witness is a
+    // constant address, and `w + (w = 0) * P` is `P` when w is 0 and `w`
+    // otherwise.
+    let unknownWit = witnessPtrRMK st 4 4 2 5
+    let witVals =
+        encWits |> List.map (fun (_, r) ->
+            LPrim (AddW, [ LGet (wReg r)
+                           LPrim (MulW, [ LPrim (EqW, [ LGet (wReg r); LConstW 0 ]); unknownWit ]) ]))
     let witKinds = encWits |> List.map (fun _ -> RKRaw)
     // a closure with NO captures and NO enclosing witnesses is a CONSTANT —
     // `[CLO_KIND, code-idx]`, the same bytes every time. Build it ONCE at
@@ -14124,15 +14240,30 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                 let r = freshTmp ctx
                 dictSet ctx.Witness vid r
                 // The slot holds the witness TAGGED (see the construction), so no
-                // tracer ever follows it; untag to get the pointer back. ZERO
-                // means the receiver carries no witness area after all — a class
-                // whose cid has a WitOff entry but whose construction stored
-                // none — and the honest answer there is the UNKNOWN witness, not
-                // a wild pointer computed from 0.
+                // tracer ever follows it; untag to get the pointer back.
+                //
+                // VALIDATE IT. The offset comes from a WitOff table indexed by
+                // the receiver's CLASS ID, so an object whose cid has an entry
+                // but whose layout does not match reads an ORDINARY FIELD as a
+                // witness. Zero was already handled ("no area after all"); an
+                // odd int field is not, and `field - 1` is then a wild pointer
+                // — 0x78400000 in the adaptive port, whose refMask read faulted
+                // out of bounds inside MapExt.
+                //
+                // A real witness is TAGGED (bit 0 set) and points INTO the
+                // descriptor pool, which is one contiguous allocation. Both are
+                // compile-time-known facts about every witness this backend
+                // ever stores, so anything failing them is not one, and the
+                // honest answer is the UNKNOWN witness rather than a wild
+                // pointer.
+                let untagged = LPrim (SubW, [ LGet (wReg r); LConstW 1 ])
                 [ LSet (wReg r, LLoad (W, LPrim (AddW, [ LGet (wReg selfReg); LPrim (AddW, [ LGet (wReg wbReg); LConstW (4 * j) ]) ]), 0))
-                  LIf (LPrim (EqW, [ LGet (wReg r); LConstW 0 ]),
-                       [ LSet (wReg r, witnessPtrRMK ctx.LSt 4 4 2 5) ],
-                       [ LSet (wReg r, LPrim (SubW, [ LGet (wReg r); LConstW 1 ])) ]) ]))
+                  LIf (LPrim (AndW,
+                              [ LPrim (AndW, [ LPrim (AndW, [ LGet (wReg r); LConstW 1 ])
+                                               LPrim (GeUW, [ untagged; LGetGlobal "$ti" ]) ])
+                                LPrim (LtUW, [ untagged; LGetGlobal "$tiend" ]) ]),
+                       [ LSet (wReg r, untagged) ],
+                       [ LSet (wReg r, witnessPtrRMK ctx.LSt 4 4 2 5) ]) ]))
         // NO WITNESS AREA: read the receiver's type arguments off its
         // DESCRIPTOR instead. A class that stores an area keeps it — the area
         // records what was passed AT CONSTRUCTION, which for a canonical
@@ -14168,9 +14299,19 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                 (argWits |> List.collect (fun (vid, j) ->
                     let r = freshTmp ctx
                     dictSet ctx.Witness vid r
+                    // A MISSING ENTRY IS NOT A WITNESS. The `argsReg = 0` arm
+                    // below covers "the descriptor records no arguments at
+                    // all"; an argument list that exists but has 0 at slot j
+                    // used to be taken at face value, and a null witness reads
+                    // its refMask at address 8 — which is 0, i.e. "raw". A live
+                    // pointer whose witness says raw is never rooted, and goes
+                    // stale at the next collection. Same answer as the sibling
+                    // path: the UNKNOWN witness, which roots conservatively.
                     [ LIf (LPrim (EqW, [ LGet (wReg argsReg); LConstW 0 ]),
                            [ LSet (wReg r, witnessPtrRMK ctx.LSt 4 4 2 5) ],
-                           [ LSet (wReg r, LLoad (W, LGet (wReg argsReg), 4 * j)) ]) ]))
+                           [ LSet (wReg r, LLoad (W, LGet (wReg argsReg), 4 * j))
+                             LIf (LPrim (EqW, [ LGet (wReg r); LConstW 0 ]),
+                                  [ LSet (wReg r, witnessPtrRMK ctx.LSt 4 4 2 5) ], []) ]) ]))
         | _ -> []
     // a STAMPED generic-class member: its class type param is concrete here, so
     // seed a CONSTANT static witness for it (the receiver is fully concrete, so
@@ -14634,6 +14775,38 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     (match condArg with
      | Some (witR, slotR) -> ctx.SlottedGen <- (argId, witR, slotR) :: ctx.SlottedGen
      | None -> ())
+    // FPP_MATCHDBG=1: report the witness this lambda decided its argument's
+    // representation from. A closure argument that is a bare type variable is
+    // rooted CONDITIONALLY on that witness' refMask, so a witness naming the
+    // wrong type leaves a live pointer unrooted — which is invisible until the
+    // stale value is used, in some other function entirely.
+    // FPP_WITARG=<$blamN>: every witness this lambda holds at entry, in slot
+    // order, plus the one its argument's rooting decision reads.
+    let witDbg =
+        if System.Environment.GetEnvironmentVariable "FPP_WITARG" = lamName then
+            let all =
+                dictPairs ctx.Witness |> List.sortBy fst
+                |> List.map (fun (tvId, r) ->
+                    matchDbgSite <- matchDbgSite + 1
+                    eprintfn "WITSITE %d = %s tv%d" matchDbgSite lamName tvId
+                    LCallVoidS ("$fpdbgwit", [ LGet (wReg r); LConstW matchDbgSite ]))
+            match condArg with
+            | Some (witR, _) ->
+                matchDbgSite <- matchDbgSite + 1
+                eprintfn "WITSITE %d = %s ARG" matchDbgSite lamName
+                all @ [ LCallVoidS ("$fpdbgwit", [ LGet (wReg witR); LConstW matchDbgSite ]) ]
+            | None -> all
+        else []
+    // FPP_ARGCHK=1: check this lambda's argument AT ENTRY. Quiet unless the
+    // pointer is already stale, so the FIRST report on a call chain names the
+    // earliest frame that held it — `unreachable` names only the last.
+    let argChk =
+        if (let v = System.Environment.GetEnvironmentVariable "FPP_ARGCHK" in v = "1" || v = lamName) then
+            matchDbgSite <- matchDbgSite + 1
+            eprintfn "ARGSITE %d = %s" matchDbgSite lamName
+            [ LCallVoidS ("$fpchkval", [ LGet (wReg argId); LConstW matchDbgSite ])
+              LCallVoidS ("$fpchkval", [ LGet (wReg envId); LConstW (1000000 + matchDbgSite) ]) ]
+        else []
     // a GENERIC arg with NO witness in scope rides the canonical TAGGED form
     // (closure args always do) — root it UNCONDITIONALLY, exactly as
     // rootParams does for top-level functions. DROPPING it was the
@@ -14666,7 +14839,14 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
             let condPop = match condArg with Some (witR, _) -> [ gcSlotPop witR ] | None -> []
             let pop = if List.isEmpty entryRoots then [] else [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW (4 * List.length entryRoots) ])) ]
             LDo (pushes @ condPush @ [ LSet (wReg resReg, bodyLow0) ] @ condPop @ pop, LGet (wReg resReg))
+    // ORDER MATTERS: `LDo (stmts, e)` runs `stmts` before `e`, so the wrapper
+    // applied LAST runs FIRST. The witness loads have to precede any probe that
+    // reads the registers they fill — applied the other way round, FPP_WITARG
+    // printed every witness as NULL because it ran before they were loaded, and
+    // that artefact reads exactly like a real missing-witness bug.
+    let bodyLow = if List.isEmpty witDbg then bodyLow else LDo (witDbg, bodyLow)
     let bodyLow = if List.isEmpty witLoads then bodyLow else LDo (witLoads, bodyLow)
+    let bodyLow = if List.isEmpty argChk then bodyLow else LDo (argChk, bodyLow)
     let bodyLow = if gc then stripLeafRoots bodyLow else bodyLow
     // the same view emitFuncLow offers, for a LIFTED lambda: FPP_TREE_DUMP=<lam>
     if System.Environment.GetEnvironmentVariable "FPP_TREE_DUMP" = lamName then
@@ -17030,6 +17210,10 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     // descriptor, and the descriptor pool itself
     if gc then globalI32Mut m "$tiidx" 0
     if gc then globalI32Mut m "$ti" 0
+    // one past the last word of the descriptor pool. A witness read back out of
+    // an OBJECT (the per-instance witness area) is only trustworthy if it lands
+    // inside the pool — see the selfWits preamble.
+    if gc then globalI32Mut m "$tiend" 0
     // where the collector's bump pointer and its limit live
     if gc then globalI32Mut m "$ahp" 0
     if gc then globalI32Mut m "$alim" 0
@@ -17582,6 +17766,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         // A word tagged as a POINTER holds a descriptor's word index here and
         // becomes `$ti + 4*index` at startup; index 0 stays the null address 0.
         ic rf (List.length tiData); callf rf "$tialloc"; gs rf "$ti"
+        gg rf "$ti"; ic rf (4 * List.length tiData); ins rf "i32.add"; gs rf "$tiend"
         tiData |> List.iteri (fun i (isPtr, w) ->
             if w <> 0 then
                 gg rf "$ti"; ic rf (4 * i); ins rf "i32.add"

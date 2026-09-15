@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>   /* getenv */
 #include <string.h>   /* strlen */
+#include <stdio.h>    /* fprintf (FPP_MATCHDBG) */
 
 /* push a frame the mutator has already laid out in memory at `f`
  * (prev/nslots/slots/npods/pods filled in), making it the new top. */
@@ -165,6 +166,63 @@ int fpprt_slot_is_ref(uint32_t obj, uint32_t byteoff) {
   if (t->kind == 5u /* TAGGED */)
     return byteoff / sizeof(uintptr_t) >= t->nrefs;
   return 0;
+}
+
+/* FPP_MATCHDBG: report a value the mutator is about to trap on, with
+ * everything the collector knows about it. A match that falls through its
+ * last clause means the scrutinee's class id matched no case — which is
+ * either an UNMAPPED tid (cid reads 0) or a STALE pointer whose header is a
+ * forwarding word. The two want opposite investigations, and `unreachable`
+ * alone cannot tell them apart. Takes the value and a site id. */
+void fpprt_dbgval(uint32_t v, uint32_t site) {
+  if (!v) { fprintf(stderr, "DBGVAL site=%u NULL\n", site); return; }
+  if (v & 1) { fprintf(stderr, "DBGVAL site=%u raw=%u\n", site, v >> 1); return; }
+  uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+  if ((uintptr_t)v + sizeof(uintptr_t) > lim) {
+    fprintf(stderr, "DBGVAL site=%u ptr=0x%08x OUT-OF-MEMORY\n", site, v);
+    return;
+  }
+  uintptr_t tag = *(uintptr_t *)(uintptr_t)v;
+  if (!(tag & 1) || (tag >> 1) >= fpprt_ntypes_) {
+    fprintf(stderr, "DBGVAL site=%u ptr=0x%08x hdr=0x%08x NOT-AN-OBJECT\n",
+            site, v, (unsigned)tag);
+    return;
+  }
+  struct fpprt_type_intern *t = &fpprt_types_[tag >> 1];
+  fprintf(stderr, "DBGVAL site=%u ptr=0x%08x tid=%u <%s> kind=%u w1=0x%08x\n",
+          site, v, (unsigned)(tag >> 1), t->name ? t->name : "?",
+          (unsigned)t->kind, (unsigned)*(uintptr_t *)((uintptr_t)v + 4));
+}
+
+/* FPP_ARGCHK: report a value ONLY when it is already broken — non-null, even
+ * (so it claims to be a pointer) and not a registered object. Quiet otherwise,
+ * so every function on a path can be instrumented and the FIRST line names the
+ * earliest one that already held the stale pointer. `unreachable` names only
+ * the last. */
+void fpprt_chkval(uint32_t v, uint32_t site) {
+  /* small evens are RAW SCALARS riding a uniform word, not broken pointers */
+  if (v < (1u << 20) || (v & 1)) return;
+  uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+  if ((uintptr_t)v + sizeof(uintptr_t) > lim) {
+    fprintf(stderr, "CHKVAL site=%u ptr=0x%08x OUT-OF-MEMORY\n", site, v);
+    return;
+  }
+  uintptr_t tag = *(uintptr_t *)(uintptr_t)v;
+  if ((tag & 1) && (tag >> 1) < fpprt_ntypes_) return;
+  fprintf(stderr, "CHKVAL site=%u ptr=0x%08x hdr=0x%08x STALE\n",
+          site, v, (unsigned)tag);
+}
+
+/* FPP_MATCHDBG: report a VALUE WITNESS (a type descriptor) the mutator is
+ * about to decide a representation from. Words are TIW_SIZE, TIW_ALIGN,
+ * TIW_REFMASK, TIW_CMPKIND, TIW_TYID, TIW_KIND, TIW_SCALARKIND, TIW_CID. A
+ * witness that calls a reference type raw is why a pointer goes unrooted. */
+void fpprt_dbgwit(uint32_t wit, uint32_t site) {
+  if (!wit) { fprintf(stderr, "DBGWIT site=%u NULL\n", site); return; }
+  const uint32_t *w = (const uint32_t *)(uintptr_t)wit;
+  fprintf(stderr,
+          "DBGWIT site=%u at=0x%08x size=%u refmask=%u tyid=%u kind=%u cid=%u\n",
+          site, wit, w[0], w[2], w[4], w[5], w[7]);
 }
 
 uint32_t fpprt_tid_scans(uint32_t tid, uint32_t off) {

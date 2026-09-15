@@ -6894,6 +6894,28 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         // a TOP-LEVEL binding owns the written-type-variable scope; a nested
         // let keeps its enclosing binding's scope, as F# scoping demands
         if letDepth = 0 then tyScope <- vars
+        else
+            // SEED IT. The comment above was the intent; `vars` was fresh and
+            // empty, so a nested let's WRITTEN type variable minted a brand
+            // new variable instead of naming the enclosing binding's. That is
+            // unsound — `let f (v : 'T) = let idT (a : 'T) = a in idT "x"`
+            // type-checked, because idT's 'T was not f's and generalized —
+            // and it is where the adaptive port's GC crash came from:
+            //
+            //   let inline apply (_k : Index) (o : voption<'C>) (d : Op<'T>) =
+            //
+            // inside a member of a class generic in 'T and 'C annotates every
+            // parameter with the class's variables, so `apply` came out
+            // generic in two FRESH ones. The closure the backend lifts for it
+            // then has type variables with no relation to the witnesses its
+            // enclosing scope encodes, every witness lookup misses, and the
+            // `Set` it builds falls back to the tag-scanning shape — whose
+            // payload holds a raw int the collector then follows as a pointer.
+            //
+            // A name the enclosing scope does not know is still freshened, and
+            // into `vars` only: a genuinely new 'a in a nested let is that
+            // let's own, exactly as in F#.
+            for k, v in dictPairs tyScope do dictSet vars k v
         // NOTE: must be called only after EnterLevel — variables created by
         // the ascription have to live at the binding's level to generalize
         let ascriptionOf () =

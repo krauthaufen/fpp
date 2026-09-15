@@ -178,12 +178,22 @@ static inline size_t gc_trace_object(struct gc_ref ref,
           uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
           uintptr_t hv = (v + sizeof(uintptr_t) <= lim) ? *(uintptr_t *)v : 0;
           if (!fpprt_plausible_ref_(v)) {
+            /* word 1 of the payload names a CLOSURE's code-table index —
+             * which is the only handle back to the lambda that built it, so
+             * print it: a bad capture slot is otherwise an anonymous shape. */
+            uintptr_t w0 = *(uintptr_t *)((char *)obj + sizeof(uintptr_t));
+            uintptr_t w1 = *(uintptr_t *)((char *)obj + 2 * sizeof(uintptr_t));
             fprintf(stderr,
                     "BADFIELD tid=%zu <%s> kind=struct refslot=%u off=%u at=0x%08x "
-                    "val=0x%08x hdr=0x%08x\n",
+                    "val=0x%08x hdr=0x%08x w0=0x%08x w1=%u\n",
                     (size_t)(tag >> 1), t->name ? t->name : "?",
                     (unsigned)i, (unsigned)t->refoffs[i],
-                    (unsigned)(uintptr_t)slot, (unsigned)v, (unsigned)hv);
+                    (unsigned)(uintptr_t)slot, (unsigned)v, (unsigned)hv,
+                    (unsigned)w0, (unsigned)w1);
+            /* FPPRT_ROOTCHECK=2: report and keep going, as the tagged case
+             * below does — one bad slot reads as corruption, many from one
+             * creator read as a systematic compiler bug. */
+            if (fpprt_rootcheck_() == 2) { fpprt_badfield_++; continue; }
             abort();
           }
         }
