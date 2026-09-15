@@ -165,6 +165,35 @@ static inline size_t gc_trace_object(struct gc_ref ref,
 #endif
   switch (t->kind) {
   case FPPRT_EMB_KIND_STRUCT:
+#ifdef __wasm__
+    /* DEBUG (FPPRT_ROOTCHECK=3): the OTHER half of the claim. The refoffs map
+     * says which slots hold pointers; nothing ever checked the slots it leaves
+     * OUT. A live pointer in one of those is invisible to the collector — never
+     * traced, never updated, stale the moment anything moves, and no BADFIELD
+     * can see it because the collector does not look there.
+     *
+     * A raw scalar pointing exactly at a valid object header is possible but
+     * rare; the real thing shows up as many hits from ONE holder tid. */
+    if (visit && fpprt_rootcheck_() == 3) {
+      uint32_t nw = t->size / (uint32_t)sizeof(uintptr_t);
+      uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+      for (uint32_t w = 1; w < nw; w++) {
+        uint32_t off = w * (uint32_t)sizeof(uintptr_t);
+        int traced = 0;
+        for (uint32_t i = 0; i < t->nrefs; i++)
+          if (t->refoffs[i] == off) { traced = 1; break; }
+        if (traced) continue;
+        uintptr_t v = *(uintptr_t *)((char *)obj + off);
+        if (!v || (v & 1) || v + sizeof(uintptr_t) > lim) continue;
+        uintptr_t hv = *(uintptr_t *)v;
+        if (!(hv & 1) || (hv >> 1) >= fpprt_ntypes_) continue;
+        fprintf(stderr, "UNTRACED tid=%zu <%s> off=%u of=%u val=0x%08x -> tid=%zu\n",
+                (size_t)(tag >> 1), t->name ? t->name : "?", (unsigned)off,
+                (unsigned)nw, (unsigned)v, (size_t)(hv >> 1));
+        fpprt_badfield_++;
+      }
+    }
+#endif
     if (visit)
       for (uint32_t i = 0; i < t->nrefs; i++) {
         uintptr_t *slot = (uintptr_t *)((char *)obj + t->refoffs[i]);

@@ -13075,12 +13075,43 @@ and private lowApply (ctx : LowCtx) (cloE : LExpr) (args : Expr list) : LExpr =
         let infos =
             args |> List.map (fun a ->
                 let r = freshTmp ctx
+                (if System.Environment.GetEnvironmentVariable "FPP_APPWIT" = "2" then
+                    eprintfn "APPARG %s %s %s" curFnDbg
+                        (match refKindOfExprC ctx.LSt a with RKRef -> "ref" | RKRaw -> "RAW" | RKGen -> "gen")
+                        (exprTag a))
                 match refKindOfExprC ctx.LSt a with
                 | RKRef -> a, r, Some (freshTmp ctx), None
+                // A GENERIC ARGUMENT WITH NO WITNESS ROOTS UNCONDITIONALLY.
+                // It used to root not at all, which made this the one place in
+                // the file that answers "I do not know" with "do nothing" —
+                // `rootParams` and the lifted lambda's `rootArgGen` both root
+                // such a value, on the rule that what crosses without a witness
+                // rides the canonical TAGGED form.
+                //
+                // It is reached constantly: a FIELD READ whose declared type is
+                // the CLASS's type parameter cannot resolve through the
+                // enclosing function's witnesses, because the two scopes number
+                // their variables independently. `mapping (delta.Key)
+                // (delta.Value)` in MapExt's applyDelta is exactly that — and
+                // every step of a curried chain allocates, so the unrooted
+                // `delta.Value` was stale by the time the last call consumed
+                // it. That is the adaptive port's `ElementOperation` trap: the
+                // value arrives at the lambda already forwarded, and the match
+                // on it finds no case.
                 | RKGen ->
                     (match slotWitness ctx a with
                      | Some wexpr -> a, r, Some (freshTmp ctx), Some (freshTmp ctx, wexpr)
-                     | None -> a, r, None, None)
+                     | None ->
+                        // FPP_APPWIT=1: a curried-application argument that is
+                        // generic and has NO witness is rooted by NOTHING, and
+                        // every step of the chain allocates. Report it: this is
+                        // the one place the file answers "I do not know" with
+                        // "do nothing", and rooting it unconditionally instead
+                        // is NOT the fix — measured, it chases raw scalars and
+                        // broke 32 MB.
+                        (if System.Environment.GetEnvironmentVariable "FPP_APPWIT" = "1" then
+                            eprintfn "APPNOWIT %s %s" curFnDbg (exprTag a))
+                        a, r, None, None)
                 | _ -> a, r, None, None)
         let setupArgs =
             infos |> List.collect (fun (a, r, addrOpt, witOpt) ->

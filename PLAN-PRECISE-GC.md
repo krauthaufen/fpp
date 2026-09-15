@@ -988,6 +988,26 @@ Ruled out by measurement, so they are not retried:
 * **Whippet's large-object quarantine** (`hash_map_remove` on an absent key) —
   instrumented, never reached.
 * **a wrong shape** — mmc is green everywhere with zero `BADFIELD`s.
+* **a live pointer in a slot the collector was told to skip** — `FPPRT_ROOTCHECK=3`
+  (new) checks every word of an `FK_STRUCT` that is NOT on its refoffs map and
+  reports one that points at a valid object header. ZERO hits across the whole
+  suite. This was the strongest remaining theory and it is dead.
+* **an unrooted argument of a curried closure application** — `FPP_APPWIT=1`
+  (new) reports every generic argument `lowApply` can find no witness for;
+  none of them are the MapExt applyDelta sites. Rooting them unconditionally
+  instead (which is what `rootParams` and `rootArgGen` do for a witnessless
+  generic) was tried and is WRONG here: it chases raw scalars and broke 32 MB.
+* **a misclassified argument** — `FPP_APPWIT=2` dumps every curried-call
+  argument's RefKind; every `RAW` one is a genuinely raw stamp
+  (`Value_201773$Index$int` and friends).
+
+So: every root the collector can see is correct, every shape is correct, and
+the value still arrives forwarded. What is left is a reference held in a wasm
+local or on the operand stack across a safepoint — the one thing none of these
+checks can observe. Finding it wants a COMPILE-TIME verifier (for every
+reference-typed value live across a safepoint, is it in a root slot?) rather
+than another runtime probe; `readAfterSafepoint` in WasmLin.fs is the analysis
+that pass would be built on, and it is currently dead code.
 
 ### Tooling added for this hunt
 
