@@ -6833,6 +6833,12 @@ let private genWitsOf (ctx : LowCtx) (base_ : int) (exprs : Expr list) : (int * 
 /// deeply it nests. Capped at four leaves, which is the register budget, not a
 /// statement about which shapes are values.
 let private structAbiOf (st : St) (tyName : string) : (string * int * LTy * string) list option =
+    // (A SWITCH TO REFUSE THE BY-VALUE STRUCT ABI was added here to test whether
+    // the struct-RETURN region is the hole — it is the one piece of memory the
+    // collector never scans, and `fpprt_frame_push`, the mechanism for
+    // registering a stack struct's reference fields, is imported and NEVER
+    // CALLED. Disabling the ABI entirely did not change the 80 MB failure, so
+    // it is not that; removed rather than left as a getenv on this path.)
     match dictTryFind st.RecFieldTys tyName, dictTryFind st.RecPod tyName with
     | Some fs, Some (layout, _, _) when not (List.isEmpty fs) ->
         let acc = vecNew<string * int * LTy * string> ()
@@ -10186,7 +10192,8 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         // so residue would keep just-dead objects alive one collection
         // longer — the fill is what makes GC.Collect the DETERMINISTIC
         // point. (Natural collections skip it: eventual cleanup is fine.)
-        if gc then LDo ([ LCallVoidS ("$rootswipe", []); LCallVoidS ("$fpcollect", []); LCallVoidS ("$gcdrain", []) ], lowInt 0)
+        if gc then
+            LDo ([ LCallVoidS ("$rootswipe", []); LCallVoidS ("$fpcollect", []); LCallVoidS ("$gcdrain", []) ], lowInt 0)
         else lowInt 0
     | EApp (EUnknown "jsNull", [ _ ]) -> lowInt 0
     | EApp (EUnknown "jsIsNull", [ a ]) -> LPrim (EqW, [ coreToLowE ctx a; LConstW 0 ])
@@ -17396,6 +17403,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     if gc then
         cbBase <- st.RootNext
         st.RootNext <- st.RootNext + CB_SLOTS
+        (if System.Environment.GetEnvironmentVariable "FPP_ROOTLAYOUT" = "1" then
+            eprintfn "ROOTLAYOUT cbBase=%d cbSlots=%d cbEnd=%d" cbBase CB_SLOTS st.RootNext)
     // the host FILE-I/O externs have no WasmLin implementation (DExterns are
     // stripped before the backend, so they arrive as unresolved refs). Answer
     // their calls with a null default so the pipeline RUNS: readTextRaw null ->
@@ -18322,6 +18331,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         // descriptors reference these strings by root slot.
         internStrRawGc st "obj" |> ignore
         for nm, _ in dictPairs st.TypeIds do internStrRawGc st nm |> ignore
+        (if System.Environment.GetEnvironmentVariable "FPP_ROOTLAYOUT" = "1" then
+            eprintfn "ROOTLAYOUT spStart=%d registered=%d" st.RootNext 2097152)
         ic rf 2097152; callf rf "$rootsreg"
         ic rf (st.RootNext * 4); gs rf "$sp"
         // the tid -> type map is a fixed static array; the descriptor pool is

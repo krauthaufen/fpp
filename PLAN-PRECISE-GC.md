@@ -1419,3 +1419,42 @@ failure is a stale edge into tospace reported through `visit_external_object`,
 the subtree it reaches was never copied, and it is NOT the shadow-stack
 imbalance, the loop hoist, the allocation path, a wrong witness, an untraced
 slot, or heap resizing — each ruled out by measurement above.
+
+### 80 MB: the bisection
+
+Feature bisection, each one line in the emitter, each measured at 80/40/24 MB:
+
+| switch | what it removes | 80 MB |
+|---|---|---|
+| `FPP_NOCLEANUP` | `GC.OnCleanup` entirely (no `$cbreg`, no `$fpwatch`) | **passes** |
+| `FPP_NODRAIN` | `$gcdrain` — cleanups never run | fails |
+| `FPP_NOCBREG` | only `$cbreg` — the closure is not parked in a root slot | **passes** |
+
+So the crash needs the cleanup CLOSURES TO BE ALIVE. It is not the drain, and
+`$cbreg` is not structurally wrong: `FPP_ROOTLAYOUT=1` prints the table layout —
+cb slots occupy [107, 262251) of 2097152 registered, `$sp` starts at 265750, so
+the region is inside the scanned range with room to spare. What `$cbreg`
+changes is the LIVE SET: each parked closure keeps an `IndexNode` alive across
+collections. Removing it removes thousands of live objects, and at this one
+size that is the difference.
+
+Also ruled out this round, each by measurement:
+
+* **shadow-stack overflow** — re-tested with a 4x larger root array after the
+  `$sp` fix; unchanged.
+* **the by-value struct ABI** — the struct-RETURN region (`$ssp`) is the one
+  piece of memory the collector never scans, and `fpprt_frame_push` (the
+  mechanism for registering a stack struct's reference fields) is imported and
+  NEVER CALLED, so a by-value struct holding a pointer is invisible while in
+  flight. That is a real hole and worth closing on its own merits — but
+  refusing the ABI entirely (`structAbiOf` -> None) does not change the 80 MB
+  failure, so it is not the cause here.
+* **the IndexNode constructor** — its parameter is checked at entry and is
+  never stale; the stale value arrives from further up.
+
+What remains is a latent fault whose manifestation depends on live-set size and
+collection timing, which is exactly the shape of a single-point failure. The
+sharpest remaining lead is still the whole-program register check, and the
+honest blocker is that its position bookkeeping is not yet sound enough to name
+an origin — it reports allocation results as live-stale. Fixing THAT is the
+next step, not another bisection.
