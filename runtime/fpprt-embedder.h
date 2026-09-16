@@ -118,9 +118,21 @@ static inline int gc_is_valid_conservative_ref_displacement(uintptr_t d) {
 }
 static inline size_t gc_finalizer_priority_count(void) { return 2; }
 
-/* no second (extern) space in v0 */
+/* no second (extern) space in v0 — so reaching here means the collector was
+ * handed an edge that is in NEITHER the semispace NOR the large-object space:
+ * a pointer to nowhere. It used to crash silently, which is why this was the
+ * hardest failure in the hunt to place; say what the pointer was. */
 static inline int gc_extern_space_visit(struct gc_extern_space *space,
                                         struct gc_ref ref) {
+#ifdef __wasm__
+  uintptr_t v = gc_ref_value(ref);
+  uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+  uintptr_t hv = (v && !(v & 1) && v <= lim - sizeof(uintptr_t))
+                   ? *(uintptr_t *)v : 0;
+  fprintf(stderr, "EXTERNVISIT ref=0x%08x hdr=0x%08x memsize=0x%08x\n",
+          (unsigned)v, (unsigned)hv, (unsigned)lim);
+  fflush(stderr);
+#endif
   GC_CRASH();
 }
 static inline void gc_extern_space_start_gc(struct gc_extern_space *space,

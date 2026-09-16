@@ -1318,3 +1318,63 @@ is not worth a debug nicety.
 So the balance lead is UNRESOLVED and parked, not disproved: either the check
 has a flaw none of the above exposes, or `$sp` moves by a route not yet
 considered. It is a side quest — the failure under investigation is not it.
+
+## The fix: the shadow stack's depth must not depend on data
+
+A generic value was rooted by moving `$sp` ONLY when its witness said "not
+raw". So the shadow stack's DEPTH was a function of a runtime value — read once
+at the push and again at the pop, out of a register that has to survive
+everything in between. Any disagreement desynchronises the stack, and from then
+on every pop in the frame returns a NEIGHBOUR's slot: an older pointer. That is
+precisely what "a rooted value came back moved" looks like, and it is why every
+check came back clean — roots WERE updated, fields WERE clean, shapes WERE
+right. The value was correct; the address it was read from was not.
+
+It never needed to be conditional. The slot is reserved unconditionally and a
+raw value is stored as 0 — a null slot is skipped by the scanner, so a raw
+scalar is still never chased. `$sp` is now a function of control flow alone, so
+push and pop cannot disagree. Branchless: `reg & (raw - 1)`.
+
+Four sites had the pattern: `rootActiveGen`, the `gcSlotPush`/`gcSlotPop` pair,
+the curried-call argument pops in `lowRootedArgsK`, and the generic object
+builder in `lowObjR`.
+
+```
+MB      16  20  24  28  32  36  40  44  48  56  64  72  80  96 112 128
+before  ok   X  ok  ok  ok  ok   X  ok  ok  ok  ok  ok   X  ok  ok  ok
+after   ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok   X  ok  ok  ok
+```
+
+THE LESSON, because it cost three sessions: this was reachable from evidence
+held the whole time. Every implicated value — `key`, `value`, the lambda
+argument — was rooted by that one mechanism, and it was the only place in the
+backend where `$sp` depends on data. The search kept building sharper
+instruments to find a WRONG VALUE instead of questioning the ADDRESSING.
+
+## What 80 MB is now
+
+A single point: 76, 78, 82, 84 and 88 all pass. It is no longer a silent trap —
+`gc_extern_space_visit` says what it was handed:
+
+```
+EXTERNVISIT ref=0x03177268 hdr=0x032fa468
+SEMIDBG from=[0x03280000,+0x027c0000) to=[0x00a70000,+0x027c0000) hp=0x00b06268
+```
+
+The edge points into TOSPACE. `semi_space_contains` only tests FROMSPACE — its
+comment states the assumption outright ("as each live object is traced exactly
+once, its refs are to fromspace and not tospace") and the matching assert is
+compiled out under NDEBUG — so a tospace pointer falls through to the extern
+space, which this embedder does not have, and crashes. That is how a stale
+reference reports itself under semi, and the pointer is one the PREVIOUS
+collection failed to update.
+
+`FPP_OBJCHK` (before AND after the allocation, on both build paths) places the
+first one in execution order in `changeWithNeighbours`, and the cell probe
+narrows it further: three shapes read stale, two of which are genuine raw cells
+(`SetNode.store`, a `uint32`, and `Lcg.state`, an `int` — both large even words
+that land on a forwarded object by coincidence), and one that is not:
+`cellW@…` — `Node<'Key,'Value>`'s mutable-field cell — read with `traced=1`.
+A slot the collector DOES scan, holding a moved pointer, means the cell object
+itself was not traced: a stale pointer to the CELL, one level above where every
+audit has been looking.

@@ -11922,6 +11922,19 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         //
         // Reconstructing the kind at runtime instead is what produced four
         // separate false-positive classes; the emitter never had to guess.
+        // the same slots checked BEFORE the allocation, on the shadow-stack
+        // slots they were just pushed to (refIdx order, LIFO)
+        let objChkPreC =
+            if concrete && System.Environment.GetEnvironmentVariable "FPP_OBJCHK" = "1" then
+                let pushed = refIdx |> List.map fst
+                pushed |> List.mapi (fun k i ->
+                    matchDbgSite <- matchDbgSite + 1
+                    eprintfn "OBJCHKSITE %d %s cid=%d slot=%d of %d PRE" matchDbgSite curFnDbg cid i n
+                    LCallVoidS ("$fpchkval",
+                                [ LLoad (W, LPrim (SubW, [ LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ])
+                                                           LConstW (4 * (List.length pushed - k)) ]), 0)
+                                  LConstW matchDbgSite ]))
+            else []
         let objChk =
             if concrete && System.Environment.GetEnvironmentVariable "FPP_OBJCHK" = "1" then
                 [ 0 .. n - 1 ]
@@ -11932,7 +11945,7 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
                     LCallVoidS ("$fpchkval",
                                 [ LLoad (W, LGet (wReg b), HDR + 4 * i); LConstW matchDbgSite ]))
             else []
-        LDo (rawEvals @ pushes @ [ LSet (wReg b, lowAllocSized ctx tid (HDR + 4 * n)) ] @ pops @ rawStores @ consts @ objChk, LGet (wReg b))
+        LDo (rawEvals @ pushes @ objChkPreC @ [ LSet (wReg b, lowAllocSized ctx tid (HDR + 4 * n)) ] @ pops @ rawStores @ consts @ objChk, LGet (wReg b))
     else
         let stores =
             LStore (W, LGet (wReg b), 0, LConstW cid)
