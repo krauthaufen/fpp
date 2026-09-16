@@ -1161,3 +1161,30 @@ That is where the next round starts: a field read through a CURRENT receiver
 returning a moved pointer, with the receiver's shape saying that slot is traced
 and the audit agreeing. One of those three claims is false and all three are now
 checkable.
+
+### The receiver check, and the false positive it ends on
+
+`fpprt_chkfield` now checks the RECEIVER first: a field that comes back moved
+has two explanations that want opposite work — the slot was not traced, or the
+object being read is itself a stale copy whose fields are simply its old
+contents — and reporting only the field cannot tell them apart.
+
+It reports "store into an object that is ITSELF forwarded", which would be a
+lost write and a serious bug. It survives binding the store's base to a temp
+(the first version re-evaluated the base expression, and the receiver of a
+field store is routinely `$spop()` — so the probe popped the shadow stack a
+second time and reported findings that were its own doing).
+
+It is still a false positive, and this one is structural: **a store base is not
+always an object start.** An array element store is `st[arr + 4*i + ARRHDR]`,
+whose base is an INTERIOR pointer, and reading its "header" reads a neighbouring
+element. The reported holders sit 0x170 apart from their "forwarded" targets —
+far too close for a semispace flip, which is the tell.
+
+That is the fourth distinct false-positive class this tooling has produced
+(dead registers, reloaded registers, raw scalars, interior pointers), and each
+cost a full cycle to identify. The lesson for the next round is that
+whole-program stale-reference search at the LowIR level needs the field's
+STATIC kind plumbed through from the emitter, not reconstructed at runtime from
+the value — `refKindOfExprC` knows it at the point the check is emitted, and
+passing it as a constant would kill all four classes at once.

@@ -14058,7 +14058,7 @@ and private staleChkWanted (fname : string) : bool =
     | "*" -> true
     | v -> v.Split ',' |> Array.exists (fun n -> n = fname)
 
-and private insertStaleChecks (fname : string) (body : LExpr) : LExpr =
+and private insertStaleChecks (freshR : unit -> int) (fname : string) (body : LExpr) : LExpr =
     // A REGISTER IS ONLY INTERESTING IF IT IS READ AGAIN BEFORE IT IS REWRITTEN.
     //
     // Two rounds of this check produced confident, wrong answers because it
@@ -14152,7 +14152,6 @@ and private insertStaleChecks (fname : string) (body : LExpr) : LExpr =
     let seen = vecNew<int> ()
     let mutable p2 = 0
     let mutable stmtIx = 0
-    let freshStaleTmp () = 0
     let checksFor () =
         stmtIx <- stmtIx + 1
         vecToList seen
@@ -14208,25 +14207,33 @@ and private insertStaleChecks (fname : string) (body : LExpr) : LExpr =
             // question as the load check — not "who read a stale value" but
             // "who WROTE one into a fresh object", which is where a stale
             // reference actually enters the heap.
-            let storeChk =
+            // BIND THE BASE ONCE. The check used to re-evaluate the store's
+            // base expression, which is only sound if that expression is pure —
+            // and the receiver of a field store is routinely `$spop()`, so
+            // re-evaluating it popped the shadow stack a second time. A probe
+            // that corrupts the thing it measures reports findings that are its
+            // own doing; the store now goes through a temp and the check reads
+            // the SAME address the store used.
+            let storeRewrite =
                 match st with
                 | LStore (W, b, off, v) when
                         off > 0 && System.Environment.GetEnvironmentVariable "FPP_STORECHK" = "1" ->
-                    let t = freshStaleTmp ()
+                    let t = { Id = freshR (); RTy = W }
                     matchDbgSite <- matchDbgSite + 1
                     eprintfn "STORESITE %d %s at#%d" matchDbgSite fname p2
-                    [ LStore (W, b, off, v)
-                      LCallVoidS ("$fpchkfield",
-                                  [ b; LConstW off; LLoad (W, b, off); LConstW matchDbgSite ]) ]
-                    |> ignore
-                    [ LCallVoidS ("$fpchkfield",
-                                  [ b; LConstW off; LLoad (W, b, off); LConstW matchDbgSite ]) ]
-                | _ -> []
+                    Some [ LSet (t, b)
+                           LStore (W, LGet t, off, v)
+                           LCallVoidS ("$fpchkfield",
+                                       [ LGet t; LConstW off; LLoad (W, LGet t, off)
+                                         LConstW matchDbgSite ]) ]
+                | _ -> None
             (match st with
              | LSet (r, _) -> note r
              | LSetMany (rs, _) -> List.iter note rs
              | _ -> ())
-            ((st2 :: loadChk) @ storeChk) @ post)
+            (match storeRewrite with
+             | Some ss -> ss @ post
+             | None -> (st2 :: loadChk) @ post))
     let r = goE body
     eprintfn "STALEFN %s last site %d" fname matchDbgSite
     r
@@ -14792,7 +14799,7 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
     let bodyLow = if gc then stripLeafRoots bodyLow else bodyLow
     // FPP_STALECHK: after the strip, never before — see insertStaleChecks
     let bodyLow =
-        if gc && staleChkWanted curFnDbg then insertStaleChecks curFnDbg bodyLow
+        if gc && staleChkWanted curFnDbg then insertStaleChecks (fun () -> freshTmp ctx) curFnDbg bodyLow
         else bodyLow
     // TEMP DEBUG: validate the freshly-lowered tree — every register it
     // names must be below ctx.NReg. Corrupt-at-build vs corrupt-at-walk.
@@ -15137,7 +15144,7 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     let bodyLow = if gc then stripLeafRoots bodyLow else bodyLow
     // FPP_STALECHK: after the strip, never before — see insertStaleChecks
     let bodyLow =
-        if gc && staleChkWanted curFnDbg then insertStaleChecks curFnDbg bodyLow
+        if gc && staleChkWanted curFnDbg then insertStaleChecks (fun () -> freshTmp ctx) curFnDbg bodyLow
         else bodyLow
     // the same view emitFuncLow offers, for a LIFTED lambda: FPP_TREE_DUMP=<lam>
     if System.Environment.GetEnvironmentVariable "FPP_TREE_DUMP" = lamName then

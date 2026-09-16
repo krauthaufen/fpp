@@ -276,6 +276,31 @@ void fpprt_chkval(uint32_t v, uint32_t site) {
  * nevertheless still points at a moved object. That combination cannot be a
  * coincidence and cannot be correct. */
 void fpprt_chkfield(uint32_t base, uint32_t off, uint32_t v, uint32_t site) {
+  /* THE RECEIVER FIRST. A field that comes back moved has two possible
+   * explanations and they want opposite work: the slot was not traced, or the
+   * OBJECT being read is itself a stale copy and the field is simply its old
+   * contents. Reporting only the field cannot tell them apart. */
+  {
+    uintptr_t lim0 = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+    /* `base` is not always an object: a global read is `ld[$roots + k]`, whose
+     * base is the ROOT TABLE, and a witness read's base is the descriptor pool.
+     * Those are metadata, not holders, and treating them as holders reported
+     * the root table itself as a forwarded object. */
+    if (fpprt_is_meta_(base)) return;
+    if (base && !(base & 1) && (uintptr_t)base <= lim0 - sizeof(uintptr_t)) {
+      uintptr_t bt = *(uintptr_t *)(uintptr_t)base;
+      if (!(bt & 1) || (bt >> 1) >= fpprt_ntypes_) {
+        if (bt && !(bt & 1) && (uintptr_t)bt <= lim0 - sizeof(uintptr_t)) {
+          uintptr_t b2 = *(uintptr_t *)bt;
+          if ((b2 & 1) && (b2 >> 1) < fpprt_ntypes_)
+            fprintf(stderr,
+                    "CHKRECV site=%u holder=0x%08x is ITSELF FORWARDED to 0x%08x\n",
+                    site, base, (unsigned)bt);
+        }
+        return;   /* a stale receiver explains the field; do not double-report */
+      }
+    }
+  }
   if (!v || (v & 1) || v < (1u << 20)) return;
   if (fpprt_is_meta_(v)) return;
   if (!fpprt_slot_is_ref(base, off)) return;
