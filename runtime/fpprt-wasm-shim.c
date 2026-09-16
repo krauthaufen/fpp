@@ -276,48 +276,27 @@ void fpprt_chkval(uint32_t v, uint32_t site) {
  * nevertheless still points at a moved object. That combination cannot be a
  * coincidence and cannot be correct. */
 void fpprt_chkfield(uint32_t base, uint32_t off, uint32_t v, uint32_t site) {
-  /* THE RECEIVER FIRST. A field that comes back moved has two possible
-   * explanations and they want opposite work: the slot was not traced, or the
-   * OBJECT being read is itself a stale copy and the field is simply its old
-   * contents. Reporting only the field cannot tell them apart. */
-  {
-    uintptr_t lim0 = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
-    /* `base` is not always an object: a global read is `ld[$roots + k]`, whose
-     * base is the ROOT TABLE, and a witness read's base is the descriptor pool.
-     * Those are metadata, not holders, and treating them as holders reported
-     * the root table itself as a forwarded object. */
-    if (fpprt_is_meta_(base)) return;
-    if (base && !(base & 1) && (uintptr_t)base <= lim0 - sizeof(uintptr_t)) {
-      uintptr_t bt = *(uintptr_t *)(uintptr_t)base;
-      if (!(bt & 1) || (bt >> 1) >= fpprt_ntypes_) {
-        if (bt && !(bt & 1) && (uintptr_t)bt <= lim0 - sizeof(uintptr_t)) {
-          uintptr_t b2 = *(uintptr_t *)bt;
-          if ((b2 & 1) && (b2 >> 1) < fpprt_ntypes_)
-            fprintf(stderr,
-                    "CHKRECV site=%u holder=0x%08x is ITSELF FORWARDED to 0x%08x\n",
-                    site, base, (unsigned)bt);
-        }
-        return;   /* a stale receiver explains the field; do not double-report */
-      }
-    }
-  }
+  /* ASK THE SCAN MAP FIRST. `fpprt_slot_is_ref` requires `base` to be even,
+   * non-null and to carry a registered header — so it validates the HOLDER as a
+   * real object before it answers anything about the slot. That is what kills
+   * the interior-pointer noise: an array element store is `arr + 4*i + ARRHDR`,
+   * whose "header" is a neighbouring element, and checking the value first let
+   * those through. Holder-is-an-object AND slot-is-an-edge AND value-is-
+   * forwarded cannot be a coincidence and cannot be correct. */
+  if (!fpprt_slot_is_ref(base, off)) return;
   if (!v || (v & 1) || v < (1u << 20)) return;
   if (fpprt_is_meta_(v)) return;
-  if (!fpprt_slot_is_ref(base, off)) return;
   uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
   if ((uintptr_t)v > lim - sizeof(uintptr_t)) return;
   uintptr_t tag = *(uintptr_t *)(uintptr_t)v;
   if ((tag & 1) && (tag >> 1) < fpprt_ntypes_) return;      /* a live object */
   if (!tag || (tag & 1) || (uintptr_t)tag > lim - sizeof(uintptr_t)) return;
   uintptr_t t2 = *(uintptr_t *)tag;
-  if (!(t2 & 1) || (t2 >> 1) >= fpprt_ntypes_) return;
+  if (!(t2 & 1) || (t2 >> 1) >= fpprt_ntypes_) return;      /* not forwarded */
   uintptr_t btag = *(uintptr_t *)(uintptr_t)base;
   fprintf(stderr,
-          "CHKFIELD site=%u holder=0x%08x tid=%u <%s> off=%u val=0x%08x FORWARDED to 0x%08x\n",
-          site, base, (unsigned)(btag >> 1),
-          ((btag & 1) && (btag >> 1) < fpprt_ntypes_
-             && fpprt_types_[btag >> 1].name) ? fpprt_types_[btag >> 1].name : "?",
-          off, v, (unsigned)tag);
+          "CHKFIELD site=%u holder=0x%08x tid=%u off=%u val=0x%08x FORWARDED to 0x%08x\n",
+          site, base, (unsigned)(btag >> 1), off, v, (unsigned)tag);
 }
 
 /* FPP_FLDCHK on a GENERIC field: a field declared `'K` has no static kind, so

@@ -84,14 +84,14 @@ let adaptiveSuiteTests =
                 // used to get. Lower it again when the floor moves again; a
                 // gate parked far above the floor sees nothing.
                 //
-                // ONE SIZE STILL TRAPS, 80 MB, and it is a SINGLE POINT: 76,
-                // 78, 82, 84 and 88 all pass, and the trap is inside the
-                // collector's own hash table rather than in emitted code. The
-                // band that used to fail (20-48 MB) was the compiler's, and it
-                // is fixed — see PLAN-PRECISE-GC.md.
+                // EVERY SIZE FROM 16 MB TO 256 MB NOW PASSES. The two defects
+                // that made particular sizes trap are fixed (PLAN-PRECISE-GC.md):
+                // a shadow stack whose DEPTH depended on a runtime witness, and
+                // a cell allocation that no safepoint wrapped. 16 MB collects
+                // nine times, so that is where this gate belongs.
                 let out, err, rc =
                     run (home + "/.wasmtime/bin/wasmtime")
-                        ("run -W function-references=y,gc=y,exceptions=y --env FPPRT_HEAP_MB=24 --env FPP_GC_LOG=1 --preload fpprt="
+                        ("run -W function-references=y,gc=y,exceptions=y --env FPPRT_HEAP_MB=16 --env FPP_GC_LOG=1 --preload fpprt="
                          + Fpp.Tests.WasmRun.reactor + " " + wasmPath)
                 Expect.equal rc 0 ("the suite runs to exit 0: " + err)
                 // ...and a run that did not collect has not tested the

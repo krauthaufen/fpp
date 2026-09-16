@@ -1458,3 +1458,65 @@ sharpest remaining lead is still the whole-program register check, and the
 honest blocker is that its position bookkeeping is not yet sound enough to name
 an origin — it reports allocation results as live-stale. Fixing THAT is the
 next step, not another bisection.
+
+## The second fix: a cell allocation is a safepoint nothing wrapped
+
+With the shadow-stack fix in, 80 MB was the last size still trapping, and a
+FULL-HEAP AUDIT settled where to look. `FPPRT_HEAPAUDIT=1` walks every live
+object in tospace after the world restarts and checks every slot the collector
+claims to trace against the region just evacuated. It reports its COVERAGE, not
+just its findings — 13136 objects over 507368 of 507368 bytes, then 20306 over
+577984 of 577984 — and finds **zero missed edges**. The collector loses nothing.
+So the stale pointer had to be written by the MUTATOR after a collection, out of
+something the collector cannot see: a register.
+
+And there it was, in the lowered `Node<'Key,'Value>`:
+
+```
+s16 = do{ push g8; push g10; s14 = g12; pop -> g10; pop -> g8 }g14   <- ActiveGen wrap
+s15 = <alloc cell>                                                    <- NOT wrapped
+st[g15+4] = g16
+```
+
+`let mutable x = e` ALLOCATES A CELL, and that allocation is synthesised by the
+BINDING — neither the `ELet` node nor its right-hand side is one of the forms
+`isSafepointNode` knows, so `rootActiveGen` never saw it. Every conditionally
+rooted generic value live across it kept its pre-collection address.
+`Node<'Key,'Value>` has three `let mutable` fields: three such allocations in a
+row, so the first collects and the second is then built with a stale payload —
+which is exactly the `tid=1669 <cell> off=4 FORWARDED` the store check reported.
+
+The fix wraps the ALLOCATION, not the enclosing `ELet`: a wrap around the let
+reloads only after its BODY, and the body is where the stale register is read.
+`ELam` and `ECast` were added to `isSafepointNode` in the same pass — a lambda
+allocates its closure, a cast to a boxed representation allocates the box, and
+neither was listed.
+
+```
+MB   16  20  24  28  32  36  40  44  48  56  64  72  76  80  84  88  96 112 128 256
+     ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok  ok
+```
+
+Every size from 16 MB to 256 MB passes. The gate moves to 16 MB, which collects
+nine times.
+
+## The struct hole, plugged
+
+A by-value struct's fields ride wasm locals and its RESULT is written through a
+destination on `$ssp` — a region the collector never scans — and
+`fpprt_frame_push`, the mechanism for registering a stack struct's reference
+slots, is imported and NEVER CALLED. A reference in there would be invisible for
+as long as the struct is in flight.
+
+It cannot happen today: `structAbiOf`'s walk sets `ok <- false` on any leaf
+without an inline primitive form, and `podArrOf` separately demands
+`firstRefWord = size/4`. But both are EMERGENT, and a future widening of the
+layout rules would open the hole silently — with the symptom being a stale
+reference while every root, shape and field audit reads clean, which is the
+failure this document spent four sessions on.
+
+So the invariant is now stated where the decision is made: `structAbiOf` refuses
+the by-value ABI for a type with a reference leaf and records a warning saying
+why. And `refstruct-gate` pins the property that actually matters — a struct
+carrying references survives collection, by value, nested, in a mutable global
+and in an array, at 4/8/16 MB, failing if a run did not collect.

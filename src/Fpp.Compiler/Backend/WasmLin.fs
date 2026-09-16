@@ -6870,7 +6870,29 @@ let private structAbiOf (st : St) (tyName : string) : (string * int * LTy * stri
         // `ok` still gates the walk: a field with no inline layout at all
         // cannot be passed in registers, and that is a shape question rather
         // than a size one.
-        if not ok || vecLen acc = 0 then None
+        // NO REFERENCE MAY TAKE THE BY-VALUE ABI. A by-value struct's fields
+        // live in wasm locals and its RESULT is written through a destination
+        // on `$ssp` — a region the collector never scans, and `fpprt_frame_push`
+        // (the mechanism for registering a stack struct's reference slots) is
+        // imported and never called. So a reference in there would be invisible
+        // for as long as the struct is in flight.
+        //
+        // Today that cannot happen: the walk above sets `ok <- false` on any
+        // leaf without an inline primitive form, and `podArrOf` separately
+        // demands `firstRefWord = size/4`. But both are EMERGENT — a future
+        // widening of the layout rules could open the hole silently, and the
+        // symptom would be a stale reference with every root, shape and field
+        // audit reading clean. So state the invariant where the decision is
+        // made, and fall back to the heap path if it is ever violated.
+        let hasRefLeaf =
+            match dictTryFind st.RecPod tyName with
+            | Some (_, size, firstRefWord) -> firstRefWord <> size / 4
+            | None -> false
+        (if hasRefLeaf && ok && vecLen acc > 0 then
+            vecAdd st.Warnings
+                ("by-value ABI refused for '" + tyName + "': it carries a REFERENCE leaf, "
+                 + "and the struct-return region is not scanned by the collector"))
+        if not ok || vecLen acc = 0 || hasRefLeaf then None
         else
             Some (vecToList acc
                   |> List.sortWith (fun (_, a, _, _) (_, b, _, _) -> if a < b then 0 - 1 elif a > b then 1 else 0))
@@ -7577,7 +7599,13 @@ let private isSafepointNode (e : Expr) : bool =
     | EArray _ | EArrayCreate _ | EListLit _ | EPrim _
     // a field/element read of a boxed scalar allocates the box; a match/try can
     // allocate while dispatching (a compare box, a cell). Conservatively a safepoint.
-    | EField _ | EIndex _ | EMatch _ | ETry _ -> true
+    | EField _ | EIndex _ | EMatch _ | ETry _
+    // A LAMBDA ALLOCATES ITS CLOSURE. It was missing from this list, so
+    // `rootActiveGen` did not wrap a closure creation — and any conditionally
+    // rooted generic value live across one kept its pre-collection address.
+    // `ECast` is here for the same reason: a cast to a boxed representation
+    // allocates the box.
+    | ELam _ | ECast _ -> true
     | _ -> false
 
 // Root every active generic (ctx.ActiveGen) across an allocating/calling node — a
@@ -12021,6 +12049,7 @@ and private lowAllocSized (ctx : LowCtx) (tid : int) (size : int) : LExpr =
             :: (if granules = 1 then [ LStore (I8, LGet (wReg mR), 0, LConstW 33) ]
                 else [ LStore (I8, LGet (wReg mR), 0, LConstW 1)
                        LStore (I8, LGet (wReg mR), granules - 1, LConstW 32) ])
+        let meta = if System.Environment.GetEnvironmentVariable "FPP_NOALLOCTBL" = "1" then [] else meta
         LDo ([ LSet (wReg hpR, LLoad (W, LGetGlobal "$ahp", 0))
                LSet (wReg newR, LPrim (AddW, [ LGet (wReg hpR); LConstW rounded ]))
                LIf (LPrim (GtUW, [ LGet (wReg newR); LLoad (W, LGetGlobal "$alim", 0) ]),
@@ -13051,10 +13080,27 @@ and private lowMkCellW (ctx : LowCtx) (witExpr : LExpr) (v : LExpr) : LExpr =
         @ gcPushAt "cellW" (LGet (wReg t))
         @ [ LSet (wReg b, lowAllocSized ctx tidT (HDR + 4)) ]
         @ gcPopInto (LGet (wReg b)) HDR
-    LDo ([ LSet (wReg t, v); LSet (wReg wr, witExpr)
-           LIf (LPrim (EqW, [ LLoad (W, LGet (wReg wr), 8); LConstW 0 ]),
-                rawBuild, refBuild) ],
-         LGet (wReg b))
+    rootGenAround ctx
+        (LDo ([ LSet (wReg t, v); LSet (wReg wr, witExpr)
+                LIf (LPrim (EqW, [ LLoad (W, LGet (wReg wr), 8); LConstW 0 ]),
+                     rawBuild, refBuild) ],
+              LGet (wReg b)))
+
+/// A CELL ALLOCATION IS A SAFEPOINT, and it is one nothing else wraps.
+///
+/// The allocation is synthesised by the BINDING (`let mutable x = e`), so
+/// neither the `ELet` node nor its right-hand side is one of the allocating
+/// forms `isSafepointNode` knows, and `rootActiveGen` never saw it. Every
+/// conditionally-rooted generic value live across it kept its pre-collection
+/// address. `Node<'Key,'Value>` has three `let mutable` fields — three such
+/// allocations in a row — so the first collects and the second is then built
+/// with a stale payload.
+///
+/// Wrapping the ALLOCATION rather than the enclosing `ELet` is the point: a
+/// wrap around the let reloads only after its BODY, and the body is exactly
+/// where the stale register is read.
+and private rootGenAround (ctx : LowCtx) (e : LExpr) : LExpr =
+    if List.isEmpty ctx.ActiveGen then e else rootActiveGen ctx e
 
 and private lowMkCell (ctx : LowCtx) (kind : RefKind) (v : LExpr) : LExpr =
     (if gc && kind = RKGen then witBump "cell" curFnDbg)
@@ -13077,13 +13123,15 @@ and private lowMkCell (ctx : LowCtx) (kind : RefKind) (v : LExpr) : LExpr =
                     eprintfn "RAWCELLSITE %d %s static" matchDbgSite curFnDbg
                     [ LCallVoidS ("$fpchkrawcell", [ LGet (wReg t); LConstW matchDbgSite ]) ]
                 else []
-            LDo ([ LSet (wReg t, v); LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ] @ rawChk, LGet (wReg b))
+            rootGenAround ctx
+                (LDo ([ LSet (wReg t, v); LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ] @ rawChk, LGet (wReg b)))
         else
             // FPP_CELLDBG=1: one tid per (creating fn) so a runtime trace of a
             // mis-kinded cell names its creator via FPP_TIDDUMP
             let key = if System.Environment.GetEnvironmentVariable "FPP_CELLDBG" = "1" then "cell@" + curFnDbg else "cell"
             let tid = gcTid ctx.LSt key (HDR + 4) FK_TAGGED 1
-            LDo (spushCheckedAt "cell" v @ [ LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LCall ("$spop", [])) ], LGet (wReg b))
+            rootGenAround ctx
+                (LDo (spushCheckedAt "cell" v @ [ LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LCall ("$spop", [])) ], LGet (wReg b)))
     else
         LDo ([ LSet (wReg b, LAlloc (LConstW 4)); LStore (W, LGet (wReg b), 0, v) ], LGet (wReg b))
 
@@ -14509,7 +14557,15 @@ and private insertStaleChecks (freshR : unit -> int) (fname : string) (body : LE
                         off > 0 && System.Environment.GetEnvironmentVariable "FPP_STORECHK" = "1" ->
                     let t = { Id = freshR (); RTy = W }
                     matchDbgSite <- matchDbgSite + 1
-                    eprintfn "STORESITE %d %s at#%d" matchDbgSite fname p2
+                    // name the SOURCE register too: the store is the symptom,
+                    // the register that fed it is what has to be traced back
+                    eprintfn "STORESITE %d %s at#%d off=%d src=%s" matchDbgSite fname p2 off
+                        (match v with
+                         | LGet r -> "r" + string r.Id
+                         | LLoad (_, LGet r, o) -> "ld[r" + string r.Id + "+" + string o + "]"
+                         | LCall (fn2, _) -> "call:" + fn2
+                         | LCallIndirect _ -> "callind"
+                         | _ -> "expr")
                     Some [ LSet (t, b)
                            LStore (W, LGet t, off, v)
                            LCallVoidS ("$fpchkfield",
@@ -17046,6 +17102,18 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 st.RootNext <- slot + 1
                 dictSet st.GlobalSlot (key v) slot
                 dictSet gcGlobalSlots (gl v) slot
+            elif gc && System.Environment.GetEnvironmentVariable "FPP_GLOBALWHY" = "1" then
+                // FPP_GLOBALWHY=1: every global that gets NO root slot, and why.
+                // A global holding a pointer without a slot is invisible to the
+                // collector — never traced, never updated — so the exclusions
+                // are worth reading rather than trusting.
+                eprintfn "GLOBALNOSLOT %s ty=%s kind=%s scalar=%b struct=%s"
+                    (gl v)
+                    (match prune rootBody with
+                     | TCon (n, _) -> n | TVar tv -> "tv" + string tv.Id | _ -> "?")
+                    (match refKindOfTy rootBody with RKRef -> "ref" | RKRaw -> "raw" | RKGen -> "gen")
+                    (scalarLTy rootBody).IsSome
+                    (match structTyName st rootBody with Some n -> n | None -> "-")
         | DExtern (v, sch) ->
             dictSet st.Externs v.Name true
             // A REAL C FUNCTION, not a stub. Its arguments and result map to
