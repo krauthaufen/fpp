@@ -332,6 +332,32 @@ void fpprt_chkfield(uint32_t base, uint32_t off, uint32_t v, uint32_t site) {
  *
  * The two want opposite fixes, and nothing printed so far has separated them. */
 void fpprt_chkgenfield(uint32_t base, uint32_t off, uint32_t v, uint32_t site) {
+  /* IS THE HOLDER ITSELF STALE? A slot the collector scans (traced=1) that
+   * nevertheless holds a moved pointer has only two explanations, and they are
+   * opposite: the holder was traced and the collector failed to update it (a
+   * collector bug), or the holder is a STALE COPY nobody traced, whose payload
+   * is simply its old contents (a rooting bug, one level up). Reporting the
+   * payload alone cannot tell them apart — and for a mutable field, whose
+   * holder is a CELL reached through another pointer, that is exactly the
+   * question. */
+  {
+    uintptr_t lim0 = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+    if (base && !(base & 1) && !fpprt_is_meta_(base)
+        && (uintptr_t)base <= lim0 - sizeof(uintptr_t)) {
+      uintptr_t bt = *(uintptr_t *)(uintptr_t)base;
+      if (!(bt & 1) || (bt >> 1) >= fpprt_ntypes_) {
+        if (bt && !(bt & 1) && (uintptr_t)bt <= lim0 - sizeof(uintptr_t)) {
+          uintptr_t b2 = *(uintptr_t *)bt;
+          if ((b2 & 1) && (b2 >> 1) < fpprt_ntypes_) {
+            fprintf(stderr,
+                    "CHKHOLDER site=%u holder=0x%08x is ITSELF FORWARDED to 0x%08x\n",
+                    site, base, (unsigned)bt);
+            return;
+          }
+        }
+      }
+    }
+  }
   if (!v || (v & 1) || v < (1u << 20)) return;
   if (fpprt_is_meta_(v)) return;
   uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;

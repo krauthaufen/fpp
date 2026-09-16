@@ -14367,7 +14367,19 @@ and private insertStaleChecks (freshR : unit -> int) (fname : string) (body : LE
         // candidate reference — which is how a hash code stayed the
         // whole-program run's first "finding" twice over
         | LSet (r, LGet q) -> add reads q.Id pos; vecAdd copies (r.Id, q.Id); add writes r.Id pos
-        | LSet (r, v) -> rdE v; add writes r.Id pos
+        | LSet (r, v) ->
+            // THE RESULT of an arithmetic op is a number too, not just its
+            // operands. `(data <<< 1) ||| uint32 k` marks `data`, but the
+            // register holding the RESULT was still a candidate reference —
+            // and a hash-derived word large enough to land on a forwarded
+            // object was the whole-program run's first "finding", twice.
+            // AddW/SubW/AndW are excluded on purpose: those ARE pointer
+            // arithmetic here (field offsets, block-metadata masking).
+            (match v with
+             | LPrim ((MulW | DivSW | DivUW | RemSW | RemUW | ShlW | ShrSW | ShrUW
+                      | XorW | OrW), _) -> dictSet arith r.Id true
+             | _ -> ())
+            rdE v; add writes r.Id pos
         | LSetMany (rs, v) -> rdE v; List.iter (fun (r : LReg) -> add writes r.Id pos) rs
         | LSetGlobal (_, v) | LEval v | LBreakIf (_, v) | LReturn v | LThrow v -> rdE v
         | LStore (_, a, _, v) -> rdE a; rdE v
@@ -14409,9 +14421,23 @@ and private insertStaleChecks (freshR : unit -> int) (fname : string) (body : LE
             eprintfn "STALESITE %d %s r%d after#%d" matchDbgSite fname rid stmtIx
             LCallVoidS ("$fpchkval", [ LGet { Id = rid; RTy = W }; LConstW matchDbgSite ]))
     let note (r : LReg) = if r.RTy = W then vecAdd seen r.Id
+    // PASS TWO MUST WALK EXACTLY WHAT PASS ONE WALKED. It used to recurse only
+    // into `LDo`, while `rdE` recurses into every operand — so an `LDo` nested
+    // inside a call argument advanced `pos` in pass one and not `p2` in pass
+    // two, and the two numberings drifted apart. Everything downstream of the
+    // drift compares positions from different scales, which reports live-stale
+    // for registers that are written and read with nothing in between. That was
+    // the whole-program run's first "finding", twice.
     let rec goE (e : LExpr) : LExpr =
         match e with
         | LDo (ss, t) -> LDo (goS ss, goE t)
+        | LLoad (ty, a, o) -> LLoad (ty, goE a, o)
+        | LPrim (op, xs) -> LPrim (op, List.map goE xs)
+        | LCall (f2, xs) -> LCall (f2, List.map goE xs)
+        | LTailCall (f2, xs) -> LTailCall (f2, List.map goE xs)
+        | LAlloc a -> LAlloc (goE a)
+        | LCallIndirect (t, a, xs) -> LCallIndirect (t, goE a, List.map goE xs)
+        | LCallIdx (i, a, xs) -> LCallIdx (i, goE a, List.map goE xs)
         | _ -> e
     and goS (ss : LStmt list) : LStmt list =
         ss |> List.collect (fun st ->
@@ -14419,13 +14445,21 @@ and private insertStaleChecks (freshR : unit -> int) (fname : string) (body : LE
             let sp = hasSafepointS st
             let st2 =
                 match st with
+                // mirrors rdS exactly, operand for operand
                 | LSet (r, v) -> LSet (r, goE v)
                 | LSetMany (rs, v) -> LSetMany (rs, goE v)
+                | LSetGlobal (g, v) -> LSetGlobal (g, goE v)
                 | LEval v -> LEval (goE v)
+                | LBreakIf (l, v) -> LBreakIf (l, goE v)
                 | LReturn v -> LReturn (goE v)
-                | LIf (c, a, b) -> LIf (c, goS a, goS b)
-                | LWhile (c, b) -> LWhile (c, goS b)
+                | LThrow v -> LThrow (goE v)
+                | LStore (ty, a, o, v) -> LStore (ty, goE a, o, goE v)
+                | LMemFill (d, v, nn) -> LMemFill (goE d, goE v, goE nn)
+                | LCallVoidS (f2, xs) -> LCallVoidS (f2, List.map goE xs)
+                | LIf (c, a, b) -> LIf (goE c, goS a, goS b)
+                | LWhile (c, b) -> LWhile (goE c, goS b)
                 | LBlock (l, b) -> LBlock (l, goS b)
+                | LTryStmt (v, r1, r2, hs) -> LTryStmt (goE v, r1, r2, goS hs)
                 | other -> other
             // the checks go AFTER the statement and BEFORE this statement's own
             // target joins the set: a register just filled by the call cannot

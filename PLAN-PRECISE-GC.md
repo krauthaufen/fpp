@@ -1378,3 +1378,44 @@ that land on a forwarded object by coincidence), and one that is not:
 A slot the collector DOES scan, holding a moved pointer, means the cell object
 itself was not traced: a stale pointer to the CELL, one level above where every
 audit has been looking.
+
+### 80 MB: what is established, and where the tooling still lies
+
+The cell probe now reports the HOLDER as well as the payload, and that splits
+the two explanations a `traced=1` stale slot has:
+
+* `CHKHOLDER` — the cell object itself forwarded (a stale pointer to the cell);
+* silence — the cell is intact and simply was never copied.
+
+It is silent. So the cells read stale are **dead fromspace objects that the
+collector never traced**, reached through a pointer it never saw: the whole
+subtree below them is intact-but-dead, which is why nothing in it ever reports
+"forwarded". The readers are `Key_201675$$ref$Index` and
+`Value_201773$$ref$Index` — MapExt's node accessors.
+
+Two further analysis defects were fixed along the way, both of which had been
+producing the whole-program run's "first finding":
+
+* **the two liveness passes walked different trees.** Pass one (`rdE`) recurses
+  into every operand; pass two (`goE`) recursed only into `LDo`. An `LDo`
+  nested in a call argument advanced one counter and not the other, so the
+  positions drifted and everything downstream compared numbers from different
+  scales. Pass two now mirrors pass one operand for operand.
+* **only arithmetic OPERANDS were marked as numbers, not RESULTS.**
+  `(data <<< 1) ||| uint32 k` marked `data`; the register holding the result
+  stayed a candidate reference, and a hash-derived word large enough to land on
+  a forwarded object was reported twice as the earliest finding.
+  Mul/Div/Rem/Shl/Shr/Xor/Or results are now numbers too — Add/Sub/And are NOT,
+  because those are genuine pointer arithmetic here (field offsets, block
+  metadata masking).
+
+Even so the whole-program register check still reports allocation results as
+live-stale (`$f54208772` r10 is the object its own `$fpalloc` just returned),
+so its position bookkeeping is still not sound enough to name an origin. That
+is the next thing to fix before it can be trusted — not another probe.
+
+What IS solid for 80 MB: it is a single point (76/78/82/84/88 pass), the
+failure is a stale edge into tospace reported through `visit_external_object`,
+the subtree it reaches was never copied, and it is NOT the shadow-stack
+imbalance, the loop hoist, the allocation path, a wrong witness, an untraced
+slot, or heap resizing — each ruled out by measurement above.
