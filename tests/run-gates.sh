@@ -78,6 +78,7 @@ gates+=("pkg-gate|$here/tooling/pkg-gate.sh")
 [ -x "$here/tooling/gc/cleanup-gate.sh" ] && gates+=("cleanup-gate|$here/tooling/gc/cleanup-gate.sh")
 [ -x "$here/tooling/gc/weak-gate.sh" ] && gates+=("weak-gate|$here/tooling/gc/weak-gate.sh")
 [ -x "$here/tooling/gc/noalloc-gate.sh" ] && gates+=("noalloc-gate|$here/tooling/gc/noalloc-gate.sh")
+[ -x "$here/tooling/gc/refstruct-gate.sh" ] && gates+=("refstruct-gate|$here/tooling/gc/refstruct-gate.sh")
 gates+=("conformance|$here/conformance/run.sh")
 # the benchmarks as a regression check: answers, bounds-check counts, and
 # times under a loose ceiling. --full only — it runs every benchmark three

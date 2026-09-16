@@ -403,3 +403,56 @@ uint32_t fpprt_tid_scans(uint32_t tid, uint32_t off) {
     return 0;
   }
 }
+
+/* FPPRT_HEAPAUDIT=1: after the world restarts, walk EVERY live object in
+ * tospace and check every slot the collector claims to trace. A slot still
+ * naming the region just evacuated is an edge the collector MISSED — the one
+ * question that separates "the collector lost it" from "the mutator wrote it
+ * afterwards", and the only way to ask it is to walk the heap.
+ *
+ * It reports its COVERAGE, not just its findings: a silent auditor that walked
+ * nothing looks exactly like a clean heap, and this hunt was misled twice by a
+ * check that could not fire. */
+/* opaque here on purpose: this file has no business including the collector's
+ * headers, and the two symbols are only ever passed straight through */
+extern void gc_dbg_tospace(void *heap, uintptr_t *base, uintptr_t *hp,
+                           uintptr_t *fbase, uintptr_t *fsize)
+    __attribute__((weak));
+extern void *gc_mutator_heap(void *mutator);
+extern void *fpprt_mutator_(void);
+extern size_t fpprt_object_size_pub_(uintptr_t tag, void *obj);
+
+void fpprt_heap_audit_hook(void) {
+  static int on = -1;
+  if (on < 0) { const char *s = getenv("FPPRT_HEAPAUDIT"); on = (s && *s == '1'); }
+  if (!on || !gc_dbg_tospace) return;
+  uintptr_t base = 0, hp = 0, fbase = 0, fsize = 0;
+  gc_dbg_tospace(gc_mutator_heap(fpprt_mutator_()), &base, &hp, &fbase, &fsize);
+  size_t bad = 0, objs = 0;
+  uintptr_t p = base;
+  while (p + sizeof(uintptr_t) <= hp) {
+    uintptr_t tag = *(uintptr_t *)p;
+    if (!(tag & 1) || (tag >> 1) >= fpprt_ntypes_) break;   /* lost the walk */
+    size_t sz = fpprt_object_size_pub_(tag, (void *)p);
+    if (!sz) break;
+    objs++;
+    uint32_t nw = (uint32_t)(sz / sizeof(uintptr_t));
+    for (uint32_t w = 1; w < nw; w++) {
+      uint32_t off = w * (uint32_t)sizeof(uintptr_t);
+      if (!fpprt_slot_is_ref((uint32_t)p, off)) continue;
+      uintptr_t v = *(uintptr_t *)(p + off);
+      if (!v || (v & 1)) continue;
+      if (v - fbase < fsize) {           /* still names the evacuated region */
+        if (bad < 8)
+          fprintf(stderr,
+                  "HEAPAUDIT MISSED holder=0x%08x tid=%zu off=%u val=0x%08x\n",
+                  (unsigned)p, (size_t)(tag >> 1), (unsigned)off, (unsigned)v);
+        bad++;
+      }
+    }
+    p += (sz + 7) & ~(uintptr_t)7;
+  }
+  fprintf(stderr, "HEAPAUDIT objs=%zu bad=%zu walked=%u of %u bytes\n",
+          objs, bad, (unsigned)(p - base), (unsigned)(hp - base));
+  fflush(stderr);
+}

@@ -126,64 +126,11 @@ static void postroot_scan_(void) {
 #endif
 
 #ifdef __wasm__
-/* FPPRT_HEAPAUDIT=1: after the world restarts, walk EVERY live object in
- * tospace and check every slot the collector claims to trace. A slot still
- * naming the region just evacuated is an edge the collector MISSED — which is
- * the one question that separates "the collector lost it" from "the mutator
- * wrote it afterwards", and the only way to ask it is to walk the heap.
- *
- * Steps object by object using the embedder's own size function, which is
- * exactly what the collector's scan loop does. */
-extern void gc_dbg_tospace(struct gc_heap *heap, uintptr_t *base, uintptr_t *hp,
-                           uintptr_t *fbase, uintptr_t *fsize)
-    __attribute__((weak));
-/* lives in fpprt-wasm-shim.c: asks the collector's own scan map whether a
- * byte offset of an object is an edge */
-extern int fpprt_slot_is_ref(uint32_t obj, uint32_t byteoff);
-
-static int heapaudit_(void) {
-  static int v = -1;
-  if (v < 0) { const char *s = getenv("FPPRT_HEAPAUDIT"); v = (s && *s == '1'); }
-  return v;
-}
-
-static void heap_audit_(void) {
-  if (!gc_dbg_tospace) return;
-  uintptr_t base = 0, hp = 0, fbase = 0, fsize = 0;
-  gc_dbg_tospace(gc_mutator_heap(mut_), &base, &hp, &fbase, &fsize);
-  size_t bad = 0, objs = 0;
-  uintptr_t p = base;
-  while (p + sizeof(uintptr_t) <= hp) {
-    uintptr_t tag = *(uintptr_t *)p;
-    if (!(tag & 1) || (tag >> 1) >= fpprt_ntypes_) break;   /* lost the walk */
-    struct fpprt_type_intern *t = &fpprt_types_[tag >> 1];
-    size_t sz = fpprt_object_size_(tag, (void *)p);
-    if (!sz) break;
-    objs++;
-    uint32_t nw = (uint32_t)(sz / sizeof(uintptr_t));
-    for (uint32_t w = 1; w < nw; w++) {
-      uint32_t off = w * (uint32_t)sizeof(uintptr_t);
-      if (!fpprt_slot_is_ref((uint32_t)p, off)) continue;
-      uintptr_t v = *(uintptr_t *)(p + off);
-      if (!v || (v & 1)) continue;
-      if (v - fbase < fsize) {           /* still names the evacuated region */
-        if (bad < 8)
-          fprintf(stderr,
-                  "HEAPAUDIT MISSED holder=0x%08x tid=%zu <%s> off=%u val=0x%08x\n",
-                  (unsigned)p, (size_t)(tag >> 1), t->name ? t->name : "?",
-                  (unsigned)off, (unsigned)v);
-        bad++;
-      }
-    }
-    p += (sz + 7) & ~(uintptr_t)7;
-  }
-  /* ALWAYS report the coverage. A silent auditor that walked nothing looks
-     exactly like a clean heap, and this hunt has already been misled twice by
-     a check that could not fire. */
-  fprintf(stderr, "HEAPAUDIT objs=%zu bad=%zu walked=%u of %u bytes\n",
-          objs, bad, (unsigned)(p - base), (unsigned)(hp - base));
-  fflush(stderr);
-}
+/* The post-collection heap audit lives in fpprt-wasm-shim.c, which is the only
+ * translation unit that has `fpprt_slot_is_ref` — fpprt.c is also linked into
+ * the native and threads builds, where referencing it does not link. Weak, so
+ * those builds simply have no auditor. */
+extern void fpprt_heap_audit_hook(void) __attribute__((weak));
 #endif
 
 static void idh_on_restarting_mutators_(void *data) {
@@ -192,7 +139,7 @@ static void idh_on_restarting_mutators_(void *data) {
   watch_scan_();
 #ifdef __wasm__
   if (postroot_()) postroot_scan_();
-  if (heapaudit_()) heap_audit_();
+  if (fpprt_heap_audit_hook) fpprt_heap_audit_hook();
 #endif
 }
 
@@ -590,6 +537,13 @@ uint32_t fpprt_drain1(uint32_t kind) {
     deadq_[kind].drained = deadq_[kind].n = 0;
   pthread_mutex_unlock(&watch_lock_);
   return tag;
+}
+
+/* the shim's post-collection auditor needs the mutator (for the heap) and the
+ * embedder's size function; neither is otherwise visible outside this file */
+struct gc_mutator *fpprt_mutator_(void) { return mut_; }
+size_t fpprt_object_size_pub_(uintptr_t tag, void *obj) {
+  return fpprt_object_size_(tag, obj);
 }
 
 /* ---- static roots ------------------------------------------------------ */

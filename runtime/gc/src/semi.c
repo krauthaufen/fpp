@@ -804,6 +804,18 @@ void* gc_reactivate_for_call(struct gc_mutator *mut,
  * a collection and now), or in the large-object space. A raw scalar like 100
  * is neither, which is the whole point.
  */
+/* DEBUG: the CURRENT allocation region, so a post-collection auditor can walk
+ * the live heap object by object. Nothing else exposes tospace's extent, and
+ * "did the collector miss an edge" cannot be answered without walking it. */
+void gc_dbg_tospace(struct gc_heap *heap, uintptr_t *base, uintptr_t *hp,
+                    uintptr_t *fbase, uintptr_t *fsize) {
+  struct semi_space *space = heap_semi_space(heap);
+  *base = space->to_space.base;
+  *hp = space->hp;
+  *fbase = space->from_space.base;
+  *fsize = space->from_space.active_size;
+}
+
 int gc_dbg_live(struct gc_heap *heap, struct gc_ref ref) {
   uintptr_t addr = gc_ref_value(ref);
   if (!addr || (addr & 1)) return 1;
