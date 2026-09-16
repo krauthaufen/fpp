@@ -480,6 +480,8 @@ let mutable private curFnDbg = "?"
 /// FPP_MATCHDBG site counter: each match fallthrough gets an id the runtime
 /// prints, so a trap names the match rather than an address.
 let mutable private matchDbgSite = 0
+/// FPP_ALLOCSP site counter — see lowAllocSized
+let mutable private allocSpSite = 0
 let private matchDbgOwner = dictNew<int, string> ()
 /// The type arguments of the STAMPED CLONE currently being emitted, read off
 /// its mangled name ("HashLeaf$string$int" -> ["string"; "int"]; a stamped
@@ -11917,7 +11919,25 @@ and private lowPodBuild (ctx : LowCtx) (name : string) (items : (int * LTy * LTy
 /// words that fail the limit test for every size, and each allocation takes the
 /// ordinary call — see fpprt_inline_hp_addr.
 and private lowAllocSized (ctx : LowCtx) (tid : int) (size : int) : LExpr =
-    let slow = LCall ("$fpalloc", [ LConstW tid ])
+    // FPP_ALLOCSP=1: does the ALLOCATION change `$sp`? The body-level balance
+    // check fires on bodies that read perfectly balanced, and only three things
+    // can explain that — something outside the body moves `$sp`, the allocation
+    // re-enters mutator code, or the check is wrong. This brackets the one call
+    // in between, which separates the first two from the third.
+    let slow0 = LCall ("$fpalloc", [ LConstW tid ])
+    let slow =
+        if not (gc && System.Environment.GetEnvironmentVariable "FPP_ALLOCSP" = "1") then slow0
+        else
+            let sv = freshTmp ctx
+            let rr = freshTmp ctx
+            allocSpSite <- allocSpSite + 1
+            let site = allocSpSite
+            LDo ([ LSet (wReg sv, LGetGlobal "$sp")
+                   LSet (wReg rr, slow0)
+                   LIf (LPrim (NeW, [ LGetGlobal "$sp"; LGet (wReg sv) ]),
+                        [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LConstW (9000000 + site) ]) ])
+                          LTrap ], []) ],
+                 LGet (wReg rr))
     if not gc || size <= 0 || size > 8192 then slow
     else
         let granules = (size + 15) / 16
@@ -13848,6 +13868,10 @@ and private hasSafepointE (e : LExpr) : bool =
 and private isDbgProbe (f : string) : bool =
     f = "$fpchkval" || f = "$fpdbgval" || f = "$fpdbgwit" || f = "$fpchkfield"
     || f = "$fpchkgenfield" || f = "$fpchkrawcell"
+    // NOT $eprints: it is reachable from ordinary user code, and exempting it
+    // would let `stripLeafRoots` treat a printing body as a leaf. Tried, to see
+    // whether the balance check was perturbing itself; it changed nothing, and
+    // the risk is not worth a debug nicety.
 
 and private hasSafepointS (st : LStmt) : bool =
     match st with

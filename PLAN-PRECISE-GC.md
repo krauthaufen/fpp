@@ -1295,3 +1295,26 @@ in which case its earlier firing proves nothing and this lead evaporates.
 
 Settling that is one experiment, not a search: save `$sp` immediately either
 side of the `$fpalloc` call alone and compare.
+
+### The experiment, and what it settles
+
+`FPP_ALLOCSP=1` brackets the `$fpalloc` call alone, saving `$sp` either side.
+Across the whole suite it never fires, and the run reaches the SAME original
+failure (`$blam4850`'s `ElementOperation` match). So:
+
+* **the allocation never moves `$sp`** — the collector does not re-enter mutator
+  code on the allocation path, and `$gcdrain` really is reachable only from
+  `GC.Collect`;
+* **the main failure is not a shadow-stack imbalance** — it reproduces
+  unchanged with the bracket in place.
+
+That leaves the balance check firing on a body that reads balanced, with the
+one call in it exonerated. It is NOT self-perturbation either: exempting
+`$eprints` from the safepoint predicate (so a printing body can still be a leaf)
+changes nothing, and that exemption was reverted — `$eprints` is reachable from
+ordinary user code, and letting `stripLeafRoots` treat a printing body as a leaf
+is not worth a debug nicety.
+
+So the balance lead is UNRESOLVED and parked, not disproved: either the check
+has a flaw none of the above exposes, or `$sp` moves by a route not yet
+considered. It is a side quest — the failure under investigation is not it.
