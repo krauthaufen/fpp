@@ -567,7 +567,9 @@ let private importFpprt (m : Mod) : unit =
     // FPP_ARGCHK=1: every lifted lambda checks its argument at entry, quietly
     // unless the pointer is already stale
     if not (isNull (System.Environment.GetEnvironmentVariable "FPP_ARGCHK"))
-       || not (isNull (System.Environment.GetEnvironmentVariable "FPP_FNCHK")) then
+       || not (isNull (System.Environment.GetEnvironmentVariable "FPP_FNCHK"))
+       || not (isNull (System.Environment.GetEnvironmentVariable "FPP_STALECHK"))
+       || not (isNull (System.Environment.GetEnvironmentVariable "FPP_APPCHK")) then
         importFn m "fpprt" "fpprt_chkval" "$fpchkval" [ "i32"; "i32" ] []
     importFn m "fpprt" "fpprt_alloc_array" "$fpallocn" [ "i32"; "i32" ] [ "i32" ]
     importFn m "fpprt" "fpprt_register_type_s" "$fpreg" [ "i32"; "i32"; "i32"; "i32"; "i32"; "i32" ] []
@@ -13133,12 +13135,27 @@ and private lowApply (ctx : LowCtx) (cloE : LExpr) (args : Expr list) : LExpr =
             | Some aR, Some (wR, _) ->
                 LDo ([ LIf (slotGenRaw wR, [], [ LSet (wReg r, LLoad (W, LGet (wReg aR), 0)) ]) ], LGet (wReg r))
             | _ -> LGet (wReg r)
+        // FPP_APPCHK=<dbgName>: check each argument AT THE INSTANT the call
+        // consumes it. Everything else checks registers; this value is loaded
+        // straight from its root slot onto the operand stack and handed to the
+        // callee, so no register-level probe can ever see it — and that is
+        // exactly the gap a stale argument would hide in.
+        let appChk = System.Environment.GetEnvironmentVariable "FPP_APPCHK" = curFnDbg
         let rec chain (clo : LExpr) (rem : (Expr * int * int option * (int * LExpr) option) list) : LExpr =
             match rem with
             | [] -> clo
             | (_, r, addrOpt, witOpt) :: rest ->
                 let t = freshTmp ctx
-                chain (LDo ([ LSet (wReg t, clo) ], LCallIndirect ([ W ], LGet (wReg t), [ argVal (r, addrOpt, witOpt) ]))) rest
+                let av =
+                    if not appChk then argVal (r, addrOpt, witOpt)
+                    else
+                        let a = freshTmp ctx
+                        matchDbgSite <- matchDbgSite + 1
+                        eprintfn "APPCHKSITE %d = %s" matchDbgSite curFnDbg
+                        LDo ([ LSet (wReg a, argVal (r, addrOpt, witOpt))
+                               LCallVoidS ("$fpchkval", [ LGet (wReg a); LConstW matchDbgSite ]) ],
+                             LGet (wReg a))
+                chain (LDo ([ LSet (wReg t, clo) ], LCallIndirect ([ W ], LGet (wReg t), [ av ]))) rest
         let res = freshTmp ctx
         LDo (setupClo @ setupArgs
              @ [ LSet (wReg res, chain (LLoad (W, LGet (wReg cloA), 0)) infos) ]
@@ -13659,8 +13676,18 @@ and private hasSafepointE (e : LExpr) : bool =
     | LDo (ss, t) -> hasSafepointE t || ss |> List.exists hasSafepointS
     | _ -> false
 
+/// The DEBUG probes are not safepoints. They call into the runtime but they
+/// never allocate in the collected heap, and counting them as safepoints made
+/// every probe CHANGE THE PROGRAM IT MEASURES: a leaf body that gained one
+/// check stopped being a leaf, `stripLeafRoots` no longer fired, the extra
+/// roots came back — and the failure being measured moved or vanished. Several
+/// rounds of this hunt were spent on readings taken that way.
+and private isDbgProbe (f : string) : bool =
+    f = "$fpchkval" || f = "$fpdbgval" || f = "$fpdbgwit"
+
 and private hasSafepointS (st : LStmt) : bool =
     match st with
+    | LCallVoidS (f, _) when isDbgProbe f -> false
     | LCallVoidS _ -> true
     | LSet (_, v) | LSetGlobal (_, v) | LEval v | LBreakIf (_, v) | LReturn v | LThrow v | LSetMany (_, v) -> hasSafepointE v
     | LStore (_, a, _, v) -> hasSafepointE a || hasSafepointE v
@@ -13999,6 +14026,183 @@ and private stripLeafRoots (body : LExpr) : LExpr =
                     | LBlock (l, b) -> [ LBlock (l, goS b) ]
                     | other -> [ other ])
             goE body
+
+/// FPP_STALECHK=<dbgName>: the check no runtime probe could make.
+///
+/// Everything the collector can see has been audited clean — every root, every
+/// shape, every witness — and a forwarded pointer still arrives. What is left
+/// is a reference sitting in a WASM LOCAL across a safepoint: the collector
+/// never sees it, so it is never updated, and nothing notices until the value
+/// is used somewhere else entirely.
+///
+/// This makes it visible. After every statement in the body that can reach a
+/// safepoint, every word register assigned so far is handed to `fpprt_chkval`,
+/// which is SILENT unless the word is a plausible heap pointer whose target is
+/// not a live object. The first report names the function and the statement
+/// after which the register went stale — which is the definition of the bug.
+///
+/// Runs AFTER `stripLeafRoots`, deliberately: inserting calls earlier makes a
+/// leaf body non-leaf, which puts back the very roots the run is meant to test
+/// and turns the failure into a pass. That is not a hypothetical — it happened,
+/// and it read as "the bug went away".
+and private staleChkWanted (fname : string) : bool =
+    match System.Environment.GetEnvironmentVariable "FPP_STALECHK" with
+    | null -> false
+    // "*" instruments EVERY function. The origin of a stale reference need not
+    // be on the backtrace at all — the value can be created stale, stored, and
+    // only used much later — so "every frame I could see" is not a search, it
+    // is a guess about where to look.
+    | "*" -> true
+    | v -> v.Split ',' |> Array.exists (fun n -> n = fname)
+
+and private insertStaleChecks (fname : string) (body : LExpr) : LExpr =
+    // A REGISTER IS ONLY INTERESTING IF IT IS READ AGAIN BEFORE IT IS REWRITTEN.
+    //
+    // Two rounds of this check produced confident, wrong answers because it
+    // lacked exactly that:
+    //
+    //  * with no liveness at all, every DEAD register holding a forwarded
+    //    pointer reported — the closure temp of every closure built before a
+    //    call — and the "first finding" named an innocent construction;
+    //  * with last-read liveness but no re-definition, a register RELOADED
+    //    from its root slot at the top of each match arm reported, because the
+    //    reload was invisible to the analysis. That is the shape of every
+    //    correctly-rooted value in this backend, so it flagged the rooting
+    //    machinery working.
+    //
+    // So: record every READ position and every WRITE position per register, in
+    // one traversal order, and at a check point `p` include `r` only when the
+    // next read after `p` comes before the next write. That is the real
+    // question — is this value still needed, as it is, after the collection
+    // that just happened.
+    let reads = dictNew<int, Vec<int>> ()
+    let writes = dictNew<int, Vec<int>> ()
+    let add (d : Dict<int, Vec<int>>) (rid : int) (p : int) =
+        match dictTryFind d rid with
+        | Some v -> vecAdd v p
+        | None -> let v = vecNew<int> () in vecAdd v p; dictSet d rid v
+    // A REGISTER USED AS A NUMBER IS NOT A REFERENCE. `hash % store.Length`
+    // produces a large even word that can land on a forwarded object by pure
+    // arithmetic coincidence — and the whole-program run's FIRST finding was
+    // exactly that: a hash code in a hash-table Add, reported as a stale
+    // pointer six times in a row. Anything that is multiplied, divided,
+    // remaindered, shifted or xored is a number; pointers only ever get
+    // add/sub (field offsets) and comparisons.
+    let arith = dictNew<int, bool> ()
+    let copies = vecNew<int * int> ()
+    let markArith (xs : LExpr list) =
+        for x in xs do (match x with LGet r -> dictSet arith r.Id true | _ -> ())
+    let mutable pos = 0
+    let rec rdE (e : LExpr) : unit =
+        match e with
+        | LGet r -> add reads r.Id pos
+        | LLoad (_, a, _) -> rdE a
+        | LPrim (op, xs) ->
+            (match op with
+             | MulW | DivSW | DivUW | RemSW | RemUW | ShlW | ShrSW | ShrUW | XorW -> markArith xs
+             | _ -> ())
+            List.iter rdE xs
+        | LCall (_, xs) | LTailCall (_, xs) -> List.iter rdE xs
+        | LAlloc a -> rdE a
+        | LCallIndirect (_, a, xs) | LCallIdx (_, a, xs) -> rdE a; List.iter rdE xs
+        | LDo (ss, t) -> List.iter rdS ss; rdE t
+        | _ -> ()
+    and rdS (st : LStmt) : unit =
+        pos <- pos + 1
+        match st with
+        // a COPY ties the two registers' nature together: the arithmetic that
+        // proves a value is a number is often done on a copy of it (`s22 = g5`
+        // then `g22 % len`), and without this the original still looked like a
+        // candidate reference — which is how a hash code stayed the
+        // whole-program run's first "finding" twice over
+        | LSet (r, LGet q) -> add reads q.Id pos; vecAdd copies (r.Id, q.Id); add writes r.Id pos
+        | LSet (r, v) -> rdE v; add writes r.Id pos
+        | LSetMany (rs, v) -> rdE v; List.iter (fun (r : LReg) -> add writes r.Id pos) rs
+        | LSetGlobal (_, v) | LEval v | LBreakIf (_, v) | LReturn v | LThrow v -> rdE v
+        | LStore (_, a, _, v) -> rdE a; rdE v
+        | LMemFill (d, v, n) -> rdE d; rdE v; rdE n
+        | LCallVoidS (_, xs) -> List.iter rdE xs
+        | LIf (c, a, b) -> rdE c; List.iter rdS a; List.iter rdS b
+        | LWhile (c, b) -> rdE c; List.iter rdS b
+        | LBlock (_, b) -> List.iter rdS b
+        | LTryStmt (v, _, _, hs) -> rdE v; List.iter rdS hs
+        | _ -> ()
+    rdE body
+    // propagate `arith` across copies, both directions, to a fixpoint
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for (a, b) in vecToList copies do
+            let ia = (dictTryFind arith a).IsSome
+            let ib = (dictTryFind arith b).IsSome
+            if ia && not ib then (dictSet arith b true; changed <- true)
+            elif ib && not ia then (dictSet arith a true; changed <- true)
+    let nextAfter (d : Dict<int, Vec<int>>) (rid : int) (p : int) : int option =
+        match dictTryFind d rid with
+        | None -> None
+        | Some v -> vecToList v |> List.filter (fun q -> q > p) |> (fun l -> if List.isEmpty l then None else Some (List.min l))
+    let liveStale (rid : int) (p : int) : bool =
+        if (dictTryFind arith rid).IsSome then false else
+        match nextAfter reads rid p with
+        | None -> false
+        | Some rq -> (match nextAfter writes rid p with Some wq -> rq < wq | None -> true)
+    let seen = vecNew<int> ()
+    let mutable p2 = 0
+    let mutable stmtIx = 0
+    let checksFor () =
+        stmtIx <- stmtIx + 1
+        vecToList seen
+        |> List.filter (fun rid -> liveStale rid p2)
+        |> List.map (fun rid ->
+            matchDbgSite <- matchDbgSite + 1
+            eprintfn "STALESITE %d %s r%d after#%d" matchDbgSite fname rid stmtIx
+            LCallVoidS ("$fpchkval", [ LGet { Id = rid; RTy = W }; LConstW matchDbgSite ]))
+    let note (r : LReg) = if r.RTy = W then vecAdd seen r.Id
+    let rec goE (e : LExpr) : LExpr =
+        match e with
+        | LDo (ss, t) -> LDo (goS ss, goE t)
+        | _ -> e
+    and goS (ss : LStmt list) : LStmt list =
+        ss |> List.collect (fun st ->
+            p2 <- p2 + 1
+            let sp = hasSafepointS st
+            let st2 =
+                match st with
+                | LSet (r, v) -> LSet (r, goE v)
+                | LSetMany (rs, v) -> LSetMany (rs, goE v)
+                | LEval v -> LEval (goE v)
+                | LReturn v -> LReturn (goE v)
+                | LIf (c, a, b) -> LIf (c, goS a, goS b)
+                | LWhile (c, b) -> LWhile (c, goS b)
+                | LBlock (l, b) -> LBlock (l, goS b)
+                | other -> other
+            // the checks go AFTER the statement and BEFORE this statement's own
+            // target joins the set: a register just filled by the call cannot
+            // be stale yet, and checking it would only add noise
+            let post = if sp then checksFor () else []
+            // FPP_LOADCHK=1: check a LOAD's result IMMEDIATELY. A field or root
+            // slot that hands back a forwarded pointer is wrong the instant it
+            // is read, with no liveness question to get wrong — and it is the
+            // only way to see a value that goes straight from a load into a
+            // call without ever sitting in a register across a safepoint.
+            let loadChk =
+                match st with
+                | LSet (r, LLoad (W, _, _)) when
+                        r.RTy = W
+                        && System.Environment.GetEnvironmentVariable "FPP_LOADCHK" = "1"
+                        && (dictTryFind arith r.Id).IsNone ->
+                    matchDbgSite <- matchDbgSite + 1
+                    eprintfn "LOADSITE %d %s r%d at#%d" matchDbgSite fname r.Id p2
+                    [ LCallVoidS ("$fpchkval", [ LGet r; LConstW matchDbgSite ]) ]
+                | _ -> []
+            (match st with
+             | LSet (r, _) -> note r
+             | LSetMany (rs, _) -> List.iter note rs
+             | _ -> ())
+            (st2 :: loadChk) @ post)
+    let r = goE body
+    eprintfn "STALEFN %s last site %d" fname matchDbgSite
+    r
 
 and private emitLowS (f : Fn) (s : LStmt) : unit =
     match s with
@@ -14559,6 +14763,10 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
             mapE (fun x -> match x with LDo (ss, t) -> LDo (strengthStmts ctx ss, t) | o -> o) bodyLow
         else bodyLow
     let bodyLow = if gc then stripLeafRoots bodyLow else bodyLow
+    // FPP_STALECHK: after the strip, never before — see insertStaleChecks
+    let bodyLow =
+        if gc && staleChkWanted curFnDbg then insertStaleChecks curFnDbg bodyLow
+        else bodyLow
     // TEMP DEBUG: validate the freshly-lowered tree — every register it
     // names must be below ctx.NReg. Corrupt-at-build vs corrupt-at-walk.
     let mutable maxReg = -1
@@ -14900,6 +15108,10 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     let bodyLow = if List.isEmpty witLoads then bodyLow else LDo (witLoads, bodyLow)
     let bodyLow = if List.isEmpty argChk then bodyLow else LDo (argChk, bodyLow)
     let bodyLow = if gc then stripLeafRoots bodyLow else bodyLow
+    // FPP_STALECHK: after the strip, never before — see insertStaleChecks
+    let bodyLow =
+        if gc && staleChkWanted curFnDbg then insertStaleChecks curFnDbg bodyLow
+        else bodyLow
     // the same view emitFuncLow offers, for a LIFTED lambda: FPP_TREE_DUMP=<lam>
     if System.Environment.GetEnvironmentVariable "FPP_TREE_DUMP" = lamName then
         eprintfn "TREE %s %s" lamName (dumpLowE bodyLow)

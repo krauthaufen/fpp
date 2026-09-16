@@ -50,6 +50,24 @@ static inline int fpprt_rootcheck_(void) {
 #endif
 }
 
+/* FPPRT_UNTRACED=1: audit the slots the collector is told to SKIP — an
+ * FK_STRUCT word that is not on the refoffs map, an FK_TAGGED word in the raw
+ * metadata prefix. A live pointer there is invisible to the collector, so it is
+ * never updated and nothing else can notice.
+ *
+ * Its OWN flag, not a third FPPRT_ROOTCHECK mode: folded in there it also
+ * switched on the aborting edge checks, which changed the failure before the
+ * audit could say anything. */
+static inline int fpprt_untraced_(void) {
+#ifdef __wasm__
+  static int v = -1;
+  if (v < 0) { const char *s = getenv("FPPRT_UNTRACED"); v = (s && *s == '1'); }
+  return v;
+#else
+  return 0;
+#endif
+}
+
 #define FPPRT_EMB_KIND_STRUCT 0u
 #define FPPRT_EMB_KIND_REF_ARRAY 1u
 #define FPPRT_EMB_KIND_SCALAR_ARRAY 2u
@@ -166,7 +184,7 @@ static inline size_t gc_trace_object(struct gc_ref ref,
   switch (t->kind) {
   case FPPRT_EMB_KIND_STRUCT:
 #ifdef __wasm__
-    /* DEBUG (FPPRT_ROOTCHECK=3): the OTHER half of the claim. The refoffs map
+    /* DEBUG (FPPRT_UNTRACED=1): the OTHER half of the claim. The refoffs map
      * says which slots hold pointers; nothing ever checked the slots it leaves
      * OUT. A live pointer in one of those is invisible to the collector — never
      * traced, never updated, stale the moment anything moves, and no BADFIELD
@@ -174,7 +192,7 @@ static inline size_t gc_trace_object(struct gc_ref ref,
      *
      * A raw scalar pointing exactly at a valid object header is possible but
      * rare; the real thing shows up as many hits from ONE holder tid. */
-    if (visit && fpprt_rootcheck_() == 3) {
+    if (visit && fpprt_untraced_()) {
       uint32_t nw = t->size / (uint32_t)sizeof(uintptr_t);
       uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
       for (uint32_t w = 1; w < nw; w++) {
@@ -183,8 +201,13 @@ static inline size_t gc_trace_object(struct gc_ref ref,
         for (uint32_t i = 0; i < t->nrefs; i++)
           if (t->refoffs[i] == off) { traced = 1; break; }
         if (traced) continue;
+        /* the bound is written as a SUBTRACTION: `v + 4 > lim` wraps for a
+         * raw scalar near 2^32 and lets the read through, which is an
+         * out-of-bounds fault inside the collector — the audit crashing on the
+         * very noise it exists to ignore. */
         uintptr_t v = *(uintptr_t *)((char *)obj + off);
-        if (!v || (v & 1) || v + sizeof(uintptr_t) > lim) continue;
+        if (!v || (v & 1) || v < (1u << 20) || v > lim - sizeof(uintptr_t))
+          continue;
         uintptr_t hv = *(uintptr_t *)v;
         if (!(hv & 1) || (hv >> 1) >= fpprt_ntypes_) continue;
         fprintf(stderr, "UNTRACED tid=%zu <%s> off=%u of=%u val=0x%08x -> tid=%zu\n",
@@ -240,6 +263,28 @@ static inline size_t gc_trace_object(struct gc_ref ref,
       uintptr_t *w = (uintptr_t *)obj;
       uint32_t n = t->size / (uint32_t)sizeof(uintptr_t);
 #ifdef __wasm__
+      /* DEBUG (FPPRT_UNTRACED=1): the RAW METADATA PREFIX, words 1..nrefs-1,
+       * which this tracer skips by construction. Same claim as the FK_STRUCT
+       * audit and the same reason to test it: a pointer parked in a slot the
+       * collector is told to skip is never updated, and nothing else can see
+       * it. A union's tag lives here, so a hit is a shape that put a payload
+       * where the metadata goes. */
+      if (fpprt_untraced_()) {
+        uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+        for (uint32_t i = 1; i < t->nrefs && i < n; i++) {
+          uintptr_t v = w[i];
+          if (!v || (v & 1) || v < (1u << 20) || v > lim - sizeof(uintptr_t))
+            continue;
+          uintptr_t hv = *(uintptr_t *)v;
+          if (!(hv & 1) || (hv >> 1) >= fpprt_ntypes_) continue;
+          fprintf(stderr,
+                  "UNTRACED tid=%zu <%s> kind=tagged prefix=%u of=%u "
+                  "val=0x%08x -> tid=%zu\n",
+                  (size_t)(tag >> 1), t->name ? t->name : "?", (unsigned)i,
+                  (unsigned)t->nrefs, (unsigned)v, (size_t)(hv >> 1));
+          fpprt_badfield_++;
+        }
+      }
       /* DEBUG (FPPRT_ROOTCHECK=1): the range check above covers the shadow
        * stack; this is the same check for an OBJECT's payload. An even word
        * here is about to be followed as an edge, so its header must be an odd
@@ -399,6 +444,22 @@ static inline void gc_trace_heap_roots(struct gc_heap_roots *roots,
 #endif
     if (roots->statics[i] && !(roots->statics[i] & 1))
       trace_edge(gc_edge(&roots->statics[i]), heap, trace_data);
+  }
+  /* FPPRT_UNTRACED=1 also reports the ROOT RANGES once: which ones the
+   * collector actually walks, and how many slots each covers. Everything in
+   * this hunt assumed the mutator's shadow stack is scanned in full; that is
+   * worth PRINTING rather than assuming, because if it were not, every other
+   * conclusion drawn from "the roots are clean" would be worthless. */
+  {
+    static int once = 0;
+    if (!once && fpprt_untraced_()) {
+      once = 1;
+      fprintf(stderr, "ROOTRANGES nstatics=%zu nranges=%zu\n",
+              roots->nstatics, roots->nranges);
+      for (size_t r = 0; r < roots->nranges; r++)
+        fprintf(stderr, "  range %zu base=0x%08x n=%zu\n", r,
+                (unsigned)(uintptr_t)roots->ranges[r].base, roots->ranges[r].n);
+    }
   }
   for (size_t r = 0; r < roots->nranges; r++) {
     uintptr_t *base = roots->ranges[r].base;

@@ -184,8 +184,27 @@ void fpprt_dbgval(uint32_t v, uint32_t site) {
   }
   uintptr_t tag = *(uintptr_t *)(uintptr_t)v;
   if (!(tag & 1) || (tag >> 1) >= fpprt_ntypes_) {
-    fprintf(stderr, "DBGVAL site=%u ptr=0x%08x hdr=0x%08x NOT-AN-OBJECT\n",
-            site, v, (unsigned)tag);
+    /* WHICH KIND OF NOT-AN-OBJECT? A copying collector overwrites a moved
+     * object's header with its NEW address, so an even header that itself
+     * names a live object means this reference is STALE — the value moved and
+     * this copy of the pointer was never updated. An even header that names
+     * nothing means the word was never a pointer at all: a raw scalar riding
+     * the uniform path, which is a completely different bug with a completely
+     * different fix. Reporting both as "not an object" hid that distinction
+     * for the whole hunt. */
+    const char *what = "GARBAGE (never a pointer?)";
+    if (tag && !(tag & 1) && (uintptr_t)tag + sizeof(uintptr_t) <= lim) {
+      uintptr_t t2 = *(uintptr_t *)tag;
+      if ((t2 & 1) && (t2 >> 1) < fpprt_ntypes_) {
+        struct fpprt_type_intern *ft = &fpprt_types_[t2 >> 1];
+        fprintf(stderr,
+                "DBGVAL site=%u ptr=0x%08x FORWARDED to 0x%08x <%s>\n",
+                site, v, (unsigned)tag, ft->name ? ft->name : "?");
+        return;
+      }
+    }
+    fprintf(stderr, "DBGVAL site=%u ptr=0x%08x hdr=0x%08x %s\n",
+            site, v, (unsigned)tag, what);
     return;
   }
   struct fpprt_type_intern *t = &fpprt_types_[tag >> 1];
@@ -199,18 +218,50 @@ void fpprt_dbgval(uint32_t v, uint32_t site) {
  * so every function on a path can be instrumented and the FIRST line names the
  * earliest one that already held the stale pointer. `unreachable` names only
  * the last. */
+/* is this word an address of RUNTIME-OWNED metadata rather than a heap object?
+ * A shadow-stack slot address, a witness (a descriptor in the typeinfo pool)
+ * and the struct-return stack all ride ordinary word registers, and none of
+ * them is a heap pointer — checking them as if they were is pure noise, and it
+ * buried the real reports under thousands of lines. */
+static int fpprt_is_meta_(uint32_t v) {
+  uintptr_t a = (uintptr_t)v;
+  if (a >= (uintptr_t)g_wasm_roots
+      && a < (uintptr_t)g_wasm_roots + sizeof(g_wasm_roots)) return 1;
+  if (a >= (uintptr_t)g_wasm_sstack
+      && a < (uintptr_t)g_wasm_sstack + sizeof(g_wasm_sstack)) return 1;
+  if (a >= (uintptr_t)g_ti_of_tid
+      && a < (uintptr_t)g_ti_of_tid + sizeof(g_ti_of_tid)) return 1;
+  if (a >= (uintptr_t)g_refoffs
+      && a < (uintptr_t)g_refoffs + sizeof(g_refoffs)) return 1;
+  /* the descriptor pool has no recorded length here; it is one calloc and
+   * every witness points inside it, so anything at or above its base that is
+   * not a heap object is metadata */
+  if (g_typeinfo && a >= (uintptr_t)g_typeinfo) return 1;
+  return 0;
+}
+
 void fpprt_chkval(uint32_t v, uint32_t site) {
   /* small evens are RAW SCALARS riding a uniform word, not broken pointers */
   if (v < (1u << 20) || (v & 1)) return;
+  if (fpprt_is_meta_(v)) return;
   uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
   if ((uintptr_t)v + sizeof(uintptr_t) > lim) {
     fprintf(stderr, "CHKVAL site=%u ptr=0x%08x OUT-OF-MEMORY\n", site, v);
     return;
   }
   uintptr_t tag = *(uintptr_t *)(uintptr_t)v;
-  if ((tag & 1) && (tag >> 1) < fpprt_ntypes_) return;
-  fprintf(stderr, "CHKVAL site=%u ptr=0x%08x hdr=0x%08x STALE\n",
-          site, v, (unsigned)tag);
+  if ((tag & 1) && (tag >> 1) < fpprt_ntypes_) return;   /* a live object */
+  /* ONLY THE DEFINITE SIGNATURE. "Not an object" also describes every large
+   * even RAW SCALAR riding a uniform word, and over a whole-program run those
+   * bury the real finding completely. A STALE reference under a copying
+   * collector has a precise shape: the header is the object's NEW address, and
+   * THAT is a live object. Nothing else is reported. */
+  if (!tag || (tag & 1) || (uintptr_t)tag + sizeof(uintptr_t) > lim) return;
+  uintptr_t t2 = *(uintptr_t *)tag;
+  if (!(t2 & 1) || (t2 >> 1) >= fpprt_ntypes_) return;
+  fprintf(stderr, "CHKVAL site=%u ptr=0x%08x FORWARDED to 0x%08x <%s>\n",
+          site, v, (unsigned)tag,
+          fpprt_types_[t2 >> 1].name ? fpprt_types_[t2 >> 1].name : "?");
 }
 
 /* FPP_MATCHDBG: report a VALUE WITNESS (a type descriptor) the mutator is

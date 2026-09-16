@@ -1033,3 +1033,87 @@ that pass would be built on, and it is currently dead code.
 * `FPPRT_ROOTCHECK=2` now continues through a bad STRUCT field as it already
   did for a tagged one, and prints the holder's first two payload words — which
   is a closure's code-table index, the only handle back to the lambda.
+
+## The stale-reference hunt: 2026-09-16
+
+Still 40 MB and 80 MB. What follows is what the round actually established,
+including two corrections to what the section above claims.
+
+### Correction: the untraced-slot audit had never run
+
+`FPPRT_ROOTCHECK=3` was added, and `fpprt_rootcheck_()` parsed only `'1'` and
+`'2'` — so mode 3 read as OFF. The audit compiled, emitted nothing, and
+reported zero findings, which was recorded above as "ZERO hits ... this theory
+is dead". A mode that silently does nothing reports zero findings; that is not
+a measurement.
+
+It has its OWN flag now (`FPPRT_UNTRACED=1`, kept apart from the aborting edge
+checks, which folding it into ROOTCHECK also switched on and which changed the
+failure before the audit could speak), it covers the FK_TAGGED raw-metadata
+prefix as well as the FK_STRUCT off-map slots, and it has now genuinely run:
+still zero. The conclusion survives; the earlier evidence for it did not exist.
+
+### Correction: the probes were changing the program
+
+Every debug probe is an `LCallVoidS`, and `hasSafepointS` counted any of those
+as a safepoint. A leaf body that gained one check stopped being a leaf,
+`stripLeafRoots` stopped firing, and the roots it removes came back — so
+turning a probe on changed the rooting of the code under test. That is why
+instrumented runs sometimes PASSED where the same build failed. `isDbgProbe`
+now excludes them: they call the runtime but never allocate in the collected
+heap.
+
+### The detector the previous section asked for
+
+`FPP_STALECHK=<fn>|<a,b,c>|*` inserts, after every statement that can reach a
+safepoint, a check of every register that is still LIVE — and `FPP_LOADCHK=1`
+checks every load's result immediately, which needs no liveness at all. Both
+report only the definite signature: a word whose header is an even address that
+itself holds a live object, i.e. a reference to something that MOVED.
+
+It took three tries to stop lying, and each wrong version produced a confident
+first finding:
+
+* **no liveness** — every DEAD register holding a forwarded pointer reported
+  (the closure temp of every closure built before a call), and the "origin" it
+  named was an innocent construction;
+* **last-read liveness, no re-definition** — a register RELOADED from its root
+  slot at the top of each match arm reported, because the reload was invisible.
+  That is the shape of every correctly-rooted value in this backend: it flagged
+  the rooting machinery working;
+* **no arithmetic filter** — `hash % store.Length` is a large even word that can
+  land on a forwarded object by coincidence, and a hash code in a hash-table
+  `Add` was the whole-program run's first finding twice over. Registers used in
+  mul/div/rem/shift/xor are numbers; the marking propagates across copies,
+  because the arithmetic is usually done on a copy.
+
+### What it found, and the naming trap it cost
+
+`applyDeltaSingletonStateEff` is stamped several times, and the stamps' hashes
+are ADJACENT (`$f54092490`, `$f54092491`), because their synthetic offsets are.
+Which stamp is on the backtrace DIFFERS BETWEEN BUILDS. Two rounds of work went
+into instrumenting `$f54092491` — the sibling — and the "contradiction" it
+produced (the caller's call site clean, the callee's entry stale, in the same
+run) was entirely that. ALWAYS take the frame name from the SAME build you are
+instrumenting.
+
+With the right stamp, `FPP_APPCHK` shows BOTH arguments of `mapping delta.Key
+delta.Value` already forwarded at the instant the call site loads them from
+their root slots — while no register in that function is ever live-stale. Two
+accessor results stale together is one stale receiver.
+
+And the collector's side is now printed rather than assumed: `FPPRT_UNTRACED=1`
+also dumps the root ranges. The mutator's shadow stack IS one range of
+2 097 152 slots, traced precisely and in full, every collection. Quadrupling it
+changes nothing, so it is not overflowing either.
+
+### Where this leaves it
+
+* 50 load sites across the program hand back a forwarded pointer; the earliest
+  in execution order are in `$f1769277129` (SetLeaf's neighbourhood) and
+  `$f54208772`.
+* Nothing the collector can see is wrong: roots clean, shapes clean, off-map
+  slots clean, ranges complete.
+* So a field read yields a stale value while its receiver comes out of a root
+  slot — which should be impossible, and is the next thing to pin down. The
+  tools to do it are now in the tree and, as of this round, do not lie.
