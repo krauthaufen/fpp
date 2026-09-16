@@ -7376,20 +7376,41 @@ let private rootActiveGen (ctx : LowCtx) (inner : LExpr) : LExpr =
         // sentinel, meaning no witness reached here at all. The two need
         // opposite work, and ~110 of the 187 remaining sites are this one
         // path, so which it is decides the whole approach.
-        let pushes = gens |> List.map (fun (r, w) ->
-            LIf (LPrim (EqW, [ refMask w; LConstW 0 ]), [],
-                 (if spushCount then
-                     [ LIf (LPrim (AndW,
-                                   [ LPrim (AndW, [ LPrim (NeW, [ LGet (wReg r); LConstW 0 ])
-                                                    LPrim (EqW, [ LPrim (AndW, [ LGet (wReg r); LConstW 1 ]); LConstW 0 ]) ])
-                                     LPrim (LtUW, [ LGet (wReg r); LConstW 65536 ]) ]),
-                            [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LPrim (AddW, [ LConstW 8000000; LLoad (W, LGet (wReg w), 4 * TypeInfo.TIW_TYID) ]) ]) ]) ], []) ]
-                  else [])
-                 @ gcPushAt "activegen" (LGet (wReg r))))
-        let reloads = gens |> List.rev |> List.map (fun (r, w) ->
-            LIf (LPrim (EqW, [ refMask w; LConstW 0 ]), [],
-                 [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
-                   LSet (wReg r, LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0)) ]))
+        // THE SLOT IS ALWAYS RESERVED; ONLY WHAT GOES IN IT IS CONDITIONAL.
+        //
+        // This used to move `$sp` only in the ref arm, so the shadow stack's
+        // DEPTH depended on a runtime value — read once at the push and again
+        // at the pop, out of a register that has to survive everything in
+        // between. Any disagreement between those two reads desynchronises the
+        // stack, and from then on every pop in the frame returns a neighbour's
+        // value: an older pointer, which is exactly what "a rooted value came
+        // back moved" looks like. Nothing else in this backend makes `$sp`
+        // depend on data.
+        //
+        // It never needed to. Reserve the slot unconditionally and store a
+        // RAW value as 0 — the scanner skips a null slot, so a raw scalar is
+        // still never chased, and a ref is rooted and reloaded exactly as
+        // before. `$sp` is now a function of control flow alone, so push and
+        // pop cannot disagree.
+        //
+        // Branchless: `reg & (raw - 1)` is `reg` when raw=0 and 0 when raw=1.
+        let maskedVal (r : int) (w : int) =
+            LPrim (AndW, [ LGet (wReg r)
+                           LPrim (SubW, [ LPrim (EqW, [ refMask w; LConstW 0 ]); LConstW 1 ]) ])
+        let pushes = gens |> List.collect (fun (r, w) ->
+            (if spushCount then
+                [ LIf (LPrim (AndW,
+                              [ LPrim (AndW, [ LPrim (NeW, [ LGet (wReg r); LConstW 0 ])
+                                               LPrim (EqW, [ LPrim (AndW, [ LGet (wReg r); LConstW 1 ]); LConstW 0 ]) ])
+                                LPrim (LtUW, [ LGet (wReg r); LConstW 65536 ]) ]),
+                       [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LPrim (AddW, [ LConstW 8000000; LLoad (W, LGet (wReg w), 4 * TypeInfo.TIW_TYID) ]) ]) ]) ], []) ]
+             else [])
+            @ [ LStore (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0, maskedVal r w)
+                LSetGlobal ("$sp", LPrim (AddW, [ LGetGlobal "$sp"; LConstW 4 ])) ])
+        let reloads = gens |> List.rev |> List.collect (fun (r, w) ->
+            [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
+              LIf (LPrim (EqW, [ refMask w; LConstW 0 ]), [],
+                   [ LSet (wReg r, LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0)) ]) ])
         LDo (pushes @ [ LSet (wReg res, inner) ] @ reloads, LGet (wReg res))
 
 // A reassigned generic mutable is rooted through a PERSISTENT slot instead of
@@ -7412,13 +7433,24 @@ let private rootActiveGen (ctx : LowCtx) (inner : LExpr) : LExpr =
 let private slotGenRaw (wit : int) : LExpr =
     LPrim (AndW, [ LPrim (NeW, [ LGet (wReg wit); LConstW 0 ])
                    LPrim (EqW, [ LLoad (W, LGet (wReg wit), 8); LConstW 0 ]) ])
+/// Reserve the slot ALWAYS; store 0 when the witness says raw.
+///
+/// The pair used to move `$sp` only in the ref arm — see the long note in
+/// `rootActiveGen`. The depth of the shadow stack must not depend on data: the
+/// guard is read once here and again at the pop, and any disagreement leaves
+/// every later pop in the frame reading a neighbour's slot.
 let private gcSlotPush (reg : int) (wit : int) (slotReg : int) : LStmt =
-    LIf (slotGenRaw wit, [],
+    LIf (LConstW 1,
          [ LSet (wReg slotReg, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]))
-           LStore (W, LGet (wReg slotReg), 0, LGet (wReg reg))
-           LSetGlobal ("$sp", LPrim (AddW, [ LGetGlobal "$sp"; LConstW 4 ])) ])
+           // `reg & (raw - 1)`: the value when the witness says ref, 0 when it
+           // says raw. A null slot is skipped by the scanner, so a raw scalar
+           // is still never chased.
+           LStore (W, LGet (wReg slotReg), 0,
+                   LPrim (AndW, [ LGet (wReg reg)
+                                  LPrim (SubW, [ slotGenRaw wit; LConstW 1 ]) ]))
+           LSetGlobal ("$sp", LPrim (AddW, [ LGetGlobal "$sp"; LConstW 4 ])) ], [])
 let private gcSlotPop (wit : int) : LStmt =
-    LIf (slotGenRaw wit, [], [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ])) ])
+    LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
 // Reload each rooted register from its GC-updated slot after a safepoint (ref arm
 // only). Mirrors rootActiveGen's post-reload, but there is no matching PUSH — the
 // slot is persistent and kept current by every write-through, so a snapshot that
@@ -11744,7 +11776,19 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
                     let ev = [ LSet (wReg tr, v) ]
                     let push =
                         if staticRef i then gcPushAt "agg-ref" (LGet (wReg tr))
-                        elif List.contains i genIdx then [ LIf (LPrim (EqW, [ refMaskOf (optGet (witOf i)); LConstW 0 ]), [], gcPushAt "agg-gen" (LGet (wReg tr))) ]
+                        elif List.contains i genIdx then
+                            // ALWAYS reserve the slot; store 0 when the witness
+                            // says raw. Moving `$sp` only in the ref arm makes
+                            // the shadow stack's DEPTH depend on a runtime
+                            // value, read once here and again at the pop — see
+                            // the note in rootActiveGen. A null slot is skipped
+                            // by the scanner, so a raw scalar is still never
+                            // chased, and the raw value reaches the object
+                            // through its temp as before.
+                            [ LStore (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0,
+                                      LPrim (AndW, [ LGet (wReg tr)
+                                                     LPrim (SubW, [ LPrim (EqW, [ refMaskOf (optGet (witOf i)); LConstW 0 ]); LConstW 1 ]) ]))
+                              LSetGlobal ("$sp", LPrim (AddW, [ LGetGlobal "$sp"; LConstW 4 ])) ]
                         else []
                     ev @ push)
         // pops mirror the pushes in descending slot order (LIFO). A raw slot (static
@@ -11754,9 +11798,13 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
                 if isConst (List.item i slots) then []
                 elif staticRef i then gcPopInto (LGet (wReg b)) (HDR + 4 * i)
                 elif List.contains i genIdx then
-                    [ LIf (LPrim (EqW, [ refMaskOf (optGet (witOf i)); LConstW 0 ]),
+                    // the POP is unconditional to match the push; only WHICH
+                    // value lands in the field is conditional
+                    [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
+                      LIf (LPrim (EqW, [ refMaskOf (optGet (witOf i)); LConstW 0 ]),
                            [ LStore (W, LGet (wReg b), HDR + 4 * i, tval i) ],
-                           gcPopInto (LGet (wReg b)) (HDR + 4 * i)) ]
+                           [ LStore (W, LGet (wReg b), HDR + 4 * i,
+                                     LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0)) ]) ]
                 else [ LStore (W, LGet (wReg b), HDR + 4 * i, tval i) ])
         let consts = idx |> List.filter (fun (_, v) -> isConst v) |> List.map (fun (i, v) -> LStore (W, LGet (wReg b), HDR + 4 * i, v))
         // FPP_OBJCHK=1: the same precise check on the GENERIC path. Only the
@@ -13190,9 +13238,11 @@ and private lowRootedArgsK (ctx : LowCtx) (args : (RefKind * LExpr option * LTy 
                 [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
                   LSet (r, LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0)) ]
             | 2, Some (wR, slotR) ->
-                [ LIf (slotGenRaw wR, [],
-                       [ LSet (r, LLoad (W, LGet (wReg slotR), 0))
-                         LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ])) ]) ]
+                // the POP is unconditional — gcSlotPush always reserves the
+                // slot now — and only the RELOAD is guarded. `$sp` must not
+                // depend on data; see the note in rootActiveGen.
+                [ LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW 4 ]))
+                  LIf (slotGenRaw wR, [], [ LSet (r, LLoad (W, LGet (wReg slotR), 0)) ]) ]
             | _ -> [])
     (eval @ pops, ts |> List.map (fun (_, _, r, _, _) -> LGet r))
 

@@ -84,11 +84,11 @@ let adaptiveSuiteTests =
                 // used to get. Lower it again when the floor moves again; a
                 // gate parked far above the floor sees nothing.
                 //
-                // TWO SIZES STILL TRAP, 40 MB and 80 MB, on a stale reference
-                // the moving collector exposes and the product collector (mmc)
-                // does not — mmc is green at every size measured. They are
-                // recorded in PLAN-PRECISE-GC.md with the repro; they are a bug
-                // to fix, not a number to tune away.
+                // ONE SIZE STILL TRAPS, 80 MB, and it is a SINGLE POINT: 76,
+                // 78, 82, 84 and 88 all pass, and the trap is inside the
+                // collector's own hash table rather than in emitted code. The
+                // band that used to fail (20-48 MB) was the compiler's, and it
+                // is fixed — see PLAN-PRECISE-GC.md.
                 let out, err, rc =
                     run (home + "/.wasmtime/bin/wasmtime")
                         ("run -W function-references=y,gc=y,exceptions=y --env FPPRT_HEAP_MB=24 --env FPP_GC_LOG=1 --preload fpprt="

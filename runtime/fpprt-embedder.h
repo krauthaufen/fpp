@@ -384,6 +384,10 @@ static inline size_t gc_trace_object(struct gc_ref ref,
       gc_trace_ephemeron((struct gc_ephemeron *)obj, visit, heap, trace_data);
     return gc_ephemeron_size();
   default:
+    /* an object whose KIND is not one of the six: the tag was valid (BADOBJ
+     * checks that) but the table row is not, which is a registration bug */
+    fprintf(stderr, "EMBCRASH unknown kind=%u tid=%zu\n",
+            (unsigned)t->kind, (size_t)(tag >> 1));
     GC_CRASH();
   }
 }
