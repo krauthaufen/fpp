@@ -571,6 +571,9 @@ let private importFpprt (m : Mod) : unit =
        || not (isNull (System.Environment.GetEnvironmentVariable "FPP_STALECHK"))
        || not (isNull (System.Environment.GetEnvironmentVariable "FPP_APPCHK")) then
         importFn m "fpprt" "fpprt_chkval" "$fpchkval" [ "i32"; "i32" ] []
+    if System.Environment.GetEnvironmentVariable "FPP_LOADCHK" = "1"
+       || System.Environment.GetEnvironmentVariable "FPP_STORECHK" = "1" then
+        importFn m "fpprt" "fpprt_chkfield" "$fpchkfield" [ "i32"; "i32"; "i32"; "i32" ] []
     importFn m "fpprt" "fpprt_alloc_array" "$fpallocn" [ "i32"; "i32" ] [ "i32" ]
     importFn m "fpprt" "fpprt_register_type_s" "$fpreg" [ "i32"; "i32"; "i32"; "i32"; "i32"; "i32" ] []
     importFn m "fpprt" "fpprt_add_static_roots" "$fproots" [ "i32"; "i32" ] []
@@ -13683,7 +13686,7 @@ and private hasSafepointE (e : LExpr) : bool =
 /// roots came back — and the failure being measured moved or vanished. Several
 /// rounds of this hunt were spent on readings taken that way.
 and private isDbgProbe (f : string) : bool =
-    f = "$fpchkval" || f = "$fpdbgval" || f = "$fpdbgwit"
+    f = "$fpchkval" || f = "$fpdbgval" || f = "$fpdbgwit" || f = "$fpchkfield"
 
 and private hasSafepointS (st : LStmt) : bool =
     match st with
@@ -14149,6 +14152,7 @@ and private insertStaleChecks (fname : string) (body : LExpr) : LExpr =
     let seen = vecNew<int> ()
     let mutable p2 = 0
     let mutable stmtIx = 0
+    let freshStaleTmp () = 0
     let checksFor () =
         stmtIx <- stmtIx + 1
         vecToList seen
@@ -14187,19 +14191,42 @@ and private insertStaleChecks (fname : string) (body : LExpr) : LExpr =
             // call without ever sitting in a register across a safepoint.
             let loadChk =
                 match st with
-                | LSet (r, LLoad (W, _, _)) when
-                        r.RTy = W
-                        && System.Environment.GetEnvironmentVariable "FPP_LOADCHK" = "1"
-                        && (dictTryFind arith r.Id).IsNone ->
+                | LSet (r, LLoad (W, b, off)) when
+                        r.RTy = W && off > 0
+                        && System.Environment.GetEnvironmentVariable "FPP_LOADCHK" = "1" ->
                     matchDbgSite <- matchDbgSite + 1
                     eprintfn "LOADSITE %d %s r%d at#%d" matchDbgSite fname r.Id p2
-                    [ LCallVoidS ("$fpchkval", [ LGet r; LConstW matchDbgSite ]) ]
+                    // the holder and the byte offset go across too: the runtime
+                    // asks its OWN scan map whether that slot is an edge, which
+                    // is the only way to tell a stale reference from a large
+                    // raw scalar that happens to look like one
+                    [ LCallVoidS ("$fpchkfield",
+                                  [ b; LConstW off; LGet r; LConstW matchDbgSite ]) ]
+                | _ -> []
+            // FPP_STORECHK=1: a STORE of a forwarded pointer into a slot the
+            // collector believes is an edge. This is the other end of the same
+            // question as the load check — not "who read a stale value" but
+            // "who WROTE one into a fresh object", which is where a stale
+            // reference actually enters the heap.
+            let storeChk =
+                match st with
+                | LStore (W, b, off, v) when
+                        off > 0 && System.Environment.GetEnvironmentVariable "FPP_STORECHK" = "1" ->
+                    let t = freshStaleTmp ()
+                    matchDbgSite <- matchDbgSite + 1
+                    eprintfn "STORESITE %d %s at#%d" matchDbgSite fname p2
+                    [ LStore (W, b, off, v)
+                      LCallVoidS ("$fpchkfield",
+                                  [ b; LConstW off; LLoad (W, b, off); LConstW matchDbgSite ]) ]
+                    |> ignore
+                    [ LCallVoidS ("$fpchkfield",
+                                  [ b; LConstW off; LLoad (W, b, off); LConstW matchDbgSite ]) ]
                 | _ -> []
             (match st with
              | LSet (r, _) -> note r
              | LSetMany (rs, _) -> List.iter note rs
              | _ -> ())
-            (st2 :: loadChk) @ post)
+            ((st2 :: loadChk) @ storeChk) @ post)
     let r = goE body
     eprintfn "STALEFN %s last site %d" fname matchDbgSite
     r

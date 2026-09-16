@@ -209,7 +209,23 @@ static inline size_t gc_trace_object(struct gc_ref ref,
         if (!v || (v & 1) || v < (1u << 20) || v > lim - sizeof(uintptr_t))
           continue;
         uintptr_t hv = *(uintptr_t *)v;
-        if (!(hv & 1) || (hv >> 1) >= fpprt_ntypes_) continue;
+        /* THE INTERESTING CASE IS THE FORWARDED ONE. This used to require the
+         * target to be a LIVE object and skip everything else — which skips
+         * precisely the slot that matters: one holding a pointer to something
+         * that has already MOVED and will never be updated, whose header is an
+         * even forwarding address. The audit reported zero for two rounds
+         * because of that, and the zero was recorded as a theory ruled out. */
+        if (!(hv & 1) || (hv >> 1) >= fpprt_ntypes_) {
+          if (!hv || (hv & 1) || hv > lim - sizeof(uintptr_t)) continue;
+          uintptr_t h2 = *(uintptr_t *)hv;
+          if (!(h2 & 1) || (h2 >> 1) >= fpprt_ntypes_) continue;
+          fprintf(stderr,
+                  "UNTRACED-STALE tid=%zu <%s> off=%u val=0x%08x FORWARDED to 0x%08x\n",
+                  (size_t)(tag >> 1), t->name ? t->name : "?", (unsigned)off,
+                  (unsigned)v, (unsigned)hv);
+          fpprt_badfield_++;
+          continue;
+        }
         fprintf(stderr, "UNTRACED tid=%zu <%s> off=%u of=%u val=0x%08x -> tid=%zu\n",
                 (size_t)(tag >> 1), t->name ? t->name : "?", (unsigned)off,
                 (unsigned)nw, (unsigned)v, (size_t)(hv >> 1));
@@ -276,7 +292,19 @@ static inline size_t gc_trace_object(struct gc_ref ref,
           if (!v || (v & 1) || v < (1u << 20) || v > lim - sizeof(uintptr_t))
             continue;
           uintptr_t hv = *(uintptr_t *)v;
-          if (!(hv & 1) || (hv >> 1) >= fpprt_ntypes_) continue;
+          if (!(hv & 1) || (hv >> 1) >= fpprt_ntypes_) {
+            /* see the FK_STRUCT case: a FORWARDED target is the finding */
+            if (!hv || (hv & 1) || hv > lim - sizeof(uintptr_t)) continue;
+            uintptr_t h2 = *(uintptr_t *)hv;
+            if (!(h2 & 1) || (h2 >> 1) >= fpprt_ntypes_) continue;
+            fprintf(stderr,
+                    "UNTRACED-STALE tid=%zu <%s> kind=tagged prefix=%u "
+                    "val=0x%08x FORWARDED to 0x%08x\n",
+                    (size_t)(tag >> 1), t->name ? t->name : "?", (unsigned)i,
+                    (unsigned)v, (unsigned)hv);
+            fpprt_badfield_++;
+            continue;
+          }
           fprintf(stderr,
                   "UNTRACED tid=%zu <%s> kind=tagged prefix=%u of=%u "
                   "val=0x%08x -> tid=%zu\n",

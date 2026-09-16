@@ -264,6 +264,37 @@ void fpprt_chkval(uint32_t v, uint32_t site) {
           fpprt_types_[t2 >> 1].name ? fpprt_types_[t2 >> 1].name : "?");
 }
 
+/* FPP_LOADCHK: a FIELD read that hands back a forwarded pointer, where the
+ * COLLECTOR ITSELF says that slot holds a pointer.
+ *
+ * Checking the loaded word alone is useless: most fields are raw scalars, and a
+ * hash code or a large int lands on a forwarded object often enough to bury
+ * every real finding (SetLeaf's `hash : uint32` was the whole-program run's
+ * first "finding"). The object's own scan map is the ground truth for whether
+ * a slot is an edge — `fpprt_slot_is_ref` is the same table the tracer reads —
+ * so ask it, and report only a slot the collector believes it traced that
+ * nevertheless still points at a moved object. That combination cannot be a
+ * coincidence and cannot be correct. */
+void fpprt_chkfield(uint32_t base, uint32_t off, uint32_t v, uint32_t site) {
+  if (!v || (v & 1) || v < (1u << 20)) return;
+  if (fpprt_is_meta_(v)) return;
+  if (!fpprt_slot_is_ref(base, off)) return;
+  uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+  if ((uintptr_t)v > lim - sizeof(uintptr_t)) return;
+  uintptr_t tag = *(uintptr_t *)(uintptr_t)v;
+  if ((tag & 1) && (tag >> 1) < fpprt_ntypes_) return;      /* a live object */
+  if (!tag || (tag & 1) || (uintptr_t)tag > lim - sizeof(uintptr_t)) return;
+  uintptr_t t2 = *(uintptr_t *)tag;
+  if (!(t2 & 1) || (t2 >> 1) >= fpprt_ntypes_) return;
+  uintptr_t btag = *(uintptr_t *)(uintptr_t)base;
+  fprintf(stderr,
+          "CHKFIELD site=%u holder=0x%08x tid=%u <%s> off=%u val=0x%08x FORWARDED to 0x%08x\n",
+          site, base, (unsigned)(btag >> 1),
+          ((btag & 1) && (btag >> 1) < fpprt_ntypes_
+             && fpprt_types_[btag >> 1].name) ? fpprt_types_[btag >> 1].name : "?",
+          off, v, (unsigned)tag);
+}
+
 /* FPP_MATCHDBG: report a VALUE WITNESS (a type descriptor) the mutator is
  * about to decide a representation from. Words are TIW_SIZE, TIW_ALIGN,
  * TIW_REFMASK, TIW_CMPKIND, TIW_TYID, TIW_KIND, TIW_SCALARKIND, TIW_CID. A

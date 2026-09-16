@@ -1117,3 +1117,47 @@ changes nothing, so it is not overflowing either.
 * So a field read yields a stale value while its receiver comes out of a root
   slot — which should be impossible, and is the next thing to pin down. The
   tools to do it are now in the tree and, as of this round, do not lie.
+
+### Correction, again: the untraced audit's CONDITION was wrong too
+
+Getting the flag parsed was not enough. The audit reported an off-map slot only
+when its value pointed at a LIVE object — which skips exactly the slot that
+matters. A pointer the collector never updates points at something that has
+already MOVED, so at trace time its header is an even forwarding address, and
+every one of those was `continue`d past. Two rounds of "zero findings" came
+from a check that could not report the thing it was written to find.
+
+With the forwarded case added it reports two hits in the whole suite, both
+`tid=1635 <i64>` at offset 4: the low half of a boxed 64-bit integer, correctly
+untraced and large enough to look like an address. So the conclusion is
+unchanged — no live pointer sits in a skipped slot — but this is the first time
+that sentence is backed by a check that could have said otherwise.
+
+### Where the stale reference first enters the heap
+
+`FPP_LOADCHK=1` and `FPP_STORECHK=1` (both require `FPP_STALECHK`) check a
+field read and a field write against `fpprt_slot_is_ref` — the collector's OWN
+scan map — so they report only a slot the collector believes it traces that
+nevertheless holds a forwarded pointer. That combination cannot be coincidence,
+which is what makes them usable over a whole program where checking the word
+alone drowns in raw scalars.
+
+In execution order the FIRST stale pointer written into the heap is in
+`$blam7178`, the `traverse` closure of `MapExt.neighbours`:
+
+```
+| c > 0 -> let res = traverse node.Right           // recurses, allocates
+           left <- binary node.Left node.Key node.Value left
+           res
+```
+
+and the value is `node.Key`, stored at offset 8 of the two-word argument tuple
+built for `IComparer.Compare(key, node.Key)`. Reading the lowered form, `node`
+is in a root slot and is reloaded from it for every field read, and the tuple's
+fields are pushed before the allocation and popped back after — so the rooting
+around it is right, and the staleness is in the value the accessor returns.
+
+That is where the next round starts: a field read through a CURRENT receiver
+returning a moved pointer, with the receiver's shape saying that slot is traced
+and the audit agreeing. One of those three claims is false and all three are now
+checkable.
