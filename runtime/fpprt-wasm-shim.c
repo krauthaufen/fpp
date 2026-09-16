@@ -320,6 +320,54 @@ void fpprt_chkfield(uint32_t base, uint32_t off, uint32_t v, uint32_t site) {
           off, v, (unsigned)tag);
 }
 
+/* FPP_FLDCHK on a GENERIC field: a field declared `'K` has no static kind, so
+ * its slot's ref-ness is a runtime fact the WITNESS decided at construction.
+ * Report a forwarded value there, and say what the collector believes about the
+ * slot — that is the whole question:
+ *
+ *   traced=1  the shape says pointer and the tracer still did not update it
+ *             -> the collector reached this object by some path that skipped it
+ *   traced=0  the shape says RAW, so the slot was never traced at all
+ *             -> the witness called a reference a scalar at construction time
+ *
+ * The two want opposite fixes, and nothing printed so far has separated them. */
+void fpprt_chkgenfield(uint32_t base, uint32_t off, uint32_t v, uint32_t site) {
+  if (!v || (v & 1) || v < (1u << 20)) return;
+  if (fpprt_is_meta_(v)) return;
+  uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+  if ((uintptr_t)v > lim - sizeof(uintptr_t)) return;
+  uintptr_t tag = *(uintptr_t *)(uintptr_t)v;
+  if ((tag & 1) && (tag >> 1) < fpprt_ntypes_) return;     /* a live object */
+  if (!tag || (tag & 1) || (uintptr_t)tag > lim - sizeof(uintptr_t)) return;
+  uintptr_t t2 = *(uintptr_t *)tag;
+  if (!(t2 & 1) || (t2 >> 1) >= fpprt_ntypes_) return;     /* not forwarded */
+  uintptr_t btag = *(uintptr_t *)(uintptr_t)base;
+  fprintf(stderr,
+          "CHKGEN site=%u holder=0x%08x tid=%u off=%u traced=%d val=0x%08x "
+          "FORWARDED to 0x%08x\n",
+          site, base, (unsigned)(btag >> 1), off,
+          fpprt_slot_is_ref(base, off), v, (unsigned)tag);
+}
+
+/* FPP_CELLCHK2: a RAW cell is being created with a POINTER in it.
+ *
+ * A cell's shape is fixed when it is built: the raw form registers with NO ref
+ * offsets, so its payload is never traced and never updated. That is correct
+ * for a mutable int and catastrophic for a reference — and invisible to every
+ * other check, because the cell POINTER itself is a properly traced field, so
+ * field, root and shape audits all read clean while the value inside rots. */
+void fpprt_chkrawcell(uint32_t v, uint32_t site) {
+  if (!v || (v & 1) || v < (1u << 20)) return;
+  if (fpprt_is_meta_(v)) return;
+  uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+  if ((uintptr_t)v > lim - sizeof(uintptr_t)) return;
+  uintptr_t tag = *(uintptr_t *)(uintptr_t)v;
+  if (!(tag & 1) || (tag >> 1) >= fpprt_ntypes_) return;   /* not an object */
+  fprintf(stderr, "RAWCELL site=%u val=0x%08x is a LIVE OBJECT <%s>\n",
+          site, v,
+          fpprt_types_[tag >> 1].name ? fpprt_types_[tag >> 1].name : "?");
+}
+
 /* FPP_MATCHDBG: report a VALUE WITNESS (a type descriptor) the mutator is
  * about to decide a representation from. Words are TIW_SIZE, TIW_ALIGN,
  * TIW_REFMASK, TIW_CMPKIND, TIW_TYID, TIW_KIND, TIW_SCALARKIND, TIW_CID. A

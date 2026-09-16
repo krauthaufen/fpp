@@ -82,10 +82,56 @@ static void idh_rebuild_(struct gc_ephemeron **old, size_t nold,
 
 static void watch_scan_(void);
 
+#ifdef __wasm__
+/* FPPRT_POSTROOT=1: after the world restarts, with every survivor at its FINAL
+ * address, no root may still name a moved object.
+ *
+ * Everything else in this hunt checks values the MUTATOR holds and keeps
+ * arriving at "the root slot must be stale", which the earlier checks could not
+ * test: `FPPRT_ROOTCHECK` validates a root at the START of a collection, where
+ * a pointer to a not-yet-copied object looks perfectly good. The question is
+ * whether the slot is UPDATED, and only the far side of the collection can
+ * answer it. */
+static int postroot_(void) {
+  static int v = -1;
+  if (v < 0) { const char *s = getenv("FPPRT_POSTROOT"); v = (s && *s == '1'); }
+  return v;
+}
+
+/* fpprt_types_ / fpprt_ntypes_ come from the embedder header this file
+ * already includes; re-declaring them here with a local struct clashed. */
+
+static void postroot_scan_(void) {
+  uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+  size_t bad = 0;
+  for (size_t r = 0; r < heap_roots_.nranges; r++) {
+    uintptr_t *base = (uintptr_t *)heap_roots_.ranges[r].base;
+    for (size_t i = 0; i < heap_roots_.ranges[r].n; i++) {
+      uintptr_t v = base[i];
+      if (!v || (v & 1) || v > lim - sizeof(uintptr_t)) continue;
+      uintptr_t h = *(uintptr_t *)v;
+      if ((h & 1) && (h >> 1) < fpprt_ntypes_) continue;    /* a live object */
+      if (!h || (h & 1) || h > lim - sizeof(uintptr_t)) continue;
+      uintptr_t h2 = *(uintptr_t *)h;
+      if (!(h2 & 1) || (h2 >> 1) >= fpprt_ntypes_) continue; /* not forwarded */
+      if (bad < 8)
+        fprintf(stderr,
+                "POSTROOT range=%zu slot=%zu at=0x%08x val=0x%08x STILL NAMES 0x%08x\n",
+                r, i, (unsigned)(uintptr_t)&base[i], (unsigned)v, (unsigned)h);
+      bad++;
+    }
+  }
+  if (bad) fprintf(stderr, "POSTROOT total=%zu\n", bad);
+}
+#endif
+
 static void idh_on_restarting_mutators_(void *data) {
   if (idh_count_)
     idh_rebuild_(idh_buckets_, idh_nbuckets_, idh_nbuckets_);
   watch_scan_();
+#ifdef __wasm__
+  if (postroot_()) postroot_scan_();
+#endif
 }
 
 static int gc_log_ = -1;

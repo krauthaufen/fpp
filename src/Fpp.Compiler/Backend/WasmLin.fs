@@ -571,6 +571,14 @@ let private importFpprt (m : Mod) : unit =
        || not (isNull (System.Environment.GetEnvironmentVariable "FPP_STALECHK"))
        || not (isNull (System.Environment.GetEnvironmentVariable "FPP_APPCHK")) then
         importFn m "fpprt" "fpprt_chkval" "$fpchkval" [ "i32"; "i32" ] []
+    if System.Environment.GetEnvironmentVariable "FPP_OBJCHK" = "1"
+       || System.Environment.GetEnvironmentVariable "FPP_FLDCHK" = "1" then
+        importFn m "fpprt" "fpprt_chkval" "$fpchkval" [ "i32"; "i32" ] []
+    if System.Environment.GetEnvironmentVariable "FPP_FLDCHK" = "1"
+       || System.Environment.GetEnvironmentVariable "FPP_CELLCHK2" = "1" then
+        importFn m "fpprt" "fpprt_chkgenfield" "$fpchkgenfield" [ "i32"; "i32"; "i32"; "i32" ] []
+    if System.Environment.GetEnvironmentVariable "FPP_CELLCHK2" = "1" then
+        importFn m "fpprt" "fpprt_chkrawcell" "$fpchkrawcell" [ "i32"; "i32" ] []
     if System.Environment.GetEnvironmentVariable "FPP_LOADCHK" = "1"
        || System.Environment.GetEnvironmentVariable "FPP_STORECHK" = "1" then
         importFn m "fpprt" "fpprt_chkfield" "$fpchkfield" [ "i32"; "i32"; "i32"; "i32" ] []
@@ -9079,7 +9087,45 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
              if System.Environment.GetEnvironmentVariable "FPP_FIELD_DUMP" = fname then
                  eprintfn "FIELD %s owner=%s idx=%d in %s [recFields=%s]" fname owner i curFnDbg
                           (match dictTryFind st.RecFields owner with Some o -> String.concat "," o | None -> "-")
-             LLoad (W, coreToLowE ctx r, HDR + 4 * i)
+             // FPP_FLDCHK=1: a field READ whose DECLARED type is a reference.
+             // Same precision as FPP_OBJCHK and for the same reason — the kind
+             // is known here, so there is nothing to reconstruct at runtime and
+             // no scalar, interior pointer or dead register to mistake for one.
+             // A reference field holding a forwarded pointer means the heap
+             // itself carries a stale edge.
+             // A CONCRETE reference field takes $fpchkval (the value alone is
+             // enough); a GENERIC one — declared `'K`, so its slot's ref-ness
+             // was decided at construction by a witness — takes
+             // $fpchkgenfield, which also reports whether the collector
+             // believes that slot is traced. That last bit is the whole
+             // question: shape-says-pointer-but-not-updated and
+             // shape-says-raw-so-never-traced want opposite fixes.
+             let fldKind =
+                 if not (gc && System.Environment.GetEnvironmentVariable "FPP_FLDCHK" = "1") then 0
+                 else
+                     match recFieldTy st owner fname with
+                     | Some ty when ty <> "" && not (ty.StartsWith "#") && not (ty.StartsWith "?")
+                                    && not (ty.StartsWith "&") && not (ty.StartsWith "'") ->
+                         if rawReprName ty then 0 else 1
+                     | Some ty when ty.StartsWith "'" -> 2
+                     | _ -> 0
+             if fldKind = 0 then LLoad (W, coreToLowE ctx r, HDR + 4 * i)
+             else
+                 let t = freshTmp ctx
+                 let rr = freshTmp ctx
+                 matchDbgSite <- matchDbgSite + 1
+                 eprintfn "FLDCHKSITE %d %s %s.%s kind=%d" matchDbgSite curFnDbg owner fname fldKind
+                 let chk =
+                     if fldKind = 1 then
+                         LCallVoidS ("$fpchkval", [ LGet (wReg t); LConstW matchDbgSite ])
+                     else
+                         LCallVoidS ("$fpchkgenfield",
+                                     [ LGet (wReg rr); LConstW (HDR + 4 * i); LGet (wReg t)
+                                       LConstW matchDbgSite ])
+                 LDo ([ LSet (wReg rr, coreToLowE ctx r)
+                        LSet (wReg t, LLoad (W, LGet (wReg rr), HDR + 4 * i))
+                        chk ],
+                      LGet (wReg t))
          | None ->
              let cands =
                  match dictTryFind st.FieldOwnerOf fname with
@@ -9812,13 +9858,50 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
     // cells: $cellof yields the cell POINTER (its storage, no deref); $cellget
     // reads through it; $cellset writes; $forcecell is a marker
     | EApp (EUnknown "$cellof", [ (EVar (v, _) | EVarI (v, _, _)) ]) -> lowVarStore ctx (key v)
-    | EApp (EUnknown "$cellget", [ c ]) -> LLoad (W, coreToLowE ctx c, cellOff ())
+    | EApp (EUnknown "$cellget", [ c ]) ->
+        // FPP_CELLCHK2=1: a CELL READ, asked of the cell's own shape. A mutable
+        // field is a cell, and a cell created for a RAW value registers with NO
+        // ref offsets — its payload is never traced. If such a cell ever comes
+        // to hold a POINTER, that pointer is invisible to the collector and
+        // stale the moment anything moves, while every other check in this file
+        // still reads clean: the cell POINTER is a properly traced field, so
+        // field, root and shape audits all pass. `traced=` in the report is the
+        // answer.
+        if not (gc && System.Environment.GetEnvironmentVariable "FPP_CELLCHK2" = "1") then
+            LLoad (W, coreToLowE ctx c, cellOff ())
+        else
+            let cr = freshTmp ctx
+            let vr = freshTmp ctx
+            matchDbgSite <- matchDbgSite + 1
+            eprintfn "CELLCHKSITE %d %s" matchDbgSite curFnDbg
+            LDo ([ LSet (wReg cr, coreToLowE ctx c)
+                   LSet (wReg vr, LLoad (W, LGet (wReg cr), cellOff ()))
+                   LCallVoidS ("$fpchkgenfield",
+                               [ LGet (wReg cr); LConstW (cellOff ()); LGet (wReg vr)
+                                 LConstW matchDbgSite ]) ],
+                 LGet (wReg vr))
     | EApp (EUnknown "$cellset", [ c; v ]) ->
         // stale-address hazard (see EFieldSet): root the cell across an
         // allocating value.
         if gc then
             let ra, rb, pre = evalRooted ctx c v
-            LDo (pre @ chkStoreAt ra (cellOff ()) rb @ [ LStore (W, LGet (wReg ra), cellOff (), LGet (wReg rb)) ], lowInt 0)
+            // FPP_CELLCHK2=1: a WRITE into a cell whose shape says the payload
+            // is not traced. A cell's traced-ness is fixed when it is BUILT,
+            // from the value it was built with — but a cell is MUTABLE, so a
+            // cell correctly built raw (a null, an int) and later assigned a
+            // POINTER holds one the collector will never see or update. That
+            // hole is invisible to every other check: the cell pointer itself
+            // is a properly traced field.
+            let cellSetChk =
+                if System.Environment.GetEnvironmentVariable "FPP_CELLCHK2" = "1" then
+                    matchDbgSite <- matchDbgSite + 1
+                    eprintfn "CELLSETSITE %d %s" matchDbgSite curFnDbg
+                    [ LCallVoidS ("$fpchkgenfield",
+                                  [ LGet (wReg ra); LConstW (cellOff ()); LGet (wReg rb)
+                                    LConstW matchDbgSite ]) ]
+                else []
+            LDo (pre @ chkStoreAt ra (cellOff ()) rb
+                 @ [ LStore (W, LGet (wReg ra), cellOff (), LGet (wReg rb)) ] @ cellSetChk, lowInt 0)
         else LDo ([ LStore (W, coreToLowE ctx c, cellOff (), coreToLowE ctx v) ], lowInt 0)
     | EApp (EUnknown "$forcecell", [ r ]) -> coreToLowE ctx r
     | EApp (EUnknown "$str.StartsWith", [ s; p ]) -> lowCallR ctx "$str_starts" [ s; p ]
@@ -11674,9 +11757,38 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
                            gcPopInto (LGet (wReg b)) (HDR + 4 * i)) ]
                 else [ LStore (W, LGet (wReg b), HDR + 4 * i, tval i) ])
         let consts = idx |> List.filter (fun (_, v) -> isConst v) |> List.map (fun (i, v) -> LStore (W, LGet (wReg b), HDR + 4 * i, v))
-        LDo (evalAndPush @ selTidGuarded
+        // FPP_OBJCHK=1: the same precise check on the GENERIC path. Only the
+        // STATICALLY-ref slots: a generic slot's kind is a runtime fact, and
+        // checking one would be guessing again.
+        // the SAME slots checked BEFORE the allocation, on the shadow-stack
+        // slot they were just pushed to. Clean before and forwarded after means
+        // the push/pop is at fault; forwarded before means the value arrived
+        // that way. Nothing else in this file can tell those apart.
+        let objChkPre =
+            if System.Environment.GetEnvironmentVariable "FPP_OBJCHK" = "1" then
+                [ 0 .. n - 1 ]
+                |> List.filter staticRef
+                |> List.map (fun i ->
+                    matchDbgSite <- matchDbgSite + 1
+                    eprintfn "OBJCHKSITE %d %s cid=%d slot=%d of %d PRE" matchDbgSite curFnDbg cid i n
+                    LCallVoidS ("$fpchkval",
+                                [ LLoad (W, LPrim (SubW, [ LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ])
+                                                           LConstW (4 * (List.length (List.filter staticRef [ 0 .. n - 1 ]) - i)) ]), 0)
+                                  LConstW matchDbgSite ]))
+            else []
+        let objChkG =
+            if System.Environment.GetEnvironmentVariable "FPP_OBJCHK" = "1" then
+                [ 0 .. n - 1 ]
+                |> List.filter staticRef
+                |> List.map (fun i ->
+                    matchDbgSite <- matchDbgSite + 1
+                    eprintfn "OBJCHKSITE %d %s cid=%d slot=%d of %d gen" matchDbgSite curFnDbg cid i n
+                    LCallVoidS ("$fpchkval",
+                                [ LLoad (W, LGet (wReg b), HDR + 4 * i); LConstW matchDbgSite ]))
+            else []
+        LDo (evalAndPush @ objChkPre @ selTidGuarded
              @ [ LSet (wReg b, LCall ("$fpalloc", [ LGet (wReg tidTmp) ])) ]
-             @ popsAndStores @ consts, LGet (wReg b))
+             @ popsAndStores @ consts @ objChkG, LGet (wReg b))
     elif gc then
         // every slot's ref-kind known and none generic -> FK_STRUCT with a ref-
         // map. Otherwise the uniform tagged form (scan by low-bit tag from the
@@ -11751,7 +11863,26 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         let rawEvals = rawTemps |> List.map (fun (_, t, v) -> LSet (wReg t, v))
         let rawStores = rawTemps |> List.map (fun (i, t, _) -> LStore (W, LGet (wReg b), HDR + 4 * i, LGet (wReg t)))
         let consts = idx |> List.filter (fun (_, v) -> isConst v) |> List.map (fun (i, v) -> LStore (W, LGet (wReg b), HDR + 4 * i, v))
-        LDo (rawEvals @ pushes @ [ LSet (wReg b, lowAllocSized ctx tid (HDR + 4 * n)) ] @ pops @ rawStores @ consts, LGet (wReg b))
+        // FPP_OBJCHK=1: check every STATICALLY-REFERENCE slot of the finished
+        // object. This is the precise version of the whole-program search: the
+        // slot's kind is known HERE, so there is no raw scalar to mistake for a
+        // pointer, no interior pointer (the VALUE is checked, not a base), and
+        // no liveness question. A reference slot holding a forwarded pointer is
+        // a stale value entering the heap, and the site names its builder.
+        //
+        // Reconstructing the kind at runtime instead is what produced four
+        // separate false-positive classes; the emitter never had to guess.
+        let objChk =
+            if concrete && System.Environment.GetEnvironmentVariable "FPP_OBJCHK" = "1" then
+                [ 0 .. n - 1 ]
+                |> List.filter (fun i -> match refKinds with Some ks -> List.item i ks = RKRef | None -> false)
+                |> List.map (fun i ->
+                    matchDbgSite <- matchDbgSite + 1
+                    eprintfn "OBJCHKSITE %d %s cid=%d slot=%d of %d" matchDbgSite curFnDbg cid i n
+                    LCallVoidS ("$fpchkval",
+                                [ LLoad (W, LGet (wReg b), HDR + 4 * i); LConstW matchDbgSite ]))
+            else []
+        LDo (rawEvals @ pushes @ [ LSet (wReg b, lowAllocSized ctx tid (HDR + 4 * n)) ] @ pops @ rawStores @ consts @ objChk, LGet (wReg b))
     else
         let stores =
             LStore (W, LGet (wReg b), 0, LConstW cid)
@@ -12785,7 +12916,13 @@ and private lowMkCellW (ctx : LowCtx) (witExpr : LExpr) (v : LExpr) : LExpr =
     let b = freshTmp ctx
     let t = freshTmp ctx
     let wr = freshTmp ctx
-    let tidS = gcTidRef ctx.LSt "cell$s" (HDR + 4) []
+    // FPP_CELLDBG=1: name the RAW cell's tid after its creator too. Only the
+    // tagged path did, so a mis-kinded RAW cell — the one that matters, since
+    // its payload is never traced — was the one that could NOT be traced back.
+    let tidS =
+        gcTidRef ctx.LSt
+            (if System.Environment.GetEnvironmentVariable "FPP_CELLDBG" = "1" then "cellWs@" + curFnDbg else "cell$s")
+            (HDR + 4) []
     // FPP_CELLDBG=1: name the tid after the creating function, as lowMkCell
     // does — without it every witness-selected cell shares one tid and a
     // mis-kinded one cannot be traced back to its builder.
@@ -12793,9 +12930,18 @@ and private lowMkCellW (ctx : LowCtx) (witExpr : LExpr) (v : LExpr) : LExpr =
         gcTid ctx.LSt
             (if System.Environment.GetEnvironmentVariable "FPP_CELLDBG" = "1" then "cellW@" + curFnDbg else "cell")
             (HDR + 4) FK_TAGGED 1
+    // FPP_CELLCHK2=1: the witness said RAW, so this cell's payload will never
+    // be traced. If the value is a live heap object, the witness is wrong and
+    // the pointer is about to become invisible to the collector.
+    let rawChk =
+        if System.Environment.GetEnvironmentVariable "FPP_CELLCHK2" = "1" then
+            matchDbgSite <- matchDbgSite + 1
+            eprintfn "RAWCELLSITE %d %s" matchDbgSite curFnDbg
+            [ LCallVoidS ("$fpchkrawcell", [ LGet (wReg t); LConstW matchDbgSite ]) ]
+        else []
     let rawBuild =
         [ LSet (wReg b, lowAllocSized ctx tidS (HDR + 4))
-          LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ]
+          LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ] @ rawChk
     let refBuild =
         // FPP_CONSCHECK: print the witness's refMask beside the bad value. A
         // mask of 1 means the witness is WRONG (it names a pointer for a
@@ -12827,9 +12973,23 @@ and private lowMkCell (ctx : LowCtx) (kind : RefKind) (v : LExpr) : LExpr =
     let b = freshTmp ctx
     if gc then
         if kind = RKRaw then
-            let tid = gcTidRef ctx.LSt "cell$s" (HDR + 4) []
+            let tid =
+                gcTidRef ctx.LSt
+                    (if System.Environment.GetEnvironmentVariable "FPP_CELLDBG" = "1" then "cells@" + curFnDbg else "cell$s")
+                    (HDR + 4) []
             let t = freshTmp ctx
-            LDo ([ LSet (wReg t, v); LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ], LGet (wReg b))
+            // FPP_CELLCHK2=1: same check as the witness-selected path — a cell
+            // built RAW never traces its payload, so a live object in it is a
+            // pointer the collector will never see. This path decides from the
+            // STATIC kind rather than a witness, and it was the one left
+            // uninstrumented.
+            let rawChk =
+                if System.Environment.GetEnvironmentVariable "FPP_CELLCHK2" = "1" then
+                    matchDbgSite <- matchDbgSite + 1
+                    eprintfn "RAWCELLSITE %d %s static" matchDbgSite curFnDbg
+                    [ LCallVoidS ("$fpchkrawcell", [ LGet (wReg t); LConstW matchDbgSite ]) ]
+                else []
+            LDo ([ LSet (wReg t, v); LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ] @ rawChk, LGet (wReg b))
         else
             // FPP_CELLDBG=1: one tid per (creating fn) so a runtime trace of a
             // mis-kinded cell names its creator via FPP_TIDDUMP
@@ -13687,6 +13847,7 @@ and private hasSafepointE (e : LExpr) : bool =
 /// rounds of this hunt were spent on readings taken that way.
 and private isDbgProbe (f : string) : bool =
     f = "$fpchkval" || f = "$fpdbgval" || f = "$fpdbgwit" || f = "$fpchkfield"
+    || f = "$fpchkgenfield" || f = "$fpchkrawcell"
 
 and private hasSafepointS (st : LStmt) : bool =
     match st with

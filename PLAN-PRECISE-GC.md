@@ -1188,3 +1188,59 @@ whole-program stale-reference search at the LowIR level needs the field's
 STATIC kind plumbed through from the emitter, not reconstructed at runtime from
 the value — `refKindOfExprC` knows it at the point the check is emitted, and
 passing it as a constant would kill all four classes at once.
+
+## Precise checks, and the narrowing they bought: 2026-09-16 (later)
+
+The fix for the noise was the one the previous section named: **let the emitter
+pass the kind, instead of reconstructing it at runtime from the value.** Four
+checks now do that, and they are the first ones in this hunt with no known
+false-positive mode:
+
+* `FPP_OBJCHK=1` — every STATICALLY-reference slot of a freshly built object,
+  on both the concrete and the per-mask generic path, checked before AND after
+  the allocation. The kind is known where the check is emitted, so there is no
+  scalar to mistake for a pointer, no interior pointer (the VALUE is checked,
+  never a base), and no liveness question.
+* `FPP_FLDCHK=1` — field reads, split by the field's DECLARED type: a concrete
+  reference takes the value check, a generic one (`'K`) takes a check that also
+  reports whether the collector believes that slot is traced.
+* `FPP_CELLCHK2=1` — cell reads, cell writes and RAW cell creation. A mutable
+  field is a cell, and a cell built RAW registers with no ref offsets, so its
+  payload is never traced; if such a cell ever held a pointer it would be
+  invisible to every other check, because the cell POINTER is a properly traced
+  field.
+* `FPPRT_POSTROOT=1` — after the world restarts, with survivors at final
+  addresses, no root may still name a moved object. This is the one question
+  `FPPRT_ROOTCHECK` structurally cannot answer: it validates roots at the START
+  of a collection, where a pointer to a not-yet-copied object looks perfectly
+  good.
+
+### What they rule out, now properly
+
+* **Roots ARE updated.** `FPPRT_POSTROOT` reports nothing, ever.
+* **Heap fields are clean.** Neither concrete nor generic field reads ever
+  return a forwarded pointer.
+* **Cells are clean.** No raw cell is created holding a pointer, none is written
+  one, and the one read that looked stale resolves to `SetNode.store` — keyed
+  back to its creator by naming the RAW cell's tid after the creating function,
+  which only the tagged path used to do. `store` is `(data <<< 1) ||| uint32 k`,
+  a genuine `uint32`; a hash-derived word landing on a forwarded object is the
+  fifth false-positive class and the narrowest yet.
+
+### The one finding left, and how far it is narrowed
+
+`FPP_OBJCHK` reports exactly one live site, and the PRE/POST pair places it:
+
+* in `$f1016621881` — `binary<Index, ElementOperation<int>>`, MapExt's node
+  constructor — slots 0 and 3 of a six-slot tuple are **already forwarded
+  BEFORE the allocation**, so the push/pop around it is not at fault;
+* that function's PARAMETERS are clean at entry (`FPP_FNCHK`), and both its
+  witnesses are right (`refmask=1`, `Index` cid 151 and `ElementOperation`);
+* its caller `$blam7178` — the `traverse` closure, `let res = traverse
+  node.Right` then `left <- binary node.Left node.Key node.Value left` — reads
+  those values through accessors that are themselves instrumented and clean.
+
+So the values are clean when read, clean when passed, clean on arrival, and
+forwarded by the time the tuple is filled a few statements later. The gap is
+inside `binary`, between entry and the tuple build, which is where the next
+round should put `FPP_STALECHK` now that it has liveness.
