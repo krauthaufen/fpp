@@ -14512,6 +14512,15 @@ let rec private preRecGroups (ctx : LowCtx) (e : Expr) : unit =
 /// A LowIR body as text — the debug view behind FPP_TREE_DUMP. Registers are
 /// `g<id>`, a set is `s<id>=`, so a tree that names a register nothing binds
 /// (or a global the module never declares) is legible at a glance.
+let private dumpOp (op : LOp) : string =
+    match op with
+    | AddW -> "+" | SubW -> "-" | MulW -> "*" | DivSW -> "/s" | DivUW -> "/u"
+    | RemSW -> "%s" | RemUW -> "%u" | AndW -> "&" | OrW -> "|" | XorW -> "^"
+    | ShlW -> "<<" | ShrSW -> ">>s" | ShrUW -> ">>u"
+    | EqW -> "==" | NeW -> "!=" | LtSW -> "<s" | GtSW -> ">s" | LeSW -> "<=s"
+    | GeSW -> ">=s" | LtUW -> "<u" | GeUW -> ">=u" | GtUW -> ">u" | LeUW -> "<=u"
+    | _ -> "?"
+
 let rec dumpLowE (e : LExpr) : string =
     match e with
     | LConstW n -> "w" + string n
@@ -14520,7 +14529,11 @@ let rec dumpLowE (e : LExpr) : string =
     | LGet r -> "g" + string r.Id
     | LGetGlobal n -> "G(" + n + ")"
     | LLoad (_, a, o) -> "ld[" + dumpLowE a + "+" + string o + "]"
-    | LPrim (_, xs) -> "p(" + String.concat " " (List.map dumpLowE xs) + ")"
+    // NAME THE OP. It used to print every LPrim as `p(...)`, so `$sp + 4` and
+    // `$sp - 4` were the same text — which makes a shadow-stack dump unreadable
+    // for the one question you ever ask of it (is this a push or a pop), and
+    // cost several rounds of reading balance out of ambiguous notation.
+    | LPrim (op, xs) -> "p:" + dumpOp op + "(" + String.concat " " (List.map dumpLowE xs) + ")"
     | LCall (n, xs) -> "c:" + n + "(" + String.concat " " (List.map dumpLowE xs) + ")"
     | LTailCall (n, xs) -> "tc:" + n + "(" + String.concat " " (List.map dumpLowE xs) + ")"
     | LAlloc a -> "al(" + dumpLowE a + ")"
@@ -14934,8 +14947,28 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
             let r2Reg = { Id = r2; RTy = (if retUnboxed then retTy else W) }
             LDo ([ LSet (wReg spSave, LGetGlobal "$sp")
                    LSet (r2Reg, bodyLow2)
+                   // REPORT THE DELTA, not just the site. The SIGN is the whole
+                   // diagnosis: a positive delta leaks a push (roots retained,
+                   // shadow stack creeps up), a NEGATIVE one pops past the
+                   // caller's own pushes, so the caller's rooted values are
+                   // overwritten by whatever is pushed next — which reads
+                   // exactly like a rooted value going stale.
                    LIf (LPrim (NeW, [ LGetGlobal "$sp"; LGet (wReg spSave) ]),
-                        [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LConstW site ]) ]); LTrap ], []) ],
+                        // ONE print, with the SIGN folded into it. A second
+                        // print never ran: `$str_of_int` allocates, and
+                        // allocating on a corrupted shadow stack trips the
+                        // collector before it can say anything — the reporter
+                        // died of the condition it was reporting. `site*2` is
+                        // a leaked push, `site*2+1` an over-pop, which is the
+                        // dangerous one: it pops past the CALLER's pushes, so
+                        // the caller's rooted values are overwritten by
+                        // whatever is pushed next.
+                        [ LCallVoidS ("$eprints",
+                                      [ LCall ("$str_of_int",
+                                               [ LPrim (AddW,
+                                                        [ LConstW (2 * site)
+                                                          LPrim (LtUW, [ LGetGlobal "$sp"; LGet (wReg spSave) ]) ]) ]) ])
+                          LTrap ], []) ],
                  LGet r2Reg)
         else bodyLow2
     let bodyLow =

@@ -1244,3 +1244,54 @@ So the values are clean when read, clean when passed, clean on arrival, and
 forwarded by the time the tuple is filled a few statements later. The gap is
 inside `binary`, between entry and the tuple build, which is where the next
 round should put `FPP_STALECHK` now that it has liveness.
+
+### The shadow-stack balance check, and a sharp open question
+
+Following the narrowing above into `binary`, the liveness-aware register check
+names `key` and `value` — the two ActiveGen-rooted generic parameters — as live
+and stale after one safepoint. Those are rooted CONDITIONALLY on their witness
+refMask, pushed before each safepoint node and reloaded after, LIFO. Both
+witnesses are right (`refmask=1`). So the pair is emitted correctly and the
+value still comes back moved, which points at the shadow-stack POSITION rather
+than the value: if a push/pop pair is ever unbalanced, every later pop reads a
+shifted slot and hands back an older value.
+
+`FPP_CONSCHECK` already checks exactly that, and it FIRES — on
+`Seq.append`'s `MoveNext` (prelude line 3599), with a POSITIVE delta: a leaked
+push.
+
+Two things had to be fixed before that reading meant anything:
+
+* **The check reported only a site, and a second print never ran.**
+  `$str_of_int` allocates, and allocating on a corrupted shadow stack trips the
+  collector — the reporter died of the condition it was reporting. The sign is
+  now folded into the one print that works: `site*2` is a leaked push,
+  `site*2+1` an over-pop. The sign matters more than the magnitude: a leaked
+  push retains garbage and creeps the stack, but an OVER-pop goes below the
+  CALLER's pushes, so the caller's rooted values are overwritten by whatever is
+  pushed next — which reads exactly like a rooted value going stale.
+* **`dumpLowE` printed every `LPrim` as `p(...)`**, so `$sp + 4` and `$sp - 4`
+  were the same text. That makes a shadow-stack dump unreadable for the only
+  question ever asked of it, and it cost several rounds of reading balance out
+  of ambiguous notation. Ops are named now (`p:+`, `p:-`, `p:<u`, …).
+
+With the ops visible the body reads:
+
+```
+$sp += 4 ; $sp += 4        two rootParams pushes
+$sp += 4 ; $sp += 4        two object operands pushed across the alloc
+<alloc>
+$sp -= 4 ; $sp -= 4        popped back into the object
+$sp -= 8                   rootParams pop
+```
+
+which is **balanced** — and the check still fires. That is the sharp question
+to answer next, because only three things can explain it and they are all
+consequential: `$sp` is modified by something outside this body (nothing in the
+collector touches a mutator global, so this would be a real surprise); or the
+allocation's slow path re-enters mutator code (`$gcdrain` runs cleanup
+closures, but only from `GC.Collect`); or the balance check itself is wrong,
+in which case its earlier firing proves nothing and this lead evaporates.
+
+Settling that is one experiment, not a search: save `$sp` immediately either
+side of the `$fpalloc` call alone and compare.
