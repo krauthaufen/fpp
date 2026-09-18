@@ -1302,13 +1302,98 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  // uninformative overload set stays parked; the retry runs
                  // after the whole file is typed, and a final FORCED pass
                  // breaks genuine ties in declaration order.
-                 let demanded =
+                 let demanded, demandArgc =
                      match dotDemand with
-                     | Some (off, want, _, _) when off = offset -> want
-                     | _ -> result
+                     | Some (off, want, argc, _) when off = offset -> want, Some argc
+                     | _ -> result, None
                  let informative =
                      match prune demanded with
                      | TVar _ -> false
+                     // A DEMAND IS `TFun (argTy, fresh)`, so it is ALWAYS a
+                     // TFun and the old test called every one of them
+                     // informative — including the ones whose argument is still
+                     // a variable, which is exactly the case this guard exists
+                     // to park. What distinguishes candidates differing only in
+                     // their PARAMETER is the domain, and an unconstrained
+                     // domain fits all of them equally.
+                     //
+                     // `Yield` is the shape: every overload returns unit, so the
+                     // demand's result says nothing, while the argument —
+                     // `Sg.Render 3`, itself a parked static overload — is still
+                     // a fresh variable. The set was judged informative, the
+                     // FIRST candidate won by declaration order, and the nested
+                     // call then clashed with it ("Attribute vs Node"). Parked
+                     // instead, the inner overload resolves first and the retry
+                     // sees a real argument type.
+                     | TFun (dom, _) when (match prune dom with TVar _ -> true | _ -> false) ->
+                         // The domain says nothing yet. That only matters when
+                         // the candidates cannot be told apart WITHOUT it — if
+                         // their RESULTS differ, the demand's result still
+                         // discriminates and the set is informative as before.
+                         //
+                         // `Yield` is the case that needs this: every overload
+                         // returns unit, so nothing discriminates while the
+                         // argument is a variable, the FIRST candidate won by
+                         // declaration order, and a nested overloaded argument
+                         // then clashed with it ("Attribute vs Node").
+                         //
+                         // Narrow on purpose. Parking EVERY variable-domain set
+                         // sent `MapExt.TryRemove(key)` to the forced pass, which
+                         // broke the tie in declaration order and picked
+                         // `TryRemove(key, &result, &removed)` — "the type would
+                         // contain itself", the very failure the comment below
+                         // records. Results differ there, so it stays eager.
+                         // ARITY DISCRIMINATES, BUT IT FILTERS — IT DOES NOT
+                         // VOTE. The demand carries a syntactic argument count
+                         // (that is what separates `d.TryGetValue v` from
+                         // `d.TryGetValue (k, &v)`), and a candidate whose arity
+                         // disagrees with what was WRITTEN cannot apply at all.
+                         // So drop those first, then ask whether what remains is
+                         // blind.
+                         //
+                         // Counting arity as a distinguishing FEATURE instead
+                         // was wrong, and adding one overload proved it: a
+                         // `Yield(IMeta * Node)` beside `Yield(Attribute)` and
+                         // `Yield(Node)` made the shapes differ, so the set
+                         // looked informative and went eager again — and the
+                         // ordinary one-argument `Sg.Uniform 1` clashed exactly
+                         // as before the fix. An inapplicable candidate must not
+                         // be able to make a blind set look sighted.
+                         //
+                         // After the filter the question is the original one:
+                         // can these be told apart WITHOUT the domain? If their
+                         // RESULTS differ, the demand's result discriminates and
+                         // the set stays eager. `Yield` is the case that needs
+                         // parking — every remaining overload takes the written
+                         // number of arguments and returns unit, so nothing
+                         // discriminates while the argument is a variable.
+                         //
+                         // If the filter leaves exactly ONE candidate the set is
+                         // not blind at all — the count already chose. That is
+                         // what keeps `MapExt.TryRemove(key)` eager: parking it
+                         // sent it to the forced pass, which broke the tie in
+                         // declaration order and picked the three-parameter
+                         // overload — "the type would contain itself".
+                         let arityOf (fi2 : FieldInfo) =
+                             match prune fi2.FieldType with
+                             | TFun (d, _) -> (match prune d with TTuple xs -> List.length xs | _ -> 1)
+                             | _ -> 0
+                         let applicable =
+                             match demandArgc with
+                             | Some k ->
+                                 // nothing matches the written count: no filter
+                                 // to apply, judge the whole set as before
+                                 (match cands |> List.filter (fun (_, fi2) -> arityOf fi2 = k) with
+                                  | [] -> cands
+                                  | keep -> keep)
+                             | None -> cands
+                         let resultOf (fi2 : FieldInfo) =
+                             match prune fi2.FieldType with
+                             | TFun (_, r) -> typeString (prune r)
+                             | t -> typeString t
+                         List.length applicable <= 1
+                         || (applicable |> List.map (fun (_, fi2) -> resultOf fi2)
+                                        |> List.distinct |> List.length) > 1
                      | _ -> true
                  if List.length cands > 1 && not informative && not force then false else
                  // Selection is a real unification, tried and then undone.
@@ -5859,7 +5944,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     |> List.exists (fun ix ->
                         let toks = Green.tokens (GNode ix)
                         (toks |> List.exists (fun t -> t.Kind = Operator && t.Text = ".."))
-                        || (toks |> List.filter (fun t -> t.Kind = Operator) |> List.map (fun t -> t.Text)) = [ "*" ])
+                        || Fpp.Syntax.IndexTokens.isStarSlice toks)
                 (match lhsTy |> Option.map prune with
                  | Some (TCon ("array", [ e ])) when isSlice ->
                      (match nodesOf n |> List.tryFind (fun m -> m.NodeKind = ListExpr)

@@ -166,6 +166,15 @@ type private St =
       /// made cumulative: stamped clones SHARE param VarIds, so one key would
       /// answer `int` for the $int clone and `string` for its sibling.
       mutable LamCapTys : Dict<string, Dict<string, Type>>
+      /// lifted lambda name -> the STAMP ARGUMENTS of the clone it was lifted
+      /// out of. Lambdas are discovered in one pass and emitted in another, so
+      /// by emission `curStampArgs` is long gone — and clearing it there made
+      /// every generic object CONSTRUCTED inside a lambda fill its witness area
+      /// with the uniform fallback, which is FK_TAGGED conservative tracing for
+      /// an object whose type arguments were concrete and spelled in the
+      /// enclosing clone's own name. Snapshotted at discovery, where the owning
+      /// declaration is still in hand.
+      mutable LamStamp : Dict<string, string list>
       /// lifted lambda name -> (enclosing type-var id, env slot) list: the
       /// enclosing generic fn's witnesses captured into the closure so the
       /// lambda body's generic aggregates resolve raw-vs-ref (the closure
@@ -452,6 +461,18 @@ let private CB_SLOTS = 262144
 /// entries in fpprt's static tid->descriptor table. MUST equal
 /// FPPRT_WASM_NTIDS in runtime/fpprt-wasm-shim.c.
 let private FPPRT_WASM_NTIDS = 65536
+/// entries in fpprt's static ref-offset pool (uint32 each). MUST equal
+/// FPPRT_WASM_NREFOFFS in runtime/fpprt-wasm-shim.c.
+///
+/// Its sibling above has been checked since the tid table overflowed; this one
+/// never was, and it is the more dangerous of the two. The mutator writes every
+/// FK_STRUCT and FK_POD_ARRAY shape's offsets into the pool at a running
+/// cursor, and past the end that lands in WHATEVER STATIC DATA FOLLOWS in the
+/// merged module — so the damage depends on the reactor's layout, and an
+/// unrelated change of a few bytes moves it somewhere else entirely. A silent
+/// overflow that only manifests as someone else's corruption is exactly the
+/// failure this kind of guard exists to make impossible.
+let private FPPRT_WASM_NREFOFFS = 65536
 
 // GC: the fpprt type-ids for a heap STRING (SCALAR_ARRAY, 2 bytes/unit) and a
 // raw SCALAR byte buffer, resolved by the driver before the runtime string and
@@ -490,6 +511,18 @@ let private matchDbgOwner = dictNew<int, string> ()
 /// constant witnesses their trailing slots must hold. Empty for anything that
 /// is not a stamp.
 let mutable private curStampArgs : string list = []
+/// The stamp arguments a declaration carries, or [] when it is not a stamp.
+/// ONE parse, because two callers need the same answer at different times:
+/// `emitFuncLow` for the body, and lambda discovery for the closures lifted
+/// out of it, which are emitted long after the body's context is gone.
+let private stampArgsOfName (offset : int) (name : string) : string list =
+    if offset < 800000000 then []
+    else
+        match name.IndexOf '$' with
+        | i when i > 0 ->
+            (name.Substring (i + 1)).Split '$' |> Array.toList
+            |> List.filter (fun x -> x <> "")
+        | _ -> []
 /// The function being emitted is GENERIC but has no witness channel: it is a
 /// vtable implementation, so it cannot take hidden witness parameters (the row's
 /// signature is fixed) and `self` carries witnesses only for the CLASS' own type
@@ -541,6 +574,11 @@ let private TID_FIRST = 3
 let private FK_STRUCT = 0
 let private FK_REF_ARRAY = 1
 let private FK_SCALAR_ARRAY = 2
+/// a PACKED array whose element carries reference words: the elements are
+/// stored inline, and the collector walks each one against the element's
+/// ref-offset map. This is what lets an array of a ref-carrying struct be
+/// storage rather than an array of pointers to one object per element.
+let private FK_POD_ARRAY = 4
 let private FK_TAGGED = 5    // uniform tagged-word objects (see fpprt-embedder.h)
 
 // import fpprt's memory and the allocator/GC/root API a GC-mode module needs.
@@ -570,12 +608,14 @@ let private importFpprt (m : Mod) : unit =
     // unless the pointer is already stale
     if not (isNull (System.Environment.GetEnvironmentVariable "FPP_ARGCHK"))
        || not (isNull (System.Environment.GetEnvironmentVariable "FPP_FNCHK"))
-       || not (isNull (System.Environment.GetEnvironmentVariable "FPP_STALECHK"))
        || not (isNull (System.Environment.GetEnvironmentVariable "FPP_APPCHK")) then
         importFn m "fpprt" "fpprt_chkval" "$fpchkval" [ "i32"; "i32" ] []
     if System.Environment.GetEnvironmentVariable "FPP_OBJCHK" = "1"
        || System.Environment.GetEnvironmentVariable "FPP_FLDCHK" = "1" then
         importFn m "fpprt" "fpprt_chkval" "$fpchkval" [ "i32"; "i32" ] []
+    // FPP_HASHCHK=1: hashv reports the value it is about to trust as an object
+    if System.Environment.GetEnvironmentVariable "FPP_HASHCHK" = "1" then
+        importFn m "fpprt" "fpprt_chkobj" "$fpchkobj" [ "i32"; "i32"; "i32" ] []
     if System.Environment.GetEnvironmentVariable "FPP_FLDCHK" = "1"
        || System.Environment.GetEnvironmentVariable "FPP_CELLCHK2" = "1" then
         importFn m "fpprt" "fpprt_chkgenfield" "$fpchkgenfield" [ "i32"; "i32"; "i32"; "i32" ] []
@@ -677,6 +717,29 @@ let private gcArrTidReg (st : St) (shapeKey : string) (sizeBytes : int) (kind : 
     let t = gcTid st shapeKey sizeBytes kind 0
     if isNew then vecAdd st.TidCid (t, CID_ARRAY)
     t
+
+/// intern a PACKED array whose element carries REFERENCE words, with the
+/// element's ref-offset map. `sizeBytes` is the element STRIDE and the offsets
+/// are ELEMENT-RELATIVE: the runtime's POD_ARRAY walk takes each element's base
+/// and adds them, so an offset here is `off - HDR` of the record layout.
+///
+/// Without this an array of a ref-carrying struct is an array of POINTERS —
+/// one heap object per element, allocated on every store. Measured at 16 bytes
+/// per element write against 0 for the identical all-scalar struct.
+let private gcPodArrTidReg (st : St) (shapeKey : string) (sizeBytes : int) (refoffs : int list) : int =
+    match dictTryFind st.Tids shapeKey with
+    | Some t -> t
+    | None ->
+        let t = st.TidNext
+        st.TidNext <- t + 1
+        dictSet st.Tids shapeKey t
+        vecAdd st.TidRegs (t, sizeBytes, FK_POD_ARRAY, List.length refoffs)
+        dictSet st.TidRefoffs t refoffs
+        vecAdd st.TidCid (t, CID_ARRAY)
+        if System.Environment.GetEnvironmentVariable "FPP_TIDDUMP" = "1" then
+            eprintfn "TID %d = %s (POD_ARRAY stride %d refoffs %s)" t shapeKey sizeBytes
+                (String.concat "," (List.map (fun r -> string r) refoffs))
+        t
 
 /// the scalars that share CID_BOXW. Kept in one place: the type test, the
 /// downcast and the `:? t as v` binder all have to agree on the set, and a
@@ -1163,6 +1226,11 @@ let private uniqueName (prefix : string) (k : string) : string =
             cand <- bare + "_" + string i
         dictSet keyOfName cand (prefix + k)
         dictSet nameOfKey (prefix + k) cand
+        // FPP_NAMEDUMP=1: the mangled name beside the key it came from. A wasm
+        // backtrace names `$f2029193561` and nothing else, and inverting the
+        // hash by brute force can collide — this is the authoritative mapping.
+        (if System.Environment.GetEnvironmentVariable "FPP_NAMEDUMP" = "1" then
+            eprintfn "NAME %s = %s" cand (prefix + k))
         cand
 let private resetNameTables () : unit =
     nameOfKey <- dictNew<string, string> ()
@@ -3952,6 +4020,24 @@ let private emitHashv (m : Mod) : unit =
         lg f "$v"; ins f "i32.eqz"; ifE f; ic f 0; ins f "return"; endB f
         memSizeIns f; ic f 16; ins f "i32.shl"; ls f "$msz"
         lg f "$v"; lg f "$msz"; ins f "i32.ge_u"; ifE f; lg f "$v"; ins f "return"; endB f
+        // ... AND BELOW THE RUNTIME'S OWN STATICS IS NOT AN OBJECT EITHER.
+        //
+        // The standalone path below tests `v < CONST_BASE` for exactly this,
+        // and `$cmpv` tests it too; only the GC path had no lower bound, so
+        // every small even word was dereferenced as an object. `$roots` is the
+        // reactor's static root array and the collected heap is allocated after
+        // ALL statics, so a value below it cannot be a heap object — a
+        // runtime-derived floor, not a magic constant. (The runtime makes the
+        // same judgement in `fpprt_chkval`, which treats anything under 1 MB as
+        // a raw scalar rather than a broken pointer.)
+        //
+        // What lands here is a RAW scalar riding a uniform word, and a raw
+        // scalar IS its own hash — the same answer the odd/tagged arm gives,
+        // minus the tag. It reached `$hashv` because a witness claimed
+        // "pointer" of it; that is a separate defect, but hashing 36 as 36 is
+        // the RIGHT answer, not a papered-over one, and it is what stops the
+        // walk from faulting at address 36.
+        lg f "$v"; gg f "$roots"; ins f "i32.lt_u"; ifE f; lg f "$v"; ins f "return"; endB f
     else
         lg f "$v"; ic f 1; ins f "i32.and"
         ifE f; lg f "$v"; ic f 1; ins f "i32.shr_s"; ins f "return"; endB f
@@ -3965,6 +4051,11 @@ let private emitHashv (m : Mod) : unit =
         lg f "$v"; ic f CONST_BASE; ins f "i32.lt_u"; ins f "i32.or"
         lg f "$v"; lg f "$msz"; ins f "i32.ge_u"; ins f "i32.or"
         ifE f; lg f "$v"; ins f "return"; endB f
+    // FPP_HASHCHK=1: name the value and the header before trusting it. hashv
+    // treats ANY even in-memory word as an object, so a stale reference or a
+    // corrupted word faults here with only a wasm offset to show for it.
+    if System.Environment.GetEnvironmentVariable "FPP_HASHCHK" = "1" then
+        (lg f "$v"; ic f 1; (if gc then gg f "$sp" else ic f 0); callf f "$fpchkobj")
     lg f "$v"; mem f "i32.load"; ls f "$cid"
     // IDENTITY DISPATCH: a class that declares GetHashCode hashes by THAT —
     // equal-by-Equals values must hash equal, and the structural fold over a
@@ -4244,6 +4335,11 @@ let private freeVars (st : St) (bound : Dict<string, bool>) (body : Expr) : (str
 
 // discover every nested lambda, curry to unary, name it, record its
 // captures — the same lifting the wasm-GC backend does.
+/// The stamp arguments of the declaration currently being WALKED for lambdas.
+/// Set by the discovery driver, which is the last place the owning decl is
+/// known: lifting runs as its own pass over every decl, and emission happens
+/// later still, from `st.Lams` alone.
+let mutable private curDiscStamp : string list = []
 let rec private discover (st : St) (e : Expr) : unit =
     match e with
     | ELam ([ (pv, psch) ], body) ->
@@ -4258,6 +4354,7 @@ let rec private discover (st : St) (e : Expr) : unit =
             let ck = cp + ":" + string co
             (match dictTryFind st.BinderTys ck with Some t -> dictSet capTys ck t | None -> ())
         dictSet st.LamCapTys name capTys
+        dictSet st.LamStamp name curDiscStamp
         vecAdd st.Lams (name, (pv, psch), body, caps)
         discover st body
     | ELam ((pv, psch) :: rest, body) ->
@@ -5113,6 +5210,13 @@ type private LowCtx =
       /// `<-` writes through, every safepoint reloads the register from the
       /// GC-updated slot. The register stays the read home (LGet, no branch).
       mutable SlottedGen : (int * int * int) list
+      /// the ONE register holding the uniform (`obj`, refMask 1) witness that
+      /// every by-value struct's REFERENCE leaves root through in this body.
+      /// -1 until some leaf needs it; the preamble seeds it iff it was claimed.
+      /// One per function rather than one per struct: the witness is the same
+      /// compile-time constant for every such leaf, and a register apiece would
+      /// be a local per struct variable for no difference in what is stored.
+      mutable RefLeafWit : int
       mutable NReg : int }
 
 /// ctx.Regs read WITHOUT the Dictionary indexer: under the linear
@@ -5189,6 +5293,26 @@ let private storLTy (k : string) : (LTy * int) option =
 // f64/i64 stay wide; a packed narrow int or f32-bits is just an i32 word.
 let private storValTy (sty : LTy) : LTy = match sty with F64 -> F64 | I64 -> I64 | F32 -> F32 | _ -> W
 
+/// The storage of a by-value struct LEAF. A scalar rides its own width; a
+/// REFERENCE leaf rides one uniform word, which is the same thing it rides
+/// inside the heap object — the layout is identical either way, and that is
+/// what lets a stack-resident block be described to the collector by the
+/// object's own tid.
+///
+/// `storLTy` stays the test for "is this a scalar", which is a DIFFERENT
+/// question and is asked all over this file (an array element's packing, a
+/// blittable payload's eligibility). Widening it to answer for references
+/// would silently reclassify all of those, so the by-value ABI gets its own
+/// accessor and every other reader keeps the narrow one.
+let private leafStor (kind : string) : LTy * int =
+    match storLTy kind with
+    | Some p -> p
+    | None -> (W, 4)
+
+/// a by-value struct leaf that is a REFERENCE rather than a scalar — one
+/// uniform word the collector must trace and update
+let private leafIsRef (kind : string) : bool = (storLTy kind).IsNone
+
 // ---- byref-as-stack-offset ------------------------------------------------
 //
 // A byref is a heap CELL (or a closure VIEW) so that ESCAPES are sound — but
@@ -5203,9 +5327,14 @@ let private storValTy (sty : LTy) : LTy = match sty with F64 -> F64 | I64 -> I64
 // Sound because of three restrictions, each load-bearing:
 //  * payload BLITTABLE (all-scalar): `$ssp` is unscanned, and a heap ref
 //    in an unscanned slot is an untraced edge — stale under mmc even when
-//    the pointee survives (the ref-holding version is the POD-frame root
-//    mechanism the C backend already uses; wiring it here is the planned
-//    second stage).
+//    the pointee survives. A ref-holding payload falls back to "#r", ONE
+//    uniform word in a rooted slot, which is sound and is what a canonical
+//    clone's `'a` rides anyway. (This is not the same question as the
+//    by-value struct ABI, which DOES carry reference leaves now: there the
+//    leaves live in wasm locals the shadow stack roots, and the `$ssp`
+//    block only ever holds them where nothing can collect. Here the slot
+//    address itself is handed to a callee and outlives the spill, so the
+//    same argument does not apply.)
 //  * callee param NON-ESCAPING: its only uses are the two dispatch shapes
 //    Lower emits. A stored offset would dangle into reused stack memory.
 //  * caller local UNCAPTURED and its view used ONLY as such arguments: an
@@ -5827,10 +5956,105 @@ let private podTid (st : St) (key : string) (layout : Dict<string, int * string>
             (entries |> List.map (fun (o, k) -> string o + ":" + string k) |> String.concat " ")
     t
 
+/// the inline layout and STRIDE of a packed array's element.
+///
+/// This used to demand `firstRefWord = size / 4` — no reference leaves — so an
+/// array of a ref-carrying struct was an array of POINTERS and every store
+/// allocated an element object. The collector was always able to do better:
+/// its POD_ARRAY walk takes an element's ref-offset map and visits exactly
+/// those words in every element, which is the same precision a struct object
+/// gets. So the element rides inline whatever it holds, and `gcPodArrTidReg`
+/// hands the collector the map.
+/// A RECORD IS A VALUE TYPE ONLY WHEN IT SAYS `[<Struct>]`.
+///
+/// Packing an element inline makes the array store a COPY, which is the right
+/// answer for a value type and the wrong one for a reference: F# stores the
+/// reference, so `arr.[0] <- r; r.A <- 99` shows through the array, and a
+/// packed element does not.
+///
+/// This used to ask `RecPod` alone, which is filled for plain records as well —
+/// so a plain ALL-SCALAR record was packed and silently copied. `sarr.[0] <- s;
+/// s.A <- 99` read 1 here and 99 in fsi, with nothing reported. The by-value
+/// ABI never had this bug because `structAbiOf` goes through `RecFieldTys`,
+/// which lists `[<Struct>]` records only; this is the same discriminator, asked
+/// unconditionally.
+///
+/// It is not a performance question. Everything that wants packing already
+/// declares the attribute — the benchmarks that pack (read, shapes, vertices)
+/// and every gate that measures zero allocation — so opting in is what the
+/// sources already do, and inferring it from "the fields happen to be scalars"
+/// only ever changed the meaning of programs that did not ask.
 let private podArrOf (st : St) (kind : string) : (Dict<string, int * string> * int) option =
     match dictTryFind st.RecPod kind with
-    | Some (layout, size, firstRefWord) when firstRefWord = size / 4 -> Some (layout, size - HDR)
+    | Some (layout, size, _) when (dictTryFind st.RecFieldTys kind).IsSome ->
+        Some (layout, size - HDR)
     | _ -> None
+
+/// a DECLARED field that is a REFERENCE: neither a scalar nor an inline
+/// struct. `leafIsRef` is the LEAF test — correct for anything `structAbiOf`
+/// or `podLayoutLeaves` produced, because those have already spliced nested
+/// structs into leaves — and it is too loose against a DECLARED-field layout,
+/// where a nested struct field has no scalar storage either. Treating one as a
+/// pointer word is how KNOWN-ISSUES #27 happened.
+let private fieldIsRef (st : St) (kind : string) : bool =
+    let r =
+        (storLTy kind).IsNone
+        && (layInlineFields (fun n -> dictTryFind st.RecFieldTys n) 0 kind).IsNone
+    // …and then SAY WHICH REFERENCE, because the test above is a negative one.
+    // "Not a scalar and not an inline struct" is true of every class, union,
+    // plain record, string, array, interface and type variable — and equally
+    // true of a representation nobody classified, which then rides out as a
+    // pointer word with no one the wiser. That is the shape of KNOWN-ISSUES
+    // #27, and the shape of every bug in this file where a raw word was
+    // handed to the collector as an edge.
+    //
+    // Unrecognized still answers REFERENCE — for TRACING that is the safe
+    // direction, since scanning a word that is not an edge is a miss and
+    // skipping one that is loses the object. But it no longer does so
+    // silently: `fpp check --strict` and FPP_LINWARN report it, so a new
+    // representation arriving here is a warning rather than a corruption.
+    if r then
+        let known =
+            kind = "string" || kind = "obj" || kind = "?"
+            || kind.EndsWith "[]" || kind.StartsWith "?"
+            || (dictTryFind st.ClassNames kind).IsSome
+            || (dictTryFind st.RecFields kind).IsSome
+            || (dictTryFind st.UnionTag kind).IsSome
+            || (dictTryFind st.Collapse kind).IsSome
+            // a GENERIC INSTANTIATION ("Node$<int>", "HashSet<'a>"): the base
+            // name is what the tables are keyed by, and this is `layStripGen`
+            // spelled out because that helper is defined further down.
+            || kind.Contains "<"
+        if System.Environment.GetEnvironmentVariable "FPP_FIELDKIND" = "1" then
+            eprintfn "FIELDREF %s known=%b" kind known
+        if not known then
+            vecAdd st.Warnings
+                ("field kind '" + kind + "' is emitted as a POINTER because nothing "
+                 + "classified it — not a scalar, not an inline struct, and not a "
+                 + "known reference form (in " + curFnDbg + ")")
+    r
+
+/// the ELEMENT-RELATIVE byte offsets of a packed element's reference leaves.
+/// Empty for an all-scalar element, which is what keeps those arrays on the
+/// cheaper SCALAR_ARRAY kind the collector skips entirely.
+let private podArrRefoffs (st : St) (ek : string) : int list =
+    match podArrOf st ek with
+    | None -> []
+    | Some (layout, _) ->
+        podLayoutLeaves st layout
+        |> List.filter (fun (_, k) -> leafIsRef k)
+        |> List.map (fun (off, _) -> off - HDR)
+        |> List.sortWith (fun a b -> if a < b then 0 - 1 elif a > b then 1 else 0)
+
+/// THE ONE place a packed array's tid is chosen. An element with reference
+/// leaves is a POD_ARRAY carrying the map; an all-scalar one stays a
+/// SCALAR_ARRAY the collector never looks inside. Registering the wrong kind
+/// here is an untraced edge per element, so there is deliberately no second
+/// caller that decides it.
+let private podArrTid (st : St) (ek : string) (stride : int) : int =
+    match podArrRefoffs st ek with
+    | [] -> gcArrTidReg st ("pa:" + ek) stride FK_SCALAR_ARRAY
+    | refs -> gcPodArrTidReg st ("pa:" + ek) stride refs
 // A record name that NO decl declared: a Canon (unstamped) body builds
 // `StructTuple2$<Node$<Index.ElementOperation$<#42>>.bool>`, while every stamped
 // twin of it IS registered, with the scalars-first inline layout. The name
@@ -6614,7 +6838,19 @@ let private uniformWitnessWhy (st : St) (why : string) : LExpr =
     // instantiation was never recorded — is a different thing and a wrong one:
     // it pre-empts this fallback chain, and the `unsigned` suite trapped and
     // `typeName` on a string went blank the moment it was tried.
-    witnessPtrRMKT st 4 4 1 5 "obj"
+    //
+    // FPP_WITTRAP=1 makes each site ANNOUNCE ITSELF WHEN IT RUNS. The static
+    // census (FPP_WITSTRICT) counts sites the emitter WROTE, which is not the
+    // same question: a canonical generic body is emitted for every generic
+    // value and entered only if something actually calls the unstamped copy.
+    // Deciding whether a fallback is a defect or a dead body by reading the
+    // count is how "45 uniform witnesses" got recorded as a defect it was not.
+    if System.Environment.GetEnvironmentVariable "FPP_WITTRAP" = "1" then
+        LDo ([ LCallVoidS ("$eprints",
+                           [ lowStrConst st ("\"WITRAN " + curFnDbg + " " + curChannelKind
+                                             + " " + why + "\\n\"") ]) ],
+             witnessPtrRMKT st 4 4 1 5 "obj")
+    else witnessPtrRMKT st 4 4 1 5 "obj"
 let private uniformWitness (st : St) : LExpr = uniformWitnessWhy st "?"
 
 /// The witness for the j-th class type parameter inside a STAMPED clone: its
@@ -6855,6 +7091,18 @@ let private structAbiOf (st : St) (tyName : string) : (string * int * LTy * stri
                          | Some (inner, _, _), Some innerFs when
                                  (layInlineFields (fun n -> dictTryFind st.RecFieldTys n) 0 k).IsSome ->
                              walk (prefix + fn + ".") inner innerFs (off - HDR)
+                         // A REFERENCE LEAF IS A LEAF. Not a scalar and not an
+                         // inline struct, so it is a class, a string, a list, an
+                         // array or a union: one uniform word, at the same
+                         // offset it occupies inside the heap object. It rides
+                         // the by-value ABI like any other leaf; what makes that
+                         // sound is that the block it lives in is described to
+                         // the collector (see `podPush`), so the word is traced
+                         // and UPDATED rather than being an untraced edge.
+                         | _ when (layInlineFields (fun n -> dictTryFind st.RecFieldTys n) 0 k).IsNone ->
+                             vecAdd acc (prefix + fn, off, W, k)
+                         // an inline struct we could not lay out — a shape
+                         // question, and still a refusal
                          | _ -> ok <- false)
                 | None -> ok <- false
         walk "" layout fs 0
@@ -6870,38 +7118,50 @@ let private structAbiOf (st : St) (tyName : string) : (string * int * LTy * stri
         // `ok` still gates the walk: a field with no inline layout at all
         // cannot be passed in registers, and that is a shape question rather
         // than a size one.
-        // NO REFERENCE MAY TAKE THE BY-VALUE ABI. A by-value struct's fields
-        // live in wasm locals and its RESULT is written through a destination
-        // on `$ssp` — a region the collector never scans, and `fpprt_frame_push`
-        // (the mechanism for registering a stack struct's reference slots) is
-        // imported and never called. So a reference in there would be invisible
-        // for as long as the struct is in flight.
+        // A REFERENCE LEAF IS ALLOWED, and the collector is told about it.
         //
-        // Today that cannot happen: the walk above sets `ok <- false` on any
-        // leaf without an inline primitive form, and `podArrOf` separately
-        // demands `firstRefWord = size/4`. But both are EMERGENT — a future
-        // widening of the layout rules could open the hole silently, and the
-        // symptom would be a stale reference with every root, shape and field
-        // audit reading clean. So state the invariant where the decision is
-        // made, and fall back to the heap path if it is ever violated.
-        let hasRefLeaf =
-            match dictTryFind st.RecPod tyName with
-            | Some (_, size, firstRefWord) -> firstRefWord <> size / 4
-            | None -> false
-        (if hasRefLeaf && ok && vecLen acc > 0 then
-            vecAdd st.Warnings
-                ("by-value ABI refused for '" + tyName + "': it carries a REFERENCE leaf, "
-                 + "and the struct-return region is not scanned by the collector"))
-        if not ok || vecLen acc = 0 || hasRefLeaf then None
+        // This used to be a blanket refusal, because a by-value struct's result
+        // is written through a destination on `$ssp` — raw memory the collector
+        // does not scan — so a reference in there was an untraced edge for as
+        // long as the value was in flight, and a STALE one under a moving
+        // collector. The consequence was that `{ Name : string; K : int }` was
+        // heap-allocated on every call and return while `{ X : float; Y : float }`
+        // rode registers: a representation decided by the collector's blind
+        // spot rather than by the type.
+        //
+        // The blind spot is gone. A block holding reference leaves is pushed on
+        // the STACK-STRUCT table (`podPush`) with the tid whose layout it has,
+        // and the collector traces and updates exactly those words — precisely,
+        // never conservatively, so the doubles beside them are still never
+        // looked at. The register-resident leaves are rooted the way every
+        // other live pointer in a frame is.
+        //
+        // What is still refused is a SHAPE the registers cannot describe: a
+        // field with no inline layout at all, which `ok` gates above.
+        // FPP_REFSTRUCT_DBG=1: which types take the by-value ABI carrying
+        // REFERENCE leaves, and how many. A soundness claim about this path is
+        // worth nothing without knowing the path was taken.
+        (if ok && vecLen acc > 0
+            && System.Environment.GetEnvironmentVariable "FPP_REFSTRUCT_DBG" = "1" then
+            let nref = vecToList acc |> List.filter (fun (_, _, _, k) -> leafIsRef k) |> List.length
+            if nref > 0 then
+                eprintfn "REFSTRUCTABI %s: %d leaves, %d of them REFERENCES" tyName (vecLen acc) nref)
+        if not ok || vecLen acc = 0 then None
         else
             Some (vecToList acc
                   |> List.sortWith (fun (_, a, _, _) (_, b, _, _) -> if a < b then 0 - 1 elif a > b then 1 else 0))
     | _ -> None
 
 /// FPP_BYREF=1 turns the pointer convention on; FPP_BYREF_MIN sets the leaf
-/// count from which it applies. A struct with a by-value ABI is ALL-SCALAR by
-/// construction (`structAbiOf` fails on a field with no storage kind), so the
-/// slot can live on the raw `$ssp` region the collector never scans.
+/// count from which it applies. The spill slot lives on the raw `$ssp` region
+/// the collector never scans, so it may hold SCALARS ONLY.
+///
+/// That used to be true of every by-value struct by construction. It is not
+/// any more — the ABI carries reference leaves now, which are sound because
+/// they ride wasm locals the shadow stack roots, an argument that does NOT
+/// carry over here: this convention writes the leaves into `$ssp` and hands
+/// the address to a callee, so a reference would sit unscanned for the whole
+/// call. A ref-carrying struct is therefore excluded at the eligibility test.
 let private byrefOn : bool =
     System.Environment.GetEnvironmentVariable "FPP_BYREF" = "1"
 
@@ -7441,6 +7701,40 @@ let private rootActiveGen (ctx : LowCtx) (inner : LExpr) : LExpr =
                    [ LSet (wReg r, LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]), 0)) ]) ])
         LDo (pushes @ [ LSet (wReg res, inner) ] @ reloads, LGet (wReg res))
 
+/// The REFERENCE leaves of a by-value struct variable, as the (register,
+/// witness) pairs `ctx.ActiveGen` wants, plus the statement that seeds the
+/// witness register.
+///
+/// A by-value struct's leaves ride wasm locals, and a local is invisible to the
+/// collector: across a safepoint the pointee moves and the leaf is left naming
+/// the old address. That is why the by-value ABI used to refuse a struct with a
+/// reference in it altogether. It does not any more, so the leaves have to be
+/// rooted, and ActiveGen is exactly the mechanism — it PUSHES each register
+/// before the safepoint and RELOADS it after, so every existing reader of the
+/// leaf keeps reading the register and needs no change.
+///
+/// The witness is the uniform `obj` one, whose refMask is 1: these registers
+/// are references by construction (`leafIsRef` decided that at layout time), so
+/// the rooting is unconditional and the conditional machinery just agrees.
+/// Reusing ActiveGen rather than adding an unconditional list keeps ONE
+/// push/pop discipline in the frame — two would have to interleave exactly, and
+/// a shadow stack whose pops do not mirror its pushes is the failure this file
+/// already carries a long note about.
+let private structRefLeafGens (ctx : LowCtx) (st : St) (tn : string)
+                              (fmap : Dict<string, int>) : (int * int) list =
+    match structAbiOf st tn with
+    | None -> []
+    | Some fields ->
+        let refs = fields |> List.filter (fun (_, _, _, k) -> leafIsRef k)
+        if List.isEmpty refs then []
+        else
+            if ctx.RefLeafWit < 0 then ctx.RefLeafWit <- freshTmp ctx
+            let witR = ctx.RefLeafWit
+            refs |> List.choose (fun (fn, _, _, _) ->
+                match dictTryFind fmap fn with
+                | Some r -> Some (r, witR)
+                | None -> None)
+
 // A reassigned generic mutable is rooted through a PERSISTENT slot instead of
 // ActiveGen's clobbering snapshot. `slotGenRaw` is the guard "the witness says
 // raw" — the slot is only pushed/written/reloaded/popped in the ELSE (ref) arm,
@@ -7721,6 +8015,15 @@ let rec private podFlatFields (st : St) (layout : Dict<string, int * string>)
                         match podFlatFields st inner innerOrder (baseOff + off - HDR) innerFlds with
                         | Some more -> Some (got @ more)
                         | None -> None
+                    // a REFERENCE leaf is a leaf: one uniform word, written
+                    // straight into the element like any other. It used to fall
+                    // through to None, which sent the whole store down the
+                    // materialising path — one heap object per element write,
+                    // 16 bytes measured, for a value that is copied and dropped.
+                    // The store site roots these across the remaining field
+                    // evaluations; see the EIndexSet arm.
+                    | _ when (layInlineFields (fun n -> dictTryFind st.RecFieldTys n) 0 kind).IsNone ->
+                        Some (got @ [ (baseOff + off, kind, fe) ])
                     | _ -> None
             | _ -> None
         List.fold step (Some []) order
@@ -7929,7 +8232,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
              let aliased = brAliasSub (key pv) aliasV e
              let addr = LPrim (SubW, [ brParamVal ctx pv pReg; LConstW 1 ])
              let tagged = LPrim (AndW, [ brParamVal ctx pv pReg; LConstW 1 ])
-             let (sty, _) = optGet (storLTy kind)
+             let (sty, _) = leafStor kind
              let pre = LSet (wReg ar, LGet (wReg pReg))
              (match kind with
               | "float" | "double" | "int64" | "uint64" | "float32" | "single" ->
@@ -7999,7 +8302,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                           binds
                           @ (fields |> List.map (fun (fn2, off, vty, kind) ->
                                  let r = match dictTryFind fmap fn2 with Some r -> r | None -> 0
-                                 let (sty, _) = optGet (storLTy kind)
+                                 let (sty, _) = leafStor kind
                                  LStore (sty, addr, off, LGet { Id = r; RTy = vty })))
                       | None ->
                           err st ("wasm-linear LowIR: $broff write payload has no layout: " + tn)
@@ -8037,8 +8340,8 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                    | Some fields, Some (layout, size, firstRefWord) ->
                        let items =
                            fields |> List.map (fun (_, off, vty, kind) ->
-                               let (sty, _) = optGet (storLTy kind)
-                               (off, sty, vty, false, LLoad (sty, addr, off)))
+                               let (sty, _) = leafStor kind
+                               (off, sty, vty, leafIsRef kind, LLoad (sty, addr, off)))
                        let c = cidRec st tn
                        let r = freshTmp ctx
                        LDo ([ pre
@@ -8850,7 +9153,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                 | None -> false) ->
         let (layout, stride) = optGet (podArrOf st ek)
         let (off, kind) = optGet (dictTryFind layout fname)
-        let (sty, _) = optGet (storLTy kind)
+        let (sty, _) = leafStor kind
         let vty = storValTy sty
         let arrE = coreToLowE ctx arr
         let iE = coreToLowE ctx i
@@ -8883,24 +9186,43 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
              @ boundsGuard ctx idxNode ar ir
              @ [ LSet ({ Id = fv; RTy = vty }, LLoad (sty, LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW stride ]) ]), ARRHDR + off - HDR)) ],
              storBox ctx kind (LGet { Id = fv; RTy = vty }))
+    // `a.[i].F <- v` on a packed element, for a SCALAR or a REFERENCE field.
+    // The reference case was missing, and the fallback it dropped through to
+    // mutated a materialised COPY of the element: `a2.[0].V <- "fiftyfive"`
+    // compiled, ran, and left "five" in the array. Silent, and only reachable
+    // once a ref-carrying struct could be packed at all.
     | EFieldSet (EIndex (ek, arr, i), fname, _, v) when
             (podArrOf st ek).IsSome
             && (match podArrOf st ek with
                 | Some (layout, _) ->
-                    (match dictTryFind layout fname with Some (_, k) -> (storLTy k).IsSome | None -> false)
+                    (match dictTryFind layout fname with
+                     | Some (_, k) -> (storLTy k).IsSome || fieldIsRef st k
+                     | None -> false)
                 | None -> false) ->
         let (layout, stride) = optGet (podArrOf st ek)
         let (off, kind) = optGet (dictTryFind layout fname)
-        let (sty, _) = optGet (storLTy kind)
+        let (sty, _) = leafStor kind
         let vty = storValTy sty
-        let fv = freshTmpT ctx vty
         let ar = freshTmp ctx
         let ir = freshTmp ctx
-        LDo ([ LSet ({ Id = fv; RTy = vty }, storUnbox kind (coreToLowE ctx v))
-               LSet (wReg ar, coreToLowE ctx arr)
-               LSet (wReg ir, (coreToLowE ctx i))
-               LStore (sty, LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW stride ]) ]), ARRHDR + off - HDR, LGet { Id = fv; RTy = vty }) ],
-             lowInt 0)
+        let elemAddr = LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW stride ]) ])
+        if fieldIsRef st kind then
+            // the value is a POINTER and the array base is bound AFTER it, so
+            // it rides the shadow stack across those evaluations and is popped
+            // into the element once the address is fixed — the same discipline
+            // the whole-element store uses
+            LDo (gcPushAt "podfldset" (coreToLowE ctx v)
+                 @ [ LSet (wReg ar, coreToLowE ctx arr)
+                     LSet (wReg ir, (coreToLowE ctx i)) ]
+                 @ gcPopInto elemAddr (ARRHDR + off - HDR),
+                 lowInt 0)
+        else
+            let fv = freshTmpT ctx vty
+            LDo ([ LSet ({ Id = fv; RTy = vty }, storUnbox kind (coreToLowE ctx v))
+                   LSet (wReg ar, coreToLowE ctx arr)
+                   LSet (wReg ir, (coreToLowE ctx i))
+                   LStore (sty, elemAddr, ARRHDR + off - HDR, LGet { Id = fv; RTy = vty }) ],
+                 lowInt 0)
     // a field of a by-value struct GLOBAL is a global read
     // a SCALAR LEAF of a by-value struct global is a global read. The guard
     // has to check the field IS a leaf: a NESTED struct field (`s.Center`,
@@ -8977,7 +9299,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             optGet (structAbiOf st tn)
             |> List.filter (fun (n, _, _, _) -> n.StartsWith (fname + "."))
             |> List.map (fun (n, off2, vty, kind) ->
-                let (isty, _) = optGet (storLTy kind)
+                let (isty, _) = leafStor kind
                 (off2 - offF + HDR, isty, storValTy isty, false,
                  LGet { Id = optGet (dictTryFind fmap n); RTy = vty }))
         lowPodBuild ctx fty items
@@ -9004,7 +9326,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             (match podChainElem st e with Some (_, _, _, _, ty) -> (storLTy ty).IsSome | None -> false) ->
         let (ek, arr, i, off, kind) = optGet (podChainElem st e)
         let (_, stride) = optGet (podArrOf st ek)
-        let (sty, _) = optGet (storLTy kind)
+        let (sty, _) = leafStor kind
         let vty = storValTy sty
         let arrE = coreToLowE ctx arr
         let iE = coreToLowE ctx i
@@ -9046,7 +9368,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
     | EField (EField (_, _, _), _, _) when
             (match podChain st e with Some (_, _, ty) -> (storLTy ty).IsSome | None -> false) ->
         let (b, off, kind) = optGet (podChain st e)
-        let (sty, _) = optGet (storLTy kind)
+        let (sty, _) = leafStor kind
         let vty = storValTy sty
         let fv = freshTmpT ctx vty
         LDo ([ LSet ({ Id = fv; RTy = vty }, LLoad (sty, coreToLowE ctx b, off)) ], storBox ctx kind (LGet { Id = fv; RTy = vty }))
@@ -9123,7 +9445,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
              | Some (_, _, ty) -> (storLTy ty).IsSome
              | None -> false) ->
         let (b, off, kind) = optGet (podChain st (EField (tgt, fname, owner)))
-        let (sty, _) = optGet (storLTy kind)
+        let (sty, _) = leafStor kind
         let vty = storValTy sty
         let fv = freshTmpT ctx vty
         let rr = freshTmp ctx
@@ -9231,8 +9553,8 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         // LEAVES, not declared fields: a nested struct field has no storage type
         // of its own, its scalars do
         let items = podLayoutLeaves st layout |> List.map (fun (off, kind) ->
-            let (sty, _) = optGet (storLTy kind)
-            (off, sty, storValTy sty, false, LLoad (sty, elemBase, ARRHDR + off - HDR)))
+            let (sty, _) = leafStor kind
+            (off, sty, storValTy sty, leafIsRef kind, LLoad (sty, elemBase, ARRHDR + off - HDR)))
         LDo ([ LSet (wReg ar, coreToLowE ctx arr); LSet (wReg ir, (coreToLowE ctx i)) ]
              @ boundsGuard ctx e ar ir, lowPodBuild ctx ek items)
     // the literal's fields go straight into the slot — no object to copy out of
@@ -9240,21 +9562,68 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let (_, stride) = optGet (podArrOf st ek)
         // each value lands in a typed local FIRST, so a field expression that
         // allocates cannot move the array between the base bind and the store
+        // A REFERENCE leaf cannot sit in a plain local here. The field values
+        // are all evaluated BEFORE the base is bound, so a later field that
+        // allocates would move the pointee and leave an earlier ref value
+        // naming the old address — and the array base is bound after them, so
+        // it cannot be rooted instead. Refs therefore ride the shadow stack
+        // across the remaining evaluations and are popped into their slots
+        // once the base is fixed, LIFO. That is exactly what `lowPodBuildAt`
+        // does around its own allocation.
+        let planned = optGet (podElemFlat st ek flds)
         let vals =
-            optGet (podElemFlat st ek flds) |> List.map (fun (off, kind, fe) ->
-                let (sty, _) = optGet (storLTy kind)
+            planned |> List.map (fun (off, kind, fe) ->
+                let isRef = leafIsRef kind
+                let (sty, _) = leafStor kind
                 let vty = storValTy sty
-                let id = freshTmpT ctx vty
-                (off, sty, LSet ({ Id = id; RTy = vty }, storUnbox kind (coreToLowE ctx fe)),
-                 LGet { Id = id; RTy = vty }))
+                if isRef then
+                    (off, sty, true, gcPushAt "podelemfld" (coreToLowE ctx fe), LConstW 0)
+                else
+                    let id = freshTmpT ctx vty
+                    (off, sty, false,
+                     [ LSet ({ Id = id; RTy = vty }, storUnbox kind (coreToLowE ctx fe)) ],
+                     LGet { Id = id; RTy = vty }))
         let ar = freshTmp ctx
         let ir = freshTmp ctx
         let elemBase = LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW stride ]) ])
-        LDo ((vals |> List.map (fun (_, _, ev, _) -> ev))
+        LDo ((vals |> List.collect (fun (_, _, _, ev, _) -> ev))
              @ [ LSet (wReg ar, coreToLowE ctx arr); LSet (wReg ir, (coreToLowE ctx i)) ]
              @ boundsGuard ctx e ar ir
-             @ (vals |> List.map (fun (off, sty, _, v) -> LStore (sty, elemBase, ARRHDR + off - HDR, v))),
+             // pops mirror the pushes, so the refs come back in REVERSE order
+             @ (vals |> List.rev |> List.collect (fun (off, _, isRef, _, _) ->
+                    if isRef then gcPopInto elemBase (ARRHDR + off - HDR) else []))
+             @ (vals |> List.collect (fun (off, sty, isRef, _, v) ->
+                    if isRef then [] else [ LStore (sty, elemBase, ARRHDR + off - HDR, v) ])),
              lowInt 0)
+    // THE VALUE IS ALREADY IN REGISTERS. A by-value struct variable stored into
+    // a packed element used to be MATERIALISED first — one heap object per
+    // write, built only to have its leaves copied out and be dropped. Measured
+    // at 32 bytes per write for a three-leaf scalar struct, which is more than
+    // the ref-carrying one costs; this is not a reference problem, it is the
+    // arm below never asking whether the value was already flat.
+    //
+    // Nothing allocates between the base bind and the stores, so the leaf
+    // registers cannot go stale inside this sequence — and a REFERENCE leaf's
+    // register is current on entry, since ActiveGen reloads it after every
+    // safepoint that precedes this one.
+    | EIndexSet (ek, arr, i, (EVar (sv, _) | EVarI (sv, _, _))) when
+            (podArrOf st ek).IsSome
+            && (match dictTryFind ctx.StructVars (key sv) with
+                | Some (tn, _) -> tn = ek
+                | None -> false) ->
+        let (_, stride) = optGet (podArrOf st ek)
+        let (_, fmap) = optGet (dictTryFind ctx.StructVars (key sv))
+        let ar = freshTmp ctx
+        let ir = freshTmp ctx
+        let elemBase = LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW stride ]) ])
+        let copies =
+            optGet (structAbiOf st ek)
+            |> List.map (fun (fn, off, vty, kind) ->
+                let (sty, _) = leafStor kind
+                let r = match dictTryFind fmap fn with Some r -> r | None -> 0
+                LStore (sty, elemBase, ARRHDR + off - HDR, LGet { Id = r; RTy = vty }))
+        LDo ([ LSet (wReg ar, coreToLowE ctx arr); LSet (wReg ir, (coreToLowE ctx i)) ]
+             @ boundsGuard ctx e ar ir @ copies, lowInt 0)
     | EIndexSet (ek, arr, i, v) when (podArrOf st ek).IsSome ->
         let (layout, stride) = optGet (podArrOf st ek)
         let order = match dictTryFind st.RecFields ek with Some o -> o | None -> []
@@ -9263,7 +9632,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let ir = freshTmp ctx
         let elemBase = LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW stride ]) ])
         let copies = podLayoutLeaves st layout |> List.map (fun (off, kind) ->
-            let (sty, _) = optGet (storLTy kind)
+            let (sty, _) = leafStor kind
             LStore (sty, elemBase, ARRHDR + off - HDR, LLoad (sty, LGet (wReg vr), off)))
         LDo ([ LSet (wReg vr, coreToLowE ctx v); LSet (wReg ar, coreToLowE ctx arr); LSet (wReg ir, (coreToLowE ctx i)) ]
              @ boundsGuard ctx e ar ir @ copies, lowInt 0)
@@ -9278,7 +9647,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let cnt = freshTmp ctx
         let bs = freshTmp ctx
         let alloc =
-            if gc then LCall ("$fpallocn", [ LConstW (gcArrTidReg ctx.LSt ("pa:" + ek) stride FK_SCALAR_ARRAY); LGet (wReg cnt) ])
+            if gc then LCall ("$fpallocn", [ LConstW (podArrTid ctx.LSt ek stride); LGet (wReg cnt) ])
             else LAlloc (LPrim (AddW, [ LConstW ARRHDR; LPrim (MulW, [ LGet (wReg cnt); LConstW stride ]) ]))
         LDo ([ LSet (wReg cnt, (coreToLowE ctx n))
                LSet (wReg bs, alloc) ]
@@ -9295,9 +9664,9 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let it = freshTmp ctx
         let elemBase = LPrim (AddW, [ LGet (wReg bs); LPrim (MulW, [ LGet (wReg it); LConstW stride ]) ])
         let copies = podLayoutLeaves st layout |> List.map (fun (off, kind) ->
-            let (sty, _) = optGet (storLTy kind)
+            let (sty, _) = leafStor kind
             LStore (sty, elemBase, ARRHDR + off - HDR, LLoad (sty, LGet (wReg vr), off)))
-        let alloc = if gc then LCall ("$fpallocn", [ LConstW (gcArrTidReg ctx.LSt ("pa:" + ek) stride FK_SCALAR_ARRAY); LGet (wReg cnt) ]) else LAlloc (LPrim (AddW, [ LConstW ARRHDR; LPrim (MulW, [ LGet (wReg cnt); LConstW stride ]) ]))
+        let alloc = if gc then LCall ("$fpallocn", [ LConstW (podArrTid ctx.LSt ek stride); LGet (wReg cnt) ]) else LAlloc (LPrim (AddW, [ LConstW ARRHDR; LPrim (MulW, [ LGet (wReg cnt); LConstW stride ]) ]))
         let stmts =
             [ LSet (wReg cnt, (coreToLowE ctx n)); LSet (wReg vr, coreToLowE ctx init) ]
             @ (if gc then spushCheckedAt "vr" (LGet (wReg vr)) else [])
@@ -9312,9 +9681,9 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let order = match dictTryFind st.RecFields ek with Some o -> o | None -> []
         let n = List.length xs
         let bs = freshTmp ctx
-        let alloc = if gc then LCall ("$fpallocn", [ LConstW (gcArrTidReg ctx.LSt ("pa:" + ek) stride FK_SCALAR_ARRAY); LConstW n ]) else LAlloc (LConstW (ARRHDR + n * stride))
+        let alloc = if gc then LCall ("$fpallocn", [ LConstW (podArrTid ctx.LSt ek stride); LConstW n ]) else LAlloc (LConstW (ARRHDR + n * stride))
         let copyFields eb vr = podLayoutLeaves st layout |> List.map (fun (off, kind) ->
-            let (sty, _) = optGet (storLTy kind)
+            let (sty, _) = leafStor kind
             LStore (sty, eb, ARRHDR + off - HDR, LLoad (sty, LGet (wReg vr), off)))
         if gc then
             // materialise + PUSH every element record BEFORE the array alloc (each
@@ -9344,7 +9713,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
     // f32-reinterpret. `int`/`char`/`bool`/`nativeint` stay generic tagged words.
     | EArray (k, xs) when (storLTy (storKindRes ctx.LSt k)).IsSome ->
         let k = storKindRes ctx.LSt k
-        let (sty, w) = optGet (storLTy k)
+        let (sty, w) = leafStor k
         let vty = storValTy sty
         let n = List.length xs
         let vregs = xs |> List.map (fun _ -> freshTmpT ctx vty)
@@ -9358,7 +9727,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         LDo (evals @ [ LSet (wReg bs, alloc) ] @ hdr @ stores, LGet (wReg bs))
     | EIndex (k, arr, i) when (storLTy (storKindRes ctx.LSt k)).IsSome ->
         let k = storKindRes ctx.LSt k
-        let (sty, w) = optGet (storLTy k)
+        let (sty, w) = leafStor k
         let vty = storValTy sty
         let ir = freshTmp ctx
         let fv = freshTmpT ctx vty
@@ -9379,7 +9748,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
              storBox ctx k (LGet { Id = fv; RTy = vty }))
     | EIndexSet (k, arr, i, v) when (storLTy (storKindRes ctx.LSt k)).IsSome ->
         let k = storKindRes ctx.LSt k
-        let (sty, w) = optGet (storLTy k)
+        let (sty, w) = leafStor k
         let vty = storValTy sty
         let fv = freshTmpT ctx vty
         let ir = freshTmp ctx
@@ -9494,7 +9863,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         LPrim (MulW, [ LLoad (W, coreToLowE ctx arr, HDR); LConstW w ])
     | EArrayCreate (k, n, init) when (storLTy (storKindRes ctx.LSt k)).IsSome ->
         let k = storKindRes ctx.LSt k
-        let (sty, w) = optGet (storLTy k)
+        let (sty, w) = leafStor k
         let vty = storValTy sty
         let cnt = freshTmp ctx
         let fv = freshTmpT ctx vty
@@ -9585,7 +9954,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
              let fields = optGet (structAbiOf ctx.LSt tn)
              let items =
                  fields |> List.map (fun (fn, off, vty, kind) ->
-                     let (sty, _) = optGet (storLTy kind)
+                     let (sty, _) = leafStor kind
                      (off, sty, vty, false,
                       LGet { Id = (match dictTryFind fmap fn with Some r -> r | None -> 0); RTy = vty }))
              let br = freshTmp ctx
@@ -9613,7 +9982,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
              // header earlier
              LDo ([ LSet (wReg pr, LPrim (SubW, [ coreToLowE ctx pe; LConstW HDR ])) ]
                   @ (fields |> List.map (fun (fn, off, vty, kind) ->
-                        let (sty, _) = optGet (storLTy kind)
+                        let (sty, _) = leafStor kind
                         LSet ({ Id = (match dictTryFind fmap fn with Some r -> r | None -> 0); RTy = vty },
                               LLoad (sty, LGet (wReg pr), off))))
                   @ (if gc then [ LCallVoidS ("$fppunpin", [ LGet (wReg pr) ]) ] else []), lowInt 0)
@@ -10413,12 +10782,12 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                        let spill =
                            fields |> List.map (fun (fn2, off, vty, kind) ->
                                let r = match dictTryFind fmap fn2 with Some r -> r | None -> 0
-                               let (sty, _) = optGet (storLTy kind)
+                               let (sty, _) = leafStor kind
                                LStore (sty, LGet (wReg slot), off, LGet { Id = r; RTy = vty }))
                        let reload =
                            fields |> List.map (fun (fn2, off, vty, kind) ->
                                let r = match dictTryFind fmap fn2 with Some r -> r | None -> 0
-                               let (sty, _) = optGet (storLTy kind)
+                               let (sty, _) = leafStor kind
                                LSet ({ Id = r; RTy = vty }, LLoad (sty, LGet (wReg slot), off)))
                        ctx.BrPost <- ctx.BrPost @ reload @ [ release rsize ]
                        LDo (reserve rsize slot @ spill, taggedOf slot)
@@ -10434,12 +10803,12 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                             let spill =
                                 fields |> List.map (fun (fn2, off, vty, kind) ->
                                     let r = match dictTryFind fmap fn2 with Some r -> r | None -> 0
-                                    let (sty, _) = optGet (storLTy kind)
+                                    let (sty, _) = leafStor kind
                                     LStore (sty, LGet (wReg slot), off, LGet { Id = r; RTy = vty }))
                             let items =
                                 fields |> List.map (fun (_, off, vty, kind) ->
-                                    let (sty, _) = optGet (storLTy kind)
-                                    (off, sty, vty, false, LLoad (sty, LGet (wReg slot), off)))
+                                    let (sty, _) = leafStor kind
+                                    (off, sty, vty, leafIsRef kind, LLoad (sty, LGet (wReg slot), off)))
                             let c = cidRec st tn
                             let rebuilt = lowPodBuildAt ctx (if c >= 0 then "inl:" + string c else "inl@" + tn) c layout size firstRefWord items
                             ctx.BrPost <-
@@ -10585,28 +10954,117 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                 for i in 0 .. n - 1 do
                     if found.IsNone then
                         match List.item i args, prune (List.item i ps) with
-                        | ((EVar (_, _) | EVarI (_, _, _)) as a), TCon (_, targs) when not (List.isEmpty targs) ->
+                        | ((EVar (_, _) | EVarI (_, _, _)) as a), TCon (tcn, targs) when not (List.isEmpty targs) ->
                             let mutable k = 0
                             for t2 in targs do
                                 (match prune t2 with
                                  | TVar tv when found.IsNone && (tv.Id = vid || prunedId tv = pid) ->
-                                     found <- Some (a, k)
+                                     found <- Some (a, k, tcn)
                                  | _ -> ())
                                 k <- k + 1
                         | _ -> ()
                 match found with
                 | None -> None
-                | Some (a, k) ->
+                | Some (a, k, tcn) ->
+                    // TWO SOURCES, and the second was missing.
+                    //
+                    // A STAMPED instance's descriptor names its arguments
+                    // exactly, so `TIW_ARGS[k]` is the witness. A CANONICAL
+                    // instance records none — one shape serves every
+                    // instantiation — and this used to stop there and hand back
+                    // the UNIFORM witness, which asserts "this word is a
+                    // pointer" about something that may be a raw scalar. It is
+                    // the largest single source of uniform fallbacks in the
+                    // adaptive port and in fpp.dom (55 of 78 sites there, 47 of
+                    // them on `Node`2` alone), and it FIRES at runtime.
+                    //
+                    // But a canonical instance does know. It carries its
+                    // class-param witnesses in the construction-time trailing
+                    // area `selfPreamble` already reads, found through the
+                    // WitOff table indexed by the receiver's class id — and that
+                    // area records what was passed AT CONSTRUCTION, which is
+                    // strictly more than a canonical type name can say.
+                    //
+                    // Validated exactly as `selfPreamble` validates it: the
+                    // offset is keyed by CLASS ID, so an object whose cid has an
+                    // entry but whose layout does not match would read an
+                    // ordinary field as a witness. A real one is TAGGED and
+                    // points inside the descriptor pool.
+                    //
+                    // FPP_ARGDESC_PROBE=1 reports which arm ran, so the census
+                    // (which counts EMITTED guards) can be checked against what
+                    // actually happens.
+                    let probe (tag : string) : LStmt list =
+                        if System.Environment.GetEnvironmentVariable "FPP_ARGDESC_PROBE" = "1"
+                        then [ LCallVoidS ("$eprints", [ lowStrConst st ("\"" + tag + "\\n\"") ]) ]
+                        else []
                     let r = freshTmp ctx
-                    let tid = LPrim (ShrUW, [ LLoad (W, coreToLowE ctx a, 0); LConstW 1 ])
+                    let ob = freshTmp ctx
+                    let wb = freshTmp ctx
+                    let tid = LPrim (ShrUW, [ LLoad (W, LGet (wReg ob), 0); LConstW 1 ])
                     let desc = LLoad (W, LPrim (AddW, [ LGetGlobal "$tiidx"; LPrim (ShlW, [ tid; LConstW 2 ]) ]), 0)
-                    Some (LDo ([ LSet (wReg r, LLoad (W, desc, 4 * TypeInfo.TIW_ARGS))
-                                 // 0 = this type records no arguments (an
-                                 // unstamped canonical instance); keep the
-                                 // uniform answer rather than read from null
-                                 LIf (LPrim (EqW, [ LGet (wReg r); LConstW 0 ]),
-                                      [ LSet (wReg r, uniformWitnessWhy st "argdesc-noargs") ],
-                                      [ LSet (wReg r, LLoad (W, LGet (wReg r), 4 * k)) ]) ],
+                    let tblPtr = LLoad (W, LGetGlobal "$roots", 4 * gcWitOffSlot)
+                    let untagged = LPrim (SubW, [ LGet (wReg r); LConstW 1 ])
+                    let fromArea =
+                        [ LSet (wReg r,
+                                LLoad (W, LPrim (AddW, [ LGet (wReg ob)
+                                                         LPrim (AddW, [ LGet (wReg wb); LConstW (4 * k) ]) ]), 0))
+                          LIf (LPrim (AndW,
+                                      [ LPrim (AndW, [ LPrim (AndW, [ LGet (wReg r); LConstW 1 ])
+                                                       LPrim (GeUW, [ untagged; LGetGlobal "$ti" ]) ])
+                                        LPrim (LtUW, [ untagged; LGetGlobal "$tiend" ]) ]),
+                               probe "ARGDESCAREA" @ [ LSet (wReg r, untagged) ],
+                               probe "ARGDESCBADAREA" @ [ LSet (wReg r, uniformWitnessWhy st ("argdesc-noargs:" + tcn)) ]) ]
+                    let noArea =
+                        probe ("ARGDESCNOAREA:" + tcn)
+                        @ (if System.Environment.GetEnvironmentVariable "FPP_ARGDESC_PROBE" = "1" then
+                              [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ lowHeaderCid (wReg ob) ]) ])
+                                LCallVoidS ("$eprints", [ lowStrConst st "\"\\n\"" ]) ]
+                           else [])
+                        @ [ LSet (wReg r, uniformWitnessWhy st ("argdesc-noarea:" + tcn)) ]
+                    let canonical =
+                        [ LSet (wReg wb,
+                                LLoad (W, LPrim (AddW, [ tblPtr
+                                                         LPrim (MulW, [ lowHeaderCid (wReg ob); LConstW 4 ]) ]), 8))
+                          LIf (LPrim (NeW, [ LGet (wReg wb); LConstW 0 ]), fromArea, noArea) ]
+                    // THE ARGUMENT MUST BE A PLAUSIBLE OBJECT before its header
+                    // is read. This path recovers a witness from the argument's
+                    // runtime descriptor, which means `ld[arg + 0]` — and it did
+                    // that unconditionally.
+                    //
+                    // Three kinds of value arrive here that are NOT objects. A
+                    // NULL receiver (`[<AllowNullLiteral>]` is how MapExt spells
+                    // an empty subtree) — and that is what actually arrives:
+                    // every one of the 107 executions this branch takes in the
+                    // adaptive suite was measured, under FPP_WITTRAP, to be
+                    // exactly 0. There is no witness to recover from a value
+                    // that is not there, and no object to trace either. An ODD
+                    // word, which is a tagged scalar. And a small even word,
+                    // which is a RAW
+                    // scalar riding the uniform slot — a COLLAPSED single-field
+                    // struct is exactly that: `[<Struct>] type Mask = {
+                    // maskValue : uint32 }` IS its uint32, so `constant all`
+                    // passes 0xFFFFFFFF and this read dereferenced it. That is
+                    // the `nested-collapsed-aval-mask` fault, and it is the same
+                    // disease as the `$hashv` one: a scalar on the class path.
+                    //
+                    // The floor is the runtime's own: `$roots` is the reactor's
+                    // static root array and the collected heap is allocated after
+                    // ALL statics, so anything below it is not an object. None of
+                    // the three carries a witness, and the uniform one is the
+                    // honest answer for all of them.
+                    let fromObject =
+                        [ LSet (wReg r, LLoad (W, desc, 4 * TypeInfo.TIW_ARGS))
+                          LIf (LPrim (EqW, [ LGet (wReg r); LConstW 0 ]),
+                               canonical,
+                               probe "ARGDESCSTAMPED" @ [ LSet (wReg r, LLoad (W, LGet (wReg r), 4 * k)) ]) ]
+                    Some (LDo ([ LSet (wReg ob, coreToLowE ctx a)
+                                 LIf (LPrim (AndW,
+                                             [ LPrim (AndW, [ LPrim (NeW, [ LGet (wReg ob); LConstW 0 ])
+                                                              LPrim (EqW, [ LPrim (AndW, [ LGet (wReg ob); LConstW 1 ]); LConstW 0 ]) ])
+                                               LPrim (GeUW, [ LGet (wReg ob); LGetGlobal "$roots" ]) ]),
+                                      fromObject,
+                                      probe "ARGDESCNOTOBJ" @ [ LSet (wReg r, uniformWitnessWhy st ("argdesc-notobj:" + tcn)) ]) ],
                                LGet (wReg r)))
         let witnessArgs =
             match dictTryFind st.FuncWitness (key v) with
@@ -10648,8 +11106,11 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                                              match prune t with
                                              | TFun (a2, r) -> peel2 r (acc @ [ a2 ])
                                              | _ -> acc
-                                         eprintfn "WITWHY %s i=%d vid=%d pid=%d body=%s quant=[%s] params=[%s] args=[%s] ctxwit=[%s]"
-                                             v.Name i vid pid (typeString (prune vsch.Body))
+                                         eprintfn "WITWHY %s i=%d vid=%d pid=%d INST=[%s] quantIds=[%s] body=%s quant=[%s] params=[%s] args=[%s] ctxwit=[%s]"
+                                             v.Name i vid pid
+                                             (String.concat "," inst)
+                                             (curFnQuantIds |> List.map (fun x -> string x) |> String.concat ",")
+                                             (typeString (prune vsch.Body))
                                              (vsch.Quantified |> List.map (fun q -> string q.Id) |> String.concat ",")
                                              (peel2 vsch.Body [] |> List.map typeString |> String.concat "; ")
                                              (args |> List.map (fun a ->
@@ -10734,7 +11195,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                              // load off it
                              let fields = optGet (structAbiOf st tn)
                              for _, off, vty, kind in fields do
-                                 let (sty, _) = optGet (storLTy kind)
+                                 let (sty, _) = leafStor kind
                                  vecAdd vals (RKRaw, None, vty, LLoad (sty, slot, off))
                              rest <- (if List.length rest >= List.length fields then List.skip (List.length fields) rest else [])
                          | None ->
@@ -10794,7 +11255,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                              vecAdd pre (LSet (wReg slot, LGetGlobal "$ssp"))
                              for fn, off, vty, kind in fields do
                                  let r = match dictTryFind fmap fn with Some r -> r | None -> 0
-                                 let (sty, _) = optGet (storLTy kind)
+                                 let (sty, _) = leafStor kind
                                  vecAdd pre (LStore (sty, LGet (wReg slot), off, LGet { Id = r; RTy = vty }))
                              brBytes <- brBytes + size
                              vecAdd vals (RKRaw, None, W, LGet (wReg slot))
@@ -10884,8 +11345,8 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                      // the shape and takes the fields straight into registers.
                      let items =
                          fields |> List.map (fun (_, off, vty, kind) ->
-                             let (sty, _) = optGet (storLTy kind)
-                             (off, sty, vty, false, LLoad (sty, LGet (wReg dst), off)))
+                             let (sty, _) = leafStor kind
+                             (off, sty, vty, leafIsRef kind, LLoad (sty, LGet (wReg dst), off)))
                      LDo (stmts, (let c = cidRec st rn in lowPodBuildAt ctx (if c >= 0 then "inl:" + string c else "inl@" + rn) c layout size firstRefWord items))
                  | None ->
                  match retTy with
@@ -12442,8 +12903,8 @@ and private lowPatTest (ctx : LowCtx) (scrutReg : int) (fail : string) (pat : Pa
                     let items =
                         order |> List.map (fun fnm ->
                             let (off, fk) = optGet (dictTryFind layout fnm)
-                            let (sty, _) = optGet (storLTy fk)
-                            (off, sty, storValTy sty, false, LLoad (sty, elemBase, ARRHDR + off - HDR)))
+                            let (sty, _) = leafStor fk
+                            (off, sty, storValTy sty, leafIsRef fk, LLoad (sty, elemBase, ARRHDR + off - HDR)))
                     lowPodBuild ctx kind items
                 | None ->
                     match storLTy kind with
@@ -12540,9 +13001,9 @@ and private lowVarStore (ctx : LowCtx) (k : string) : LExpr =
         let items =
             optGet (structAbiOf st tn)
             |> List.map (fun (fn, off, vty, kind) ->
-                let (sty, _) = optGet (storLTy kind)
+                let (sty, _) = leafStor kind
                 let r = match dictTryFind fmap fn with Some r -> r | None -> 0
-                (off, sty, vty, false, LGet { Id = r; RTy = vty }))
+                (off, sty, vty, leafIsRef kind, LGet { Id = r; RTy = vty }))
         (let c = cidRec st tn in lowPodBuildAt ctx (if c >= 0 then "inl:" + string c else "inl@" + tn) c layout size firstRefWord items)
     | _ ->
     match dictTryFind ctx.Slotted k with
@@ -12569,8 +13030,8 @@ and private lowVarStore (ctx : LowCtx) (k : string) : LExpr =
                      let items =
                          optGet (structAbiOf st tn)
                          |> List.map (fun (fn2, off, vty, kind) ->
-                             let (sty, _) = optGet (storLTy kind)
-                             (off, sty, vty, false, LGetGlobal (g + "$" + fn2)))
+                             let (sty, _) = leafStor kind
+                             (off, sty, vty, leafIsRef kind, LGetGlobal (g + "$" + fn2)))
                      (let c = cidRec st tn in lowPodBuildAt ctx (if c >= 0 then "inl:" + string c else "inl@" + tn) c layout size firstRefWord items)
                  | _, Some ty -> flatBox ctx ty (LGetGlobal g)
                  | _, None -> LGetGlobal g)
@@ -12582,10 +13043,13 @@ and private lowVarStore (ctx : LowCtx) (k : string) : LExpr =
 // cell-kind resolution.
 /// A STRUCT THE REGISTERS CANNOT HOLD IS STILL A STRUCT.
 ///
-/// `structAbiOf` refuses a struct with a REFERENCE field — those cannot ride
-/// the by-value ABI, which passes leaves in registers. But refusing that ABI
-/// is not the same as being a reference type, and the binding then copied the
-/// POINTER: `let q = r` aliased for `{ Name : string; K : int }`, and mutating
+/// `structAbiOf` refuses a struct whose SHAPE the registers cannot describe —
+/// a field with no inline layout at all. (It no longer refuses a REFERENCE
+/// field: those ride the by-value ABI as one uniform word each, rooted on the
+/// shadow stack. The example below, `{ Name : string; K : int }`, is therefore
+/// a by-value struct today and reaches this path only for the shapes that are
+/// still refused.) Refusing the ABI is not the same as being a reference type,
+/// and the binding then copied the POINTER: `let q = r` aliased, and mutating
 /// `r` afterwards changed `q`. Reading one out of an array aliased the element.
 /// F# copies, and so did the C backend — which is why only its gates saw this.
 ///
@@ -12806,6 +13270,7 @@ and private lowStructBind (ctx : LowCtx) (k : string) (tn : string) (rhs : Expr)
 
     let st = ctx.LSt
     let fields = optGet (structAbiOf st tn)
+    let mutable fresh = false
     let fmap =
         match dictTryFind ctx.StructVars k with
         | Some (_, m) -> m
@@ -12813,7 +13278,22 @@ and private lowStructBind (ctx : LowCtx) (k : string) (tn : string) (rhs : Expr)
             let m = dictNew<string, int> ()
             for fn, _, vty, _ in fields do dictSet m fn (freshTmpT ctx vty)
             dictSet ctx.StructVars k (tn, m)
+            fresh <- true
             m
+    // ROOT THE REFERENCE LEAVES, once per variable. A by-value struct local is
+    // leaves in wasm locals, so a reference leaf held across an allocating call
+    // goes stale — the same hole the parameter path closes, reached from the
+    // other side (the failure moved from a callee to the module initializer
+    // once params were rooted, which is how this half was found).
+    //
+    // Only on the FIRST binding of the key: a reassignment (`p <- f p`) reuses
+    // the same registers, and registering them twice would push the same leaf
+    // at two depths and leave the second pop reading a neighbour's slot.
+    //
+    // The entries stay live for the rest of the function rather than being
+    // scoped to the binding. Rooting a dead-but-valid pointer costs one slot
+    // per safepoint and is harmless; getting the scope end wrong is not.
+    if fresh then ctx.ActiveGen <- structRefLeafGens ctx st tn fmap @ ctx.ActiveGen
     let regOfField (fn : string) (vty : LTy) = { Id = (match dictTryFind fmap fn with Some r -> r | None -> 0); RTy = vty }
     match rhs with
     // the literal is usually reached through the lets that pre-evaluate its
@@ -12866,7 +13346,7 @@ and private lowStructBind (ctx : LowCtx) (k : string) (tn : string) (rhs : Expr)
         [ LSet (wReg ar, coreToLowE ctx arr); LSet (wReg ir, coreToLowE ctx ix) ]
         @ boundsGuard ctx rhs ar ir
         @ (fields |> List.map (fun (fn, off, vty, kind) ->
-                let (sty, _) = optGet (storLTy kind)
+                let (sty, _) = leafStor kind
                 LSet (regOfField fn vty, LLoad (sty, elemBase, ARRHDR + off - HDR))))
     | (EVar (sv, _) | EVarI (sv, _, _)) when (dictTryFind ctx.StructVars (key sv)).IsSome ->
         let (_, srcMap) = optGet (dictTryFind ctx.StructVars (key sv))
@@ -12934,14 +13414,14 @@ and private lowStructBind (ctx : LowCtx) (k : string) (tn : string) (rhs : Expr)
             let dstR = wReg (optGet mine)
             stmts
             @ (fields |> List.map (fun (fn, off, vty, kind) ->
-                    let (sty, _) = optGet (storLTy kind)
+                    let (sty, _) = leafStor kind
                     LSet (regOfField fn vty, LLoad (sty, LGet dstR, off))))
         | lowered ->
             // an object: read its inline fields once into the registers
             let objR = freshTmp ctx
             LSet (wReg objR, lowered)
             :: (fields |> List.map (fun (fn, off, vty, kind) ->
-                    let (sty, _) = optGet (storLTy kind)
+                    let (sty, _) = leafStor kind
                     LSet (regOfField fn vty, LLoad (sty, LGet (wReg objR), off))))
 
 and private lowLetBind (ctx : LowCtx) (v : VarId) (sch : Scheme) (rhs : Expr) : LStmt =
@@ -12958,11 +13438,12 @@ and private lowLetBind (ctx : LowCtx) (v : VarId) (sch : Scheme) (rhs : Expr) : 
              | ERecord (rn, _) when (structAbiOf st rn).IsSome -> Some rn
              | _ -> None)
     // A STRUCT THE REGISTERS CANNOT HOLD IS STILL A STRUCT. `structAbiOf`
-    // refuses a struct with a reference field — those cannot ride the by-value
-    // ABI — but refusing the ABI is not the same as being a reference, and the
-    // binding fell through to copying the POINTER. So `let q = r` aliased for
-    // `{ Name : string; K : int }`, and mutating `r` afterwards changed `q`.
-    // Same for reading one out of an array. F# copies; so does the C backend.
+    // refuses a struct whose SHAPE the registers cannot describe — no longer
+    // one merely holding a reference, which rides the ABI as a rooted uniform
+    // word. Refusing the ABI is not the same as being a reference, and the
+    // binding fell through to copying the POINTER: `let q = r` aliased, and
+    // mutating `r` afterwards changed `q`. Same for reading one out of an
+    // array. F# copies; so does the C backend.
     //
     // The copy is the one the nested-field read already does: the leaves out
     // into a fresh instance.
@@ -14333,256 +14814,6 @@ and private stripLeafRoots (body : LExpr) : LExpr =
                     | other -> [ other ])
             goE body
 
-/// FPP_STALECHK=<dbgName>: the check no runtime probe could make.
-///
-/// Everything the collector can see has been audited clean — every root, every
-/// shape, every witness — and a forwarded pointer still arrives. What is left
-/// is a reference sitting in a WASM LOCAL across a safepoint: the collector
-/// never sees it, so it is never updated, and nothing notices until the value
-/// is used somewhere else entirely.
-///
-/// This makes it visible. After every statement in the body that can reach a
-/// safepoint, every word register assigned so far is handed to `fpprt_chkval`,
-/// which is SILENT unless the word is a plausible heap pointer whose target is
-/// not a live object. The first report names the function and the statement
-/// after which the register went stale — which is the definition of the bug.
-///
-/// Runs AFTER `stripLeafRoots`, deliberately: inserting calls earlier makes a
-/// leaf body non-leaf, which puts back the very roots the run is meant to test
-/// and turns the failure into a pass. That is not a hypothetical — it happened,
-/// and it read as "the bug went away".
-and private staleChkWanted (fname : string) : bool =
-    match System.Environment.GetEnvironmentVariable "FPP_STALECHK" with
-    | null -> false
-    // "*" instruments EVERY function. The origin of a stale reference need not
-    // be on the backtrace at all — the value can be created stale, stored, and
-    // only used much later — so "every frame I could see" is not a search, it
-    // is a guess about where to look.
-    | "*" -> true
-    | v -> v.Split ',' |> Array.exists (fun n -> n = fname)
-
-and private insertStaleChecks (freshR : unit -> int) (fname : string) (body : LExpr) : LExpr =
-    // A REGISTER IS ONLY INTERESTING IF IT IS READ AGAIN BEFORE IT IS REWRITTEN.
-    //
-    // Two rounds of this check produced confident, wrong answers because it
-    // lacked exactly that:
-    //
-    //  * with no liveness at all, every DEAD register holding a forwarded
-    //    pointer reported — the closure temp of every closure built before a
-    //    call — and the "first finding" named an innocent construction;
-    //  * with last-read liveness but no re-definition, a register RELOADED
-    //    from its root slot at the top of each match arm reported, because the
-    //    reload was invisible to the analysis. That is the shape of every
-    //    correctly-rooted value in this backend, so it flagged the rooting
-    //    machinery working.
-    //
-    // So: record every READ position and every WRITE position per register, in
-    // one traversal order, and at a check point `p` include `r` only when the
-    // next read after `p` comes before the next write. That is the real
-    // question — is this value still needed, as it is, after the collection
-    // that just happened.
-    let reads = dictNew<int, Vec<int>> ()
-    let writes = dictNew<int, Vec<int>> ()
-    let add (d : Dict<int, Vec<int>>) (rid : int) (p : int) =
-        match dictTryFind d rid with
-        | Some v -> vecAdd v p
-        | None -> let v = vecNew<int> () in vecAdd v p; dictSet d rid v
-    // A REGISTER USED AS A NUMBER IS NOT A REFERENCE. `hash % store.Length`
-    // produces a large even word that can land on a forwarded object by pure
-    // arithmetic coincidence — and the whole-program run's FIRST finding was
-    // exactly that: a hash code in a hash-table Add, reported as a stale
-    // pointer six times in a row. Anything that is multiplied, divided,
-    // remaindered, shifted or xored is a number; pointers only ever get
-    // add/sub (field offsets) and comparisons.
-    let arith = dictNew<int, bool> ()
-    let copies = vecNew<int * int> ()
-    let markArith (xs : LExpr list) =
-        for x in xs do (match x with LGet r -> dictSet arith r.Id true | _ -> ())
-    let mutable pos = 0
-    let rec rdE (e : LExpr) : unit =
-        match e with
-        | LGet r -> add reads r.Id pos
-        | LLoad (_, a, _) -> rdE a
-        | LPrim (op, xs) ->
-            (match op with
-             | MulW | DivSW | DivUW | RemSW | RemUW | ShlW | ShrSW | ShrUW | XorW -> markArith xs
-             | _ -> ())
-            List.iter rdE xs
-        | LCall (_, xs) | LTailCall (_, xs) -> List.iter rdE xs
-        | LAlloc a -> rdE a
-        | LCallIndirect (_, a, xs) | LCallIdx (_, a, xs) -> rdE a; List.iter rdE xs
-        | LDo (ss, t) -> List.iter rdS ss; rdE t
-        | _ -> ()
-    and rdS (st : LStmt) : unit =
-        pos <- pos + 1
-        match st with
-        // a COPY ties the two registers' nature together: the arithmetic that
-        // proves a value is a number is often done on a copy of it (`s22 = g5`
-        // then `g22 % len`), and without this the original still looked like a
-        // candidate reference — which is how a hash code stayed the
-        // whole-program run's first "finding" twice over
-        | LSet (r, LGet q) -> add reads q.Id pos; vecAdd copies (r.Id, q.Id); add writes r.Id pos
-        | LSet (r, v) ->
-            // THE RESULT of an arithmetic op is a number too, not just its
-            // operands. `(data <<< 1) ||| uint32 k` marks `data`, but the
-            // register holding the RESULT was still a candidate reference —
-            // and a hash-derived word large enough to land on a forwarded
-            // object was the whole-program run's first "finding", twice.
-            // AddW/SubW/AndW are excluded on purpose: those ARE pointer
-            // arithmetic here (field offsets, block-metadata masking).
-            (match v with
-             | LPrim ((MulW | DivSW | DivUW | RemSW | RemUW | ShlW | ShrSW | ShrUW
-                      | XorW | OrW), _) -> dictSet arith r.Id true
-             | _ -> ())
-            rdE v; add writes r.Id pos
-        | LSetMany (rs, v) -> rdE v; List.iter (fun (r : LReg) -> add writes r.Id pos) rs
-        | LSetGlobal (_, v) | LEval v | LBreakIf (_, v) | LReturn v | LThrow v -> rdE v
-        | LStore (_, a, _, v) -> rdE a; rdE v
-        | LMemFill (d, v, n) -> rdE d; rdE v; rdE n
-        | LCallVoidS (_, xs) -> List.iter rdE xs
-        | LIf (c, a, b) -> rdE c; List.iter rdS a; List.iter rdS b
-        | LWhile (c, b) -> rdE c; List.iter rdS b
-        | LBlock (_, b) -> List.iter rdS b
-        | LTryStmt (v, _, _, hs) -> rdE v; List.iter rdS hs
-        | _ -> ()
-    rdE body
-    // propagate `arith` across copies, both directions, to a fixpoint
-    let mutable changed = true
-    while changed do
-        changed <- false
-        for (a, b) in vecToList copies do
-            let ia = (dictTryFind arith a).IsSome
-            let ib = (dictTryFind arith b).IsSome
-            if ia && not ib then (dictSet arith b true; changed <- true)
-            elif ib && not ia then (dictSet arith a true; changed <- true)
-    let nextAfter (d : Dict<int, Vec<int>>) (rid : int) (p : int) : int option =
-        match dictTryFind d rid with
-        | None -> None
-        | Some v -> vecToList v |> List.filter (fun q -> q > p) |> (fun l -> if List.isEmpty l then None else Some (List.min l))
-    let liveStale (rid : int) (p : int) : bool =
-        if (dictTryFind arith rid).IsSome then false else
-        match nextAfter reads rid p with
-        | None -> false
-        | Some rq -> (match nextAfter writes rid p with Some wq -> rq < wq | None -> true)
-    let seen = vecNew<int> ()
-    let mutable p2 = 0
-    let mutable stmtIx = 0
-    let checksFor () =
-        stmtIx <- stmtIx + 1
-        vecToList seen
-        |> List.filter (fun rid -> liveStale rid p2)
-        |> List.map (fun rid ->
-            matchDbgSite <- matchDbgSite + 1
-            eprintfn "STALESITE %d %s r%d after#%d" matchDbgSite fname rid stmtIx
-            LCallVoidS ("$fpchkval", [ LGet { Id = rid; RTy = W }; LConstW matchDbgSite ]))
-    let note (r : LReg) = if r.RTy = W then vecAdd seen r.Id
-    // PASS TWO MUST WALK EXACTLY WHAT PASS ONE WALKED. It used to recurse only
-    // into `LDo`, while `rdE` recurses into every operand — so an `LDo` nested
-    // inside a call argument advanced `pos` in pass one and not `p2` in pass
-    // two, and the two numberings drifted apart. Everything downstream of the
-    // drift compares positions from different scales, which reports live-stale
-    // for registers that are written and read with nothing in between. That was
-    // the whole-program run's first "finding", twice.
-    let rec goE (e : LExpr) : LExpr =
-        match e with
-        | LDo (ss, t) -> LDo (goS ss, goE t)
-        | LLoad (ty, a, o) -> LLoad (ty, goE a, o)
-        | LPrim (op, xs) -> LPrim (op, List.map goE xs)
-        | LCall (f2, xs) -> LCall (f2, List.map goE xs)
-        | LTailCall (f2, xs) -> LTailCall (f2, List.map goE xs)
-        | LAlloc a -> LAlloc (goE a)
-        | LCallIndirect (t, a, xs) -> LCallIndirect (t, goE a, List.map goE xs)
-        | LCallIdx (i, a, xs) -> LCallIdx (i, goE a, List.map goE xs)
-        | _ -> e
-    and goS (ss : LStmt list) : LStmt list =
-        ss |> List.collect (fun st ->
-            p2 <- p2 + 1
-            let sp = hasSafepointS st
-            let st2 =
-                match st with
-                // mirrors rdS exactly, operand for operand
-                | LSet (r, v) -> LSet (r, goE v)
-                | LSetMany (rs, v) -> LSetMany (rs, goE v)
-                | LSetGlobal (g, v) -> LSetGlobal (g, goE v)
-                | LEval v -> LEval (goE v)
-                | LBreakIf (l, v) -> LBreakIf (l, goE v)
-                | LReturn v -> LReturn (goE v)
-                | LThrow v -> LThrow (goE v)
-                | LStore (ty, a, o, v) -> LStore (ty, goE a, o, goE v)
-                | LMemFill (d, v, nn) -> LMemFill (goE d, goE v, goE nn)
-                | LCallVoidS (f2, xs) -> LCallVoidS (f2, List.map goE xs)
-                | LIf (c, a, b) -> LIf (goE c, goS a, goS b)
-                | LWhile (c, b) -> LWhile (goE c, goS b)
-                | LBlock (l, b) -> LBlock (l, goS b)
-                | LTryStmt (v, r1, r2, hs) -> LTryStmt (goE v, r1, r2, goS hs)
-                | other -> other
-            // the checks go AFTER the statement and BEFORE this statement's own
-            // target joins the set: a register just filled by the call cannot
-            // be stale yet, and checking it would only add noise
-            let post = if sp then checksFor () else []
-            // FPP_LOADCHK=1: check a LOAD's result IMMEDIATELY. A field or root
-            // slot that hands back a forwarded pointer is wrong the instant it
-            // is read, with no liveness question to get wrong — and it is the
-            // only way to see a value that goes straight from a load into a
-            // call without ever sitting in a register across a safepoint.
-            let loadChk =
-                match st with
-                | LSet (r, LLoad (W, b, off)) when
-                        r.RTy = W && off > 0
-                        && System.Environment.GetEnvironmentVariable "FPP_LOADCHK" = "1" ->
-                    matchDbgSite <- matchDbgSite + 1
-                    eprintfn "LOADSITE %d %s r%d at#%d" matchDbgSite fname r.Id p2
-                    // the holder and the byte offset go across too: the runtime
-                    // asks its OWN scan map whether that slot is an edge, which
-                    // is the only way to tell a stale reference from a large
-                    // raw scalar that happens to look like one
-                    [ LCallVoidS ("$fpchkfield",
-                                  [ b; LConstW off; LGet r; LConstW matchDbgSite ]) ]
-                | _ -> []
-            // FPP_STORECHK=1: a STORE of a forwarded pointer into a slot the
-            // collector believes is an edge. This is the other end of the same
-            // question as the load check — not "who read a stale value" but
-            // "who WROTE one into a fresh object", which is where a stale
-            // reference actually enters the heap.
-            // BIND THE BASE ONCE. The check used to re-evaluate the store's
-            // base expression, which is only sound if that expression is pure —
-            // and the receiver of a field store is routinely `$spop()`, so
-            // re-evaluating it popped the shadow stack a second time. A probe
-            // that corrupts the thing it measures reports findings that are its
-            // own doing; the store now goes through a temp and the check reads
-            // the SAME address the store used.
-            let storeRewrite =
-                match st with
-                | LStore (W, b, off, v) when
-                        off > 0 && System.Environment.GetEnvironmentVariable "FPP_STORECHK" = "1" ->
-                    let t = { Id = freshR (); RTy = W }
-                    matchDbgSite <- matchDbgSite + 1
-                    // name the SOURCE register too: the store is the symptom,
-                    // the register that fed it is what has to be traced back
-                    eprintfn "STORESITE %d %s at#%d off=%d src=%s" matchDbgSite fname p2 off
-                        (match v with
-                         | LGet r -> "r" + string r.Id
-                         | LLoad (_, LGet r, o) -> "ld[r" + string r.Id + "+" + string o + "]"
-                         | LCall (fn2, _) -> "call:" + fn2
-                         | LCallIndirect _ -> "callind"
-                         | _ -> "expr")
-                    Some [ LSet (t, b)
-                           LStore (W, LGet t, off, v)
-                           LCallVoidS ("$fpchkfield",
-                                       [ LGet t; LConstW off; LLoad (W, LGet t, off)
-                                         LConstW matchDbgSite ]) ]
-                | _ -> None
-            (match st with
-             | LSet (r, _) -> note r
-             | LSetMany (rs, _) -> List.iter note rs
-             | _ -> ())
-            (match storeRewrite with
-             | Some ss -> ss @ post
-             | None -> (st2 :: loadChk) @ post))
-    let r = goE body
-    eprintfn "STALEFN %s last site %d" fname matchDbgSite
-    r
-
 and private emitLowS (f : Fn) (s : LStmt) : unit =
     match s with
     | LMemFill (d, v, n) -> emitLowE f d; emitLowE f v; emitLowE f n; memFill f
@@ -14752,7 +14983,7 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
             (witnessVars |> List.map (fun (a,b) -> string a + "/" + string b) |> String.concat ",")
             (paramTypes |> List.map (fun t -> match prune t with TVar v -> "tv" + string v.Id | TCon (n,_) -> n | _ -> "?") |> String.concat ",")
             (selfWits |> List.map (fun (v,o) -> string v + "@" + string o) |> String.concat ","))
-    let ctx = { LSt = st; Regs = dictNew (); EnvReg = -1; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = brPays; BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; NReg = 0 }
+    let ctx = { LSt = st; Regs = dictNew (); EnvReg = -1; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = brPays; BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; RefLeafWit = 0 - 1; NReg = 0 }
     // hidden witness-pointer params come FIRST (i32), one per quantified type
     // var, recorded in ctx.Witness so a generic aggregate can read the element
     // type's witness. Regular params follow.
@@ -14835,7 +15066,7 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                 fields |> List.map (fun (fn, off, vty, kind) ->
                     let r = freshTmpT ctx vty
                     dictSet fmap fn r
-                    let (sty, _) = optGet (storLTy kind)
+                    let (sty, _) = leafStor kind
                     LSet ({ Id = r; RTy = vty }, LLoad (sty, LGet (wReg pr), off)))
             let tn =
                 match List.tryFindIndex (fun (p2, _) -> key p2 = key pv) paramPlan with
@@ -14920,11 +15151,33 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                 | [] -> []
             if List.isEmpty argWits then []
             else
+                // THE RECEIVER MUST BE A PLAUSIBLE OBJECT before its header is
+                // read. This reads `ld[self + 0]` to reach the descriptor, and a
+                // receiver is not always an object: null, an ODD tagged scalar,
+                // or a small even word — a RAW scalar riding the uniform slot.
+                // A COLLAPSED single-field struct is exactly the last one
+                // (`[<Struct>] type Mask = { maskValue : uint32 }` IS its
+                // uint32), so `constant all` handed this 0xFFFFFFFF and the read
+                // dereferenced it: the `nested-collapsed-aval-mask` fault.
+                //
+                // Same floor and same reasoning as the sibling site in the call
+                // path — `$roots` is the reactor's static root array and the
+                // heap is allocated after all statics, so anything below it is
+                // not an object. No descriptor is reachable from any of the
+                // three, and the UNKNOWN witness (which roots conservatively) is
+                // the honest answer, which is what `argsReg = 0` already gives.
                 let selfReg = regOf ctx (key self0)
                 let argsReg = freshTmp ctx
                 let tid = LPrim (ShrUW, [ LLoad (W, LGet (wReg selfReg), 0); LConstW 1 ])
                 let desc = LLoad (W, LPrim (AddW, [ LGetGlobal "$tiidx"; LPrim (ShlW, [ tid; LConstW 2 ]) ]), 0)
-                LSet (wReg argsReg, LLoad (W, desc, 4 * TypeInfo.TIW_ARGS)) ::
+                let selfIsObj =
+                    LPrim (AndW,
+                           [ LPrim (AndW, [ LPrim (NeW, [ LGet (wReg selfReg); LConstW 0 ])
+                                            LPrim (EqW, [ LPrim (AndW, [ LGet (wReg selfReg); LConstW 1 ]); LConstW 0 ]) ])
+                             LPrim (GeUW, [ LGet (wReg selfReg); LGetGlobal "$roots" ]) ])
+                LIf (selfIsObj,
+                     [ LSet (wReg argsReg, LLoad (W, desc, 4 * TypeInfo.TIW_ARGS)) ],
+                     [ LSet (wReg argsReg, LConstW 0) ]) ::
                 (argWits |> List.collect (fun (vid, j) ->
                     let r = freshTmp ctx
                     dictSet ctx.Witness vid r
@@ -15029,18 +15282,35 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
     // conditionally across safepoints (a raw 'a must not reach the pointer scanner),
     // for the whole body — its register is its scope. Fixes a stale generic head in
     // `x :: rest` where `x` is a param held across an allocating call.
+    // A BY-VALUE STRUCT PARAM HAS NO REGISTER OF ITS OWN, BUT ITS LEAVES DO,
+    // and a REFERENCE leaf is a pointer in a wasm local for the whole body.
+    // Held across an allocating call it goes stale exactly as a plain ref param
+    // would — the difference being that nothing named it, so `rootParams` and
+    // the generic rooting below both skipped it and the struct ABI's own
+    // refusal of reference leaves was what kept the hole shut. It no longer
+    // does, so the leaves are rooted here, for the body's duration, which is
+    // their register's scope.
+    let structLeafGens =
+        if gc then
+            ps
+            |> List.collect (fun pv ->
+                match dictTryFind ctx.StructVars (key pv) with
+                | Some (tn, fmap) when tn <> "" -> structRefLeafGens ctx st tn fmap
+                | _ -> [])
+        else []
     ctx.ActiveGen <-
-        (if gc then
+        structLeafGens
+        @ (if gc then
             List.zip ps paramTypes
             |> List.choose (fun (pv, ty) ->
                 match prune ty with
                 // a BY-VALUE struct param has no register of its own — its
-                // fields do — and holds no pointer to root
+                // fields do, and those are handled just above
                 | TVar tv when (dictTryFind ctx.StructVars (key pv)).IsNone
                                && (dictTryFind ctx.VarScalar (key pv)).IsNone && (dictTryFind ctx.LSt.CellVars (key pv)).IsNone ->
                     (match dictTryFind ctx.Witness tv.Id with Some w -> Some (regOf ctx (key pv), w) | None -> None)
                 | _ -> None)
-         else [])
+           else [])
     let sink = vecNew ()
     st.GapSink <- Some sink
     preRecGroups ctx body
@@ -15088,6 +15358,11 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
         else []
     let preamble =
         (if tailSpReg >= 0 && List.isEmpty rootParams then [ LSet (wReg tailSpReg, LGetGlobal "$sp") ] else [])
+        // the witness every by-value struct's REFERENCE leaves root through,
+        // seeded iff some leaf in this body claimed it. Emitted here, after the
+        // body has been lowered, because a struct LOCAL claims it during
+        // lowering and a struct PARAM before it — one seed covers both.
+        @ (if ctx.RefLeafWit >= 0 then [ LSet (wReg ctx.RefLeafWit, witnessPtrRMKT st 4 4 1 5 "obj") ] else [])
         @ byrefPreamble @ selfPreamble @ constPreamble @ fnChk
     let bodyLow0 = if List.isEmpty preamble then bodyLow1 else LDo (preamble, bodyLow1)
     // a SCALAR result leaves the body unboxed and is parked in a typed
@@ -15175,10 +15450,6 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
             mapE (fun x -> match x with LDo (ss, t) -> LDo (strengthStmts ctx ss, t) | o -> o) bodyLow
         else bodyLow
     let bodyLow = if gc then stripLeafRoots bodyLow else bodyLow
-    // FPP_STALECHK: after the strip, never before — see insertStaleChecks
-    let bodyLow =
-        if gc && staleChkWanted curFnDbg then insertStaleChecks (fun () -> freshTmp ctx) curFnDbg bodyLow
-        else bodyLow
     // TEMP DEBUG: validate the freshly-lowered tree — every register it
     // names must be below ctx.NReg. Corrupt-at-build vs corrupt-at-walk.
     let mutable maxReg = -1
@@ -15262,7 +15533,7 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                 let (_, fmap) = optGet (dictTryFind ctx.StructVars "$sret")
                 let fields = optGet (structAbiOf st rn)
                 Some (stmts, fields |> List.map (fun (fn2, off, vty, kind) ->
-                                        let (sty, _) = optGet (storLTy kind)
+                                        let (sty, _) = leafStor kind
                                         off, sty, { Id = (match dictTryFind fmap fn2 with Some r -> r | None -> 0); RTy = vty }))
             | None -> None
         let np = List.length pnames
@@ -15329,12 +15600,22 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     // list stays. Cleared rather than left STALE from the last top-level
     // function, which made the diagnostic name the wrong owner's variables.
     curFnQuantIds <- []
-    curStampArgs <- []
+    // …but the STAMP arguments do carry over, and clearing them was a real
+    // loss. A lambda lifted out of `HashSet$int`'s body is emitted only for
+    // that clone, so its class type arguments are as concrete here as they
+    // were there — they are spelled in the clone's own name. Dropping them
+    // sent every generic object constructed inside a lambda through
+    // `stampWitness`' None arm to the uniform fallback, and a uniform witness
+    // is FK_TAGGED: the collector then scans every even word of an object
+    // whose layout was known exactly. In the adaptive suite this was the
+    // single largest live fallback, 2503 executions against 8 for every
+    // `call-nochannel` site combined.
+    curStampArgs <- (match dictTryFind st.LamStamp lamName with Some a -> a | None -> [])
     // FPP_LAM_DUMP=<$blamN>: the CORE body of one lifted lambda, for finding
     // which construct in it lowered to a trap
     if System.Environment.GetEnvironmentVariable "FPP_LAM_DUMP" = lamName then
         eprintfn "LAM %s = %s" lamName (printExpr body)
-    let ctx = { LSt = st; Regs = dictNew (); EnvReg = 0; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = dictNew (); BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; NReg = 0 }
+    let ctx = { LSt = st; Regs = dictNew (); EnvReg = 0; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = dictNew (); BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; RefLeafWit = 0 - 1; NReg = 0 }
     let envId = freshTmp ctx
     let argId = freshReg ctx (key pv)
     // GC: root the env AND a ref-typed argument on the shadow stack for the body's
@@ -15520,9 +15801,18 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     let bodyLow = if List.isEmpty witLoads then bodyLow else LDo (witLoads, bodyLow)
     let bodyLow = if List.isEmpty argChk then bodyLow else LDo (argChk, bodyLow)
     let bodyLow = if gc then stripLeafRoots bodyLow else bodyLow
-    // FPP_STALECHK: after the strip, never before — see insertStaleChecks
+    // Seed the witness a by-value struct's REFERENCE leaves root through, if
+    // this lambda bound any. Applied here — after the strip, which may have
+    // removed the pushes that read it — and OUTERMOST, so it runs FIRST: the
+    // register has to hold the witness before the body's first safepoint.
+    //
+    // Leaving it unseeded would still be SOUND, because a null witness reads as
+    // the UNKNOWN sentinel and unknown roots unconditionally, which is the right
+    // answer for a reference. It is seeded anyway so the fast path is the one
+    // that actually runs.
     let bodyLow =
-        if gc && staleChkWanted curFnDbg then insertStaleChecks (fun () -> freshTmp ctx) curFnDbg bodyLow
+        if gc && ctx.RefLeafWit >= 0 then
+            LDo ([ LSet (wReg ctx.RefLeafWit, witnessPtrRMKT st 4 4 1 5 "obj") ], bodyLow)
         else bodyLow
     // the same view emitFuncLow offers, for a LIFTED lambda: FPP_TREE_DUMP=<lam>
     if System.Environment.GetEnvironmentVariable "FPP_TREE_DUMP" = lamName then
@@ -16229,7 +16519,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
           Funcs = dictNew (); FuncSig = dictNew (); FuncWitness = dictNew (); SlotWitness = dictNew (); SlotWitN = dictNew (); SlotWitIdx = dictNew (); Witnesses = dictNew (); TiReqData = vecNew (); TiReqNext = TypeInfo.TI_WORDS; TypeIds = dictNew (); TypeIdNext = 1; Globals = dictNew (); Externs = dictNew (); ExternSig = dictNew (); IfaceArities = dictNew ()
           Consts = dictNew (); ConstNext = CONST_BASE; ConstData = bytesNew ()
           LamName = refMapNew shallowLamHash; TailApp = refMapNew shallowLamHash; Lams = vecNew ()
-          Captures = dictNew (); CaptureTys = dictNew (); BinderTys = dictNew (); LamCapTys = dictNew (); LamWits = dictNew ()
+          Captures = dictNew (); CaptureTys = dictNew (); BinderTys = dictNew (); LamCapTys = dictNew (); LamStamp = dictNew (); LamWits = dictNew ()
           RecFields = dictNew (); ClassNames = dictNew (); RecBase = dictNew (); RecFieldTypes = dictNew (); SubFieldKind = dictNew (); RecPod = dictNew (); RecFieldTys = dictNew (); Collapse = dictNew (); UnionTag = dictNew (); UnionArity = dictNew (); EnumConst = dictNew ()
           ClassId = dictNew (); CaseClass = dictNew (); WitnessedClasses = dictNew (); ObjWit = dictNew (); CasePod = dictNew (); UnionFlat = dictNew ()
           SlotOf = dictNew (); NSlots = 0; VtBase = 0; TestIds = dictNew (); UsesExn = false
@@ -16351,7 +16641,27 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     (let recTyParams = dictNew<string, int> ()
      for d in decls0 do
          match d with
-         | DRecord (n, ps, fs, isStruct) when not (List.isEmpty ps) && not isStruct ->
+         // A GENERIC `[<Struct>]` IS A HEAP OBJECT AND CAN CARRY WITNESSES.
+         //
+         // Structs were excluded wholesale, because one laid out INLINE has no
+         // room for trailing slots — its bytes sit inside whatever holds it.
+         // But a generic struct with a bare type-variable field is never laid
+         // out inline (`RecPod` refuses exactly that shape, and a struct-CLASS
+         // with type parameters is refused outright), so it is an ordinary heap
+         // object with uniform fields and nothing stops it carrying the area.
+         //
+         // `KeyValuePair<'K,'V>` is precisely that, and the exclusion is why a
+         // witness could not be recovered from one: the descriptor of a
+         // canonical instance records no arguments and the object had no area
+         // either, so every generic call through it fell back to the uniform
+         // witness — which claims "pointer" of a slot that at a raw stamp holds
+         // an untagged int. The test mirrors RecPod's own exclusion, so a
+         // struct that IS laid out inline keeps its old treatment.
+         | DRecord (n, ps, fs, isStruct) when
+                 not (List.isEmpty ps)
+                 && (not isStruct
+                     || fs |> List.exists (fun (_, ty) ->
+                            ty.StartsWith "'" && not (ty.Contains "[") && not (ty.Contains "<"))) ->
              dictSet recTyParams n (List.length ps)
              // an object expression's tyParams are `#id` markers naming the
              // ENCLOSING type vars it closes over (Lower). Record them so the
@@ -16410,7 +16720,12 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                   // offset needs the true count.)
                   let nf = List.length (chainFields [] n)
                   dictSet st.WitOff cid (HDR + 4 * nf)
-              | _ -> ())
+                  (if System.Environment.GetEnvironmentVariable "FPP_WITCLS" = "1" then
+                      eprintfn "WITCLS %s k=%d cid=%d off=%d" n k cid (HDR + 4 * nf))
+              | _ ->
+                  (if System.Environment.GetEnvironmentVariable "FPP_WITCLS" = "1" then
+                      eprintfn "NOWITCLS %s tyParams=%b classId=%b" n
+                          (dictTryFind recTyParams n).IsSome (dictTryFind st.ClassId n).IsSome))
          | _ -> ())
     // record every STRUCT record's ordered declared fields FIRST: the layout
     // below resolves a nested struct field through this table, so it has to be
@@ -16964,7 +17279,12 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                             match tn with
                             | Some n ->
                                 (match structAbiOf st n with
-                                 | Some fs -> List.length fs >= byrefMin
+                                 // NEVER a struct with a REFERENCE leaf: the
+                                 // spill slot is unscanned `$ssp` and its
+                                 // address outlives the spill (see byrefOn)
+                                 | Some fs ->
+                                     List.length fs >= byrefMin
+                                     && not (fs |> List.exists (fun (_, _, _, k) -> leafIsRef k))
                                  | None -> false)
                             | None -> false)
                 // ... and the signature that follows from it: one i32 in place
@@ -17096,6 +17416,32 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                     let res = storKindRes st bare
                     if res <> bare then TCon (res, []) else prune s.Body
                 | t -> t
+            // A BY-VALUE STRUCT GLOBAL GETS A ROOT SLOT PER REFERENCE LEAF.
+            //
+            // Its leaves are stored in one wasm global each, and a wasm global
+            // is invisible to the collector — which was fine while the by-value
+            // ABI refused reference leaves, and is a silent untraced edge now
+            // that it does not. `let mutable glob : Pair` survived every check
+            // inside the loop and came back poisoned after the next collection,
+            // because nothing had ever traced or updated its two pointers.
+            //
+            // The slot is keyed by the LEAF'S GLOBAL NAME, which is all the
+            // existing routing needs: `LGetGlobal`/`LSetGlobal` already load and
+            // store through the root table for any name registered here, so
+            // every reader and writer of the leaf is covered without knowing
+            // this happened. The scalar leaves keep their wasm globals.
+            (if gc then
+                match structTyName st rootBody with
+                | Some tn ->
+                    (match structAbiOf st tn with
+                     | Some fields ->
+                         for fn2, _, _, kind in fields do
+                             if leafIsRef kind then
+                                 let slot = st.RootNext
+                                 st.RootNext <- slot + 1
+                                 dictSet gcGlobalSlots (gl v + "$" + fn2) slot
+                     | None -> ())
+                | None -> ())
             if gc && refKindOfTy rootBody <> RKRaw && (scalarLTy rootBody).IsNone
                && (structTyName st rootBody).IsNone then
                 let slot = st.RootNext
@@ -17623,7 +17969,13 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             (match dictTryFind globalStructTy (gl v), dictTryFind globalScalarTy (gl v) with
              | Some tn, _ ->
                  for fn2, _, vty, _ in optGet (structAbiOf st tn) do
-                     globalTypedMut m (gl v + "$" + fn2) (wtyName vty)
+                     // a REFERENCE leaf lives in the root table, not in a wasm
+                     // global. Deliberately not declared as well: an unused
+                     // duplicate would let any path this rewrite missed keep
+                     // reading an UNTRACED global and be wrong in silence,
+                     // where an undeclared name fails wasm validation instead.
+                     if (dictTryFind gcGlobalSlots (gl v + "$" + fn2)).IsNone then
+                         globalTypedMut m (gl v + "$" + fn2) (wtyName vty)
              | None, Some ty -> globalTypedMut m (gl v) (wtyName ty)
              | None, None -> globalI32Mut m (gl v) 0)
             let nm = "$linit" + string initN
@@ -17653,9 +18005,14 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         match d with
         | DLet (_, v, _, (ELam (_, body) as whole)) when (dictTryFind st.Funcs (key v)).IsSome ->
             seedBinderTys whole
+            curDiscStamp <- stampArgsOfName v.Offset v.Name
             discover st body
-        | DLet (_, _, _, e) -> seedBinderTys e; discover st e
+        | DLet (_, v, _, e) ->
+            seedBinderTys e
+            curDiscStamp <- stampArgsOfName v.Offset v.Name
+            discover st e
         | _ -> ()
+    curDiscStamp <- []
     // interface dispatches (found during discover) call a `$lfn<n>` type at
     // arity `1 + argc`; declare any not already covered by a top-level function
     // arity, else `callIndirect` names a type that does not exist (a 0-arg
@@ -18199,14 +18556,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                                elif not (List.isEmpty hidWits) then "has-params"
                                elif List.isEmpty sch.Quantified then "monomorphic"
                                else "vtable-impl")
-            curStampArgs <-
-                (if v.Offset >= 800000000 then
-                    match v.Name.IndexOf '$' with
-                    | i when i > 0 ->
-                        (v.Name.Substring (i + 1)).Split '$' |> Array.toList
-                        |> List.filter (fun x -> x <> "")
-                    | _ -> []
-                 else [])
+            curStampArgs <- stampArgsOfName v.Offset v.Name
             let selfWits =
                 // witnesses are a GC-mode mechanism: they are recovered off the
                 // receiver through the root table, which the STANDALONE module
@@ -18240,6 +18590,27 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                              args |> List.mapi (fun j a -> match prune a with TVar vv -> Some (vv.Id, j) | _ -> None) |> List.choose id
                          | _ -> [])
                     | _ -> []
+            // FPP_SELFWIT=1: a vtable implementation that is generic but got NO
+            // self-witnesses has no channel at all and will fall back to the
+            // uniform witness at every generic call. Name its receiver so the
+            // missing case can be identified rather than guessed.
+            (if System.Environment.GetEnvironmentVariable "FPP_SELFWIT" = "1"
+                && curChannelKind = "vtable-impl" && List.isEmpty selfWits then
+                let recvTy =
+                    match ps with
+                    | (_, s0) :: _ ->
+                        (match prune s0.Body with
+                         | TCon (cn, args) ->
+                             cn + "<" + (args |> List.map (fun a ->
+                                            match prune a with
+                                            | TVar vv -> "'" + string vv.Id
+                                            | TCon (n2, _) -> n2
+                                            | _ -> "?") |> String.concat ",") + ">"
+                             + (if (dictTryFind st.WitnessedClasses cn).IsSome then " WITNESSED" else " not-witnessed")
+                             + (if (dictTryFind st.ObjWit cn).IsSome then " objwit" else "")
+                         | _ -> "(receiver not a TCon)")
+                    | [] -> "(no params)"
+                eprintfn "SELFWITNONE %s recv=%s" (fn v) recvTy)
             // a stamped generic-class member: constant witnesses for its class
             // type params (Link forwards the enclosingSubst it already computes).
             let constWits =
@@ -18325,8 +18696,19 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                 match structG, (if gc then dictTryFind st.GlobalSlot (key v) else None) with
                 // the field VALUES are on the stack, last one on top
                 | Some tn, _ ->
+                    // the field VALUES are on the stack, last one on top. A
+                    // REFERENCE leaf is backed by a root slot rather than a wasm
+                    // global, and this store is emitted directly rather than
+                    // through `LSetGlobal`, so it does not get the routing for
+                    // free — park the value in `$gstash` and store it into the
+                    // slot, the same shape the whole-global case below uses.
                     for fn2, _, _, _ in List.rev (optGet (structAbiOf st tn)) do
-                        gs f (gl v + "$" + fn2)
+                        match (if gc then dictTryFind gcGlobalSlots (gl v + "$" + fn2) else None) with
+                        | Some slot ->
+                            gs f "$gstash"
+                            gg f "$roots"; ic f (4 * slot); ins f "i32.add"
+                            gg f "$gstash"; mem f "i32.store"
+                        | None -> gs f (gl v + "$" + fn2)
                 | None, Some slot -> gs f "$gstash"; gg f "$roots"; ic f (4 * slot); ins f "i32.add"; gg f "$gstash"; mem f "i32.store"
                 | None, None -> gs f (gl v))
         | _ -> ()
@@ -18438,6 +18820,14 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             | _ ->
                 ic rf tid; ic rf size; ic rf kind; ic rf start; ic rf 0; ic rf 0
                 callf rf "$fpreg"
+        // the pool is a FIXED static array; past its end the writes land in
+        // unrelated runtime data (see FPPRT_WASM_NREFOFFS)
+        if roCur > 4 * FPPRT_WASM_NREFOFFS then
+            err st ("too many reference offsets for the static pool: " + string (roCur / 4)
+                    + " words > FPPRT_WASM_NREFOFFS (" + string FPPRT_WASM_NREFOFFS
+                    + ") — raise it in runtime/fpprt-wasm-shim.c and rebuild the reactors")
+        if System.Environment.GetEnvironmentVariable "FPP_REFOFFS_STATS" = "1" then
+            eprintfn "REFOFFS %d words of %d used" (roCur / 4) FPPRT_WASM_NREFOFFS
         // THE VTABLE MATRIX IS GONE under GC. Each class' row now hangs off its
         // TYPE's descriptor, shared by content, and the rows are written with
         // the rest of the type pool below.
@@ -18686,8 +19076,31 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                              | "float32" | "single" -> 10
                              | _ -> 0)
                         | None -> 0
+                // EVERY ARRAY KIND TAKES THE SENTINEL, not just the packed
+                // scalar one. An array's length is per-object whatever its
+                // elements are, so the fixed-word encoding cannot describe a
+                // REF array (`string[]`, `(Symbol * BlendMode)[]`) or a POD
+                // array either — and a shape that cannot be described was
+                // being WALKED as though it could. `nwords` came out 0 for
+                // them, the walk ran zero iterations, and `$eqv` fell through
+                // to its "all fields matched" return: ANY TWO DISTINCT REF
+                // ARRAYS COMPARED EQUAL. That is what suppressed a cval
+                // update — `DefaultEquality.equals` reaches `$eqv` through a
+                // generic interface method, where the witness is uniform, and
+                // it answered true for a one-element array against a
+                // two-element one.
+                //
+                // Identity is also the RIGHT answer here rather than a
+                // fallback: arrays compare by reference in this language
+                // (DIVERGENCES.md), which the scalar-array branch already
+                // relied on. All three consumers ($cmpv orders by address,
+                // $eqv returns 0, $hashv takes the length at offset 4) read
+                // only the low 10 bits, so a ref array's zero element-code is
+                // never looked at.
+                let isArrayShape =
+                    kind = FK_SCALAR_ARRAY || kind = FK_REF_ARRAY || kind = FK_POD_ARRAY
                 let info =
-                    if scalarCode <> 0 then (scalarCode <<< 10) ||| 0x3FF
+                    if scalarCode <> 0 || isArrayShape then (scalarCode <<< 10) ||| 0x3FF
                     else
                         let mask =
                             if kind = FK_STRUCT then

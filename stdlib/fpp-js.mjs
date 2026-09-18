@@ -278,12 +278,63 @@ export const wasiImports = (getExports, sink) => ({
     fd_close: () => 0,
     fd_seek: () => 0,
     proc_exit: () => {},
-    environ_get: () => 0,
+    // A REAL ENVIRONMENT. These used to report an empty one, which made every
+    // runtime diagnostic permanently inert in the browser: FPPRT_ROOTCHECK,
+    // FPPRT_UNTRACED, FPPRT_HEAPAUDIT, FPPRT_POISON and FPP_GC_LOG all read
+    // getenv, so a browser failure — which is where the hard GC bugs actually
+    // live — could not be instrumented at all. Under wasmtime the same runs
+    // take `--env`; this is the browser's equivalent.
+    //
+    // Set `globalThis.FPP_ENV = { FPPRT_ROOTCHECK: "1" }` BEFORE instantiating,
+    // or put them in the page URL as `?env=FPPRT_ROOTCHECK%3D1,FPP_GC_LOG%3D1`.
+    environ_get: (environPtr, bufPtr) => {
+      const entries = fppEnvEntries();
+      const mem = getExports().memory.buffer;
+      const v = new DataView(mem);
+      const bytes = new Uint8Array(mem);
+      let p = bufPtr;
+      for (let i = 0; i < entries.length; i++) {
+        v.setUint32(environPtr + 4 * i, p, true);
+        const b = new TextEncoder().encode(entries[i]);
+        bytes.set(b, p);
+        p += b.length;
+        bytes[p] = 0;
+        p += 1;
+      }
+      return 0;
+    },
     environ_sizes_get: (a, b) => {
+      const entries = fppEnvEntries();
+      let total = 0;
+      for (const e of entries) total += new TextEncoder().encode(e).length + 1;
       const v = new DataView(getExports().memory.buffer);
-      v.setUint32(a, 0, true); v.setUint32(b, 0, true);
+      v.setUint32(a, entries.length, true);
+      v.setUint32(b, total, true);
       return 0;
     },
   },
 });
+/// The environment the WASI shims above report, as "KEY=VALUE" strings.
+/// Two sources, so a page can be instrumented without editing it: a global set
+/// before instantiation, and the page URL. Computed once — `getenv` is read
+/// once per flag on the runtime side, but environ_get may be called twice
+/// (sizes, then contents) and the two MUST agree or the runtime reads past the
+/// buffer it sized.
+let fppEnvCache = null;
+function fppEnvEntries() {
+  if (fppEnvCache) return fppEnvCache;
+  const out = [];
+  try {
+    const g = globalThis.FPP_ENV;
+    if (g && typeof g === 'object')
+      for (const k of Object.keys(g)) out.push(`${k}=${g[k]}`);
+  } catch {}
+  try {
+    const q = new URLSearchParams(globalThis.location?.search ?? '').get('env');
+    if (q) for (const kv of q.split(',')) if (kv.includes('=')) out.push(kv);
+  } catch {}
+  fppEnvCache = out;
+  return out;
+}
+
 const dec2 = (() => { let d = null; return () => (d ??= new TextDecoder()); })();

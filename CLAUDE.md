@@ -151,6 +151,86 @@ trapped `tuples`/`equality`/`comparison` with "undefined element" at module
 init — and a dispatch naming a pair with no slot is now a LOUD stub, because
 the miss used to answer slot 0, which is `Equals`.
 
+## A shape whose SIZE is per-object cannot ride a fixed-word descriptor
+
+`$eqv`/`$cmpv`/`$hashv` walk a value by a descriptor word: low 10 bits the
+field count, the rest a ref bitmask. An ARRAY has no field count — its length
+is per-object — so it gets a sentinel (`nwords = 0x3FF`) and the three
+functions answer by identity, which is what arrays do here (DIVERGENCES.md).
+
+Only the PACKED SCALAR array had that sentinel. A ref array and a POD array
+fell through to the walk with `nwords = 0`, the loop ran zero iterations, and
+`$eqv` returned its "all fields matched" answer: ANY TWO DISTINCT REF ARRAYS
+COMPARED EQUAL. It stayed hidden because the DIRECT spelling never goes that
+way — `=` on a known array type compares references inline. Only the generic
+route reaches `$eqv`, and the generic route is where a uniform witness lives:
+an object expression implementing a generic interface, which is exactly what
+an `IEqualityComparer` provider is. So `DefaultEquality.equals` answered true
+for a one-element array against a two-element one, `cval`'s setter concluded
+nothing had changed, and an adaptive update silently never happened.
+
+The lesson is the hiding place, not the arithmetic: when two routes to the
+same operation can disagree, test the GENERIC one too. `tests/tooling/arrayeq-gate.sh`
+does, for every element kind, and it is a gate rather than a conformance suite
+because F# compares arrays structurally — fsi answers the opposite by design.
+
+## A discriminator that FILTERS must not also VOTE
+
+An overload set is parked while it is blind — the demand's domain is still a
+variable and the candidates cannot be told apart without it. Arity is real
+information there (the demand carries a syntactic argument count), and the
+tempting move is to fold it in as one more distinguishing feature: if the
+arities differ, the set is not blind.
+
+That is wrong, and one overload proves it. Adding `Yield(IMeta * Node)` beside
+`Yield(Attribute)` and `Yield(Node)` made the arities differ, so the set looked
+sighted and resolved eagerly — and the ordinary one-argument `Sg.Uniform 1`
+clashed exactly as it had before the fix. An INAPPLICABLE candidate must never
+be able to make a blind set look sighted. Arity filters first: drop what cannot
+take the written number of arguments, then ask whether what remains is blind.
+If the filter leaves one candidate, the count already chose.
+
+The same shape appears in `a.[*]`. It was recognized as "the only OPERATOR
+token between the brackets is `*`" — true of `a.[2*i]` as well, whose operands
+are not operators and so were never looked at. The index typed as the whole
+ARRAY, and `data.[2*i] <- 1.0f` was rejected with "array<float32> vs float32"
+because the assignment target had become `data`. A star slice has NO OPERANDS;
+that is the property, and `IndexTokens.isStarSlice` is the single definition
+both Infer and Lower read — they each had their own copy, and a disagreement
+there types an expression as one thing and lowers it as another.
+
+## Count what RUNS, not what was emitted — and a lambda keeps its stamp
+
+`FPP_WITSTRICT` counts uniform-witness fallbacks the emitter WROTE.
+`FPP_WITTRAP=1` makes each site announce itself WHEN IT EXECUTES, and the two
+answer different questions. On the adaptive port the static census said 64
+sites, of which the 14 `call-nochannel` ones looked like the headline; the
+runtime census says 2662 executions, of which `call-nochannel` is 8 and
+**2503 were `stamparg` inside lifted lambdas** — a category the static count
+barely showed. The `hash` and `ofSeq` sites that the static census made look
+important are canonical vtable rows that are NEVER ENTERED. Reading the
+emitted count as if it were the executed count is how "45 uniform witnesses"
+got filed as a defect it was not; run the trap before believing a census.
+
+The 2503 were a real loss and are gone. Lambdas are DISCOVERED in one pass and
+EMITTED in another, from `st.Lams` alone, so by emission the enclosing clone's
+context is gone — and `curStampArgs` was simply cleared. But a lambda lifted
+out of `HashSet$int`'s body is emitted only for that clone, so its class type
+arguments are as concrete there as anywhere, and they are spelled in the
+clone's own name. Clearing them sent every generic object CONSTRUCTED inside a
+lambda through `stampWitness`' None arm to the uniform witness, which is
+`FK_TAGGED`: the collector then scans every even word of an object whose
+layout was known exactly. `st.LamStamp` snapshots the arguments at discovery,
+where the owning declaration is still in hand. One parse (`stampArgsOfName`)
+serves both readers so they cannot drift.
+
+What still falls back on that corpus is 156 executions, and each is a place
+where the information genuinely is not there: 107 are a NULL receiver
+(measured — every one is exactly 0, and a value that is not there has neither
+a witness to recover nor an object to trace), 8 are canonical generic globals
+(`HashSetDelta.monoid`, `HashSet.empty`), and the rest are captures whose
+static type never reached the construction.
+
 ## A vtable row is only as wide as its slot
 
 A row of 0 is table index 0 — `$novt`, which takes TWO arguments. A slot that
@@ -189,6 +269,27 @@ Three went out under that rule the day it was written:
   catchable, so `try 1/0 with _ -> ...` ran its handler in F# and killed the
   program here. Guarded and raised now, like a bounds failure, so the same
   `with` sees it. A non-zero literal divisor skips the guard.
+
+A fourth, and it is the same shape one level down: a pattern that BINDS but
+does not TEST. `struct (a, b)` is by-value, so a match clause holding one
+cannot lower to a `PTuple` (that reads field i at `HDR + 4*i` off a heap
+object). What it did instead was bind the whole value to a temp — a pattern
+that matches ANYTHING — and read the elements out into the binders. Exactly
+right for `| struct (a, b) ->`, and silently wrong for every clause whose
+elements are not all binders: `match struct (7, "b") with struct (0, s)` took
+the FIRST arm. The refutable elements are a GUARD now (`structElemGuard`),
+which is exact rather than approximate — a clause whose guard fails falls
+through to the next clause, which is what a refutable element means. Each
+test is a match returning a bool, so a literal, a nullary union case and a
+nested pattern all work, and the binders inside them still reach the body.
+
+That one hid behind its own working case for a long time, which is the lesson:
+the all-binder form is the one everybody writes, it was correct, and the
+broken form differs only by a literal. `tests/conformance/suites/structtuplepat.fpp`
+pins both, in both clause orders, and the fsi oracle agrees on all 22.
+(`fixDeep` also had to learn `ConsPat`/`ListPat`: a struct tuple under a list
+shape reached `lowerPat`, which has no struct-tuple case at all, so no binder
+was recorded and `| struct (n, m) :: t ->` trapped as an unresolved variable.)
 
 The shape to watch for is syntax that PARSES and is then ignored. It reads
 as support, and the wrong answer arrives with no diagnostic anywhere. When
@@ -2391,6 +2492,201 @@ The rejection needs BOTH halves. Keeping the value binding alone left
 the only thing that mentioned it — so a member access on a FUNCTION receiver
 is now a diagnostic, at the same line and column fsc reports.
 `neg/value-shadows-module.fpp` pins it.
+
+## A struct carrying REFERENCES rides the by-value ABI, and the GC knows
+
+`structAbiOf` used to refuse any struct with a reference leaf, so
+`{ Name : string; K : int }` was heap-allocated on every call and return
+while `{ X : float; Y : float }` rode registers. The representation was
+decided by the collector's blind spot rather than by the type. It rides
+registers now — measured at **0 bytes per call**, identical to the all-scalar
+struct — and three things make that sound. All three were found by breaking
+it, in this order:
+
+* **a leaf in a wasm local.** The collector does not scan locals, so a
+  reference leaf held across an allocating call comes back naming the old
+  address. Each one now joins `ctx.ActiveGen` with the uniform (refMask 1)
+  witness, so the existing safepoint machinery PUSHES it and RELOADS it —
+  which is why no reader of a leaf had to change. Registered once per
+  variable at its first binding: a reassignment reuses the registers, and
+  registering twice would push one leaf at two depths and leave the second
+  pop reading a neighbour's slot.
+* **a leaf materialised into an object.** `lowPodBuildAt` already roots its
+  REF items across its own allocation — but the sites that build its item
+  list hardcoded the "is a reference" flag to `false`, correct only while
+  leaves could not be references. Five of them now ask `leafIsRef`.
+* **a leaf in a struct GLOBAL.** A struct global stores one wasm global per
+  leaf, and a wasm global is invisible to the collector. `let mutable glob :
+  Pair` passed every check inside the loop and came back poisoned after the
+  next collection. A reference leaf now gets a ROOT SLOT, keyed by the leaf's
+  global name — which is all `LGetGlobal`/`LSetGlobal` need, since they
+  already route any registered name through the root table. Its wasm global
+  is deliberately NOT also declared: an unused duplicate would let a missed
+  path keep reading an untraced global and be wrong in silence, where an
+  undeclared name fails wasm validation.
+
+What is still refused is a SHAPE the registers cannot describe — a field with
+no inline layout — which is what `ok` gates. There is NO size cap and no
+reference cap.
+
+The struct-return region needs no root table of its own, and one was built
+and removed rather than left unused: the callee stores the leaves through the
+caller's destination as its LAST act with no allocation after, and the caller
+reads them back into locals or through `lowPodBuildAt`'s rooted push/pop. So
+the raw region only ever holds references while nothing can collect. If a
+callee ever allocates between writing the destination and returning, that
+stops being true and `fpprt_frame_pod` is the shape to copy.
+
+### An ARRAY of them is storage, not an array of pointers
+
+`podArrOf` refused any element with a reference leaf, so a `Pair[]` was an
+array of POINTERS: one heap object per element, allocated on every store and
+retained for as long as the array held it. Measured at **16 bytes per element
+write**, against 0 for the identical all-scalar struct.
+
+The collector was always able to do better — its `POD_ARRAY` walk takes an
+element's ref-offset map and visits exactly those words in every element, the
+same precision a struct object gets. Nothing in the runtime had to change; the
+backend simply never registered that kind. `gcPodArrTidReg` does, `podArrTid`
+is the single place the kind is chosen, and `podArrRefoffs` derives the map
+(ELEMENT-RELATIVE, so `off - HDR`). Stores are 0 bytes now, for a literal and
+for a value already in registers.
+
+Three things had to follow, and two were bugs the change created:
+
+* **the flat literal store** (`podFlatFields`) refused a reference field, which
+  sent the whole store down the materialising path. A reference value cannot
+  sit in a plain local there — the field values are all evaluated before the
+  array base is bound, so a later allocating field would leave an earlier one
+  stale — so refs ride the shadow stack and are popped into their slots once
+  the base is fixed, exactly as `lowPodBuildAt` does.
+* **`a.[i].F <- v` for a reference field** was missing, and the fallback it
+  dropped through to mutated a materialised COPY: `a2.[0].V <- "fiftyfive"`
+  compiled, ran, and left "five" in the array. `structcorners-lowir-gate`
+  caught it, which is what an fsi-pinned gate is for.
+* **the guard needs `fieldIsRef`, not `leafIsRef`.** A LEAF is a scalar or a
+  reference, because `structAbiOf` and `podLayoutLeaves` have already spliced
+  nested structs away. A DECLARED field has not: a nested struct field has no
+  scalar storage either, and treating one as a pointer word is KNOWN-ISSUE #27.
+
+Storing a struct VARIABLE into a packed element used to materialise too — 32
+bytes per write for a three-leaf SCALAR struct, more than the ref-carrying one
+cost. That is not a reference problem, it is the arm never asking whether the
+value was already flat; it reads the leaf registers now.
+
+### A RECORD IS A REFERENCE TYPE; `[<Struct>]` is the opt-in
+
+Packing an element inline makes an array store a COPY — right for a value type,
+wrong for a reference, because F# stores the reference and mutating the record
+afterwards shows through the array.
+
+`podArrOf` used to decide by asking `RecPod`, i.e. "does this record have an
+inline layout". That is true of PLAIN records too, so a plain all-scalar record
+was packed and silently copied: `arr.[0] <- r; r.A <- 99` read 1 here against
+99 in fsi, with nothing reported. It asks `RecFieldTys` now, which lists
+`[<Struct>]` records only — the same discriminator `structAbiOf` goes through,
+which is why the by-value ABI never had this bug.
+
+It was never a performance trade. Everything that wants packing already
+declares the attribute: the benchmarks that pack (read, shapes, vertices) and
+every gate that measures zero allocation. Inferring value semantics from "the
+fields happen to be scalars" only ever changed the meaning of programs that did
+not ask for it.
+
+The rule is pinned by `suites/recordrefsemantics.fpp` against the fsi oracle, in
+both directions — a plain record must ALIAS through a let binding, an array
+element and a write back through the array, whether or not it carries a
+reference; a `[<Struct>]` one must COPY, and its elements must be independent.
+Checking only one direction would let "pack nothing" pass.
+
+### Why every test of this passed while it was broken
+
+Three separate reasons, and each one alone is enough to make a green run
+worthless. They cost more time than the fix did.
+
+* **A stale pointer reads CORRECTLY.** Copying leaves the old object's bytes
+  intact in from-space and overwrites only the header word, so a field read
+  through a moved-from address still returns the right value until that
+  memory is handed out again. `FPPRT_POISON=1` (semi) now overwrites the
+  evacuated space, and the same read faults at `0xdeadbee9` — which is how
+  all three bugs above were actually found. A GC test without it proves that
+  stale memory is still readable.
+* **wasmtime does not give the guest the host environment.** `FPPRT_HEAP_MB=4
+  wasmtime ...` sets nothing; it must be `--env FPPRT_HEAP_MB=4`. Every
+  env-gated run in a shell pipeline silently used defaults — including, for a
+  while, the ones that reported "no violations".
+* **The heap GROWS.** At a growable 2 MB heap this program collected 3 times
+  in 400k iterations. `FPPRT_HEAP_FIXED=1` took the same run to 70. Assert a
+  minimum collection count, as `refstruct-gate` does.
+
+`GC.AllocatedBytes ()` used to be **`total_allocated_bytes_at_last_gc` under
+semi, so it read 0 until something collected** — 500k allocations at a default
+heap reported zero, which is exactly the answer a no-allocation gate is looking
+for. `gc_allocation_counter` adds the in-progress amount now, the way mmc always
+did, so it is live and heap-size-independent (500k 16-byte objects report
+8,000,000 whether the run collects or not).
+
+### The instruments, and the one that was deleted
+
+`FPPRT_POISON=1` (semi), `FPPRT_ROOTCHECK=1` and `FPPRT_HEAPAUDIT` are the three
+that have actually found things. Prefer poison first: it needs no analysis, so
+it cannot be wrong, and a stale register faults with the frame on the backtrace.
+
+`FPP_STALECHK` and its 250-line `insertStaleChecks` pass are **gone**. It was
+built to make a stale wasm local visible by handing every live register to
+`fpprt_chkval` after each safepoint, and its liveness analysis never became
+trustworthy — it reported allocation results as live-stale, so it could not
+name an origin without a human filtering it. Poison does the same job from the
+other end and needs no liveness at all. A debug pass that perturbs the program
+it measures (this one made leaf bodies non-leaf, putting back the roots the run
+existed to test) and answers with false positives is worse than no pass.
+
+## `$hashv` had no LOWER bound, and that is what crashed fpp.dom
+
+The GC path of `$hashv` decided "is this an object?" with three tests — odd is a
+tagged scalar, 0 is 0, at-or-beyond `memory.size` is itself — and then
+dereferenced everything else. The standalone path beside it has a FOURTH test,
+`v < CONST_BASE`, and `$cmpv` has it too. Only the GC path was missing it, so
+every small even word was read as an object.
+
+fpp.dom died on exactly that: `hashv(36)` read a "header" at address 36, walked
+it, and faulted. The fix is the missing bound, with the floor taken from the
+runtime instead of a constant — `$roots` is the reactor's static root array and
+the collected heap is allocated after ALL statics, so anything below it cannot
+be a heap object. (The runtime already makes the same judgement in
+`fpprt_chkval`, which treats anything under 1 MB as a raw scalar rather than a
+broken pointer.)
+
+**This is the right answer, not a papering-over.** What lands there is a raw
+scalar riding a uniform word, and a raw scalar IS its own hash — the same answer
+the tagged arm gives, minus the tag.
+
+It got there because a witness claimed "pointer" of it. `KeyValuePair`'s
+generated `GetHashCode` is already witness-aware (`if refMask = 0 then value
+else $hashv value`), so the caller passed a LYING witness — a uniform fallback.
+That is a separate defect and the fallback work below removes most of its
+sources, but no witness discipline can be relied on to make a walker safe: the
+walker's own object test has to be complete.
+
+### Why it took so long, and what to do differently
+
+Three wrong attributions, each from reasoning over a diff instead of testing an
+axis. The bisect said `d0c66af` (a compiler commit); two single-variable swaps
+then showed the regression was in `runtime/`; and a symmetric test showed it was
+not any single commit at all — adding 4 lines of never-executed `fprintf` broke
+it and removing them did not fix it. That pattern means BUILD-LAYOUT
+SENSITIVITY, and it was the clue: the bug was always present, and whether
+`hashv(36)` faulted depended on what happened to sit at address 36.
+
+So when "add X breaks it, remove X does not fix it", stop bisecting. The cause
+is not X; the program is on a knife edge and X moved the ground.
+
+`FPP_NAMEDUMP=1` prints the authoritative mangled-name -> `path:offset` map. A
+wasm backtrace names `$f2029193561` and nothing else; inverting `abs(strHash k)`
+by brute force works but can collide, and this is the map the compiler actually
+used. Offsets >= 800000000 are STAMPED CLONES (`stampNext` in Link.fs), which is
+how the caller in that stack was identified as a stamped instantiation calling a
+canonical member.
 
 ## The struct-return stack sat INSIDE the collector's root table
 

@@ -3225,7 +3225,57 @@ and private emitRawAs (st : CSt) (f : CFn) (k : char) (e : Expr) : string =
 
 // ---- whole program --------------------------------------------------------
 
+/// FPP_VARCOLL=1: every (Path, Offset) that names MORE THAN ONE variable.
+///
+/// This backend keys variables — and functions — by that pair alone, and so
+/// does `freeVarsOf`, whose `bound` set is one flat map with no scopes. Two
+/// distinct variables sharing a key therefore shadow each other: one binder
+/// marks the other bound, the other stops being reported free, and its
+/// closure reads a variable that was never captured. What comes out is
+/// `fpp_not_emitted("free var …")` — and, once the same collision reaches the
+/// function tables, `field`, `builtin` and `pat` traps with it.
+///
+/// Synthetic bindings are the ones at risk: they are handed COMPUTED offsets
+/// (`offsetOf n + 660000`), so whether they collide with a stamped clone's
+/// VarId depends on where the prelude happens to end. That is why this was
+/// only ever seen as "the gate breaks when the prelude changes length".
+///
+/// MEASURED on the 24k-line adaptive port, 2026-09-18: one hit, and it is a
+/// DELIBERATE ALIAS rather than a collision — `deriveOrdered` points the
+/// `Ordered.compare` instance member at `CompareTo`'s own path and offset so
+/// that nothing is synthesized, and spells the name differently because the
+/// name is what tells lowering this is a comparison (Infer.fs, deriveOrdered).
+/// One definition, two names. Adding a line to the prelude moved neither the
+/// collision count nor the trap count, so the length sensitivity this census
+/// was written to catch no longer reproduces; what remains in the C backend's
+/// output for that corpus is unimplemented constructs (`typeof`, type tests on
+/// list and array, `NotSupportedException`), which is a different matter.
+let private varCollisions (decls : Decl list) : unit =
+    let names = dictNew<string * int, string> ()
+    let clashes = dictNew<string, bool> ()
+    let note (v : VarId) =
+        let k = (v.Path, v.Offset)
+        match dictTryFind names k with
+        | Some n when n <> v.Name ->
+            dictSet clashes (v.Path + ":" + string v.Offset + " = " + n + " AND " + v.Name) true
+        | Some _ -> ()
+        | None -> dictSet names k v.Name
+    let noteE (e : Expr) =
+        match e with
+        | EVar (v, _) | EVarI (v, _, _) | EAssign (v, _) -> note v
+        | ELam (ps, _) -> for pv, _ in ps do note pv
+        | ELet (_, v, _, _, _) -> note v
+        | _ -> ()
+    for d in decls do
+        match d with
+        | DLet (_, v, _, e) -> note v; walkE noteE e
+        | _ -> ()
+    let all = dictPairs clashes |> List.map fst |> List.sort
+    eprintfn "VARCOLL %d colliding (path, offset) keys" (List.length all)
+    for c in all do eprintfn "VARCOLL %s" c
+
 let emitC (decls : Decl list) : string * string list =
+    if System.Environment.GetEnvironmentVariable "FPP_VARCOLL" = "1" then varCollisions decls
     let st =
         { Out = vecNew<string> (); Fwd = vecNew<string> ()
           Globals = vecNew<string> (); Inits = vecNew<string> ()

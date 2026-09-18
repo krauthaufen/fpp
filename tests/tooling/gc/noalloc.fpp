@@ -85,6 +85,53 @@ let brLoop () : int =
         k <- k + 1
     acc
 
+// A struct carrying REFERENCES crosses calls in registers too. Its reference
+// leaves are rooted on the shadow stack rather than boxed, so it costs the same
+// as the all-scalar shapes above: nothing. This used to be heap-allocated on
+// every call and return, which is what made the representation a property of
+// the collector's blind spot rather than of the type.
+//
+// The two Tags are module-level on purpose — created inside the loop they would
+// be the only allocation in a gate that asserts EXACTLY zero.
+type Tag (v : int) =
+    member val V = v with get, set
+
+[<Struct>]
+type RPair =
+    { RA : Tag
+      RB : Tag
+      RN : int }
+
+let tagOne = Tag 1
+let tagTwo = Tag 2
+
+let rswap (p : RPair) : RPair = ({ RA = p.RB; RB = p.RA; RN = p.RN + 1 } : RPair)
+
+let refStructLoop () : int =
+    let mutable p = ({ RA = tagOne; RB = tagTwo; RN = 0 } : RPair)
+    let mutable k = 0
+    while k < 1000000 do
+        p <- rswap p
+        k <- k + 1
+    p.RN + p.RA.V
+
+// An ARRAY of a ref-carrying struct is storage, not an array of pointers: the
+// elements are packed inline and the collector walks each one against the
+// element's ref-offset map. So a store costs nothing either — it used to
+// allocate one element object per write (16 bytes measured), retained for as
+// long as the array held it.
+let rpArr : RPair[] = Array.zeroCreate 256
+
+let refArrLoop () : int =
+    let p = ({ RA = tagTwo; RB = tagOne; RN = 7 } : RPair)
+    let mutable k = 0
+    while k < 1000000 do
+        // a LITERAL element store, and a store of a value already in registers
+        rpArr.[k % 256] <- ({ RA = tagOne; RB = tagTwo; RN = k } : RPair)
+        rpArr.[(k + 1) % 256] <- p
+        k <- k + 1
+    rpArr.[7].RN + rpArr.[8].RA.V
+
 let go =
     let base0 = GC.AllocatedBytes ()
     let mutable acc = 0.0
@@ -103,6 +150,8 @@ let go =
     let sp = spLoop ()
     let br = brLoop ()
     let brs = brStructLoop ()
+    let rfs = refStructLoop ()
+    let rfa = refArrLoop ()
     let used = GC.AllocatedBytes () - base0
-    printfn "%g %g %g %g %d %g" acc b.Max.X b.Max.Y sp br brs
+    printfn "%g %g %g %g %d %g %d %d" acc b.Max.X b.Max.Y sp br brs rfs rfa
     printfn "allocated %d" used

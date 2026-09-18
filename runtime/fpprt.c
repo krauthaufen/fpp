@@ -143,6 +143,10 @@ static void idh_on_restarting_mutators_(void *data) {
 #endif
 }
 
+/* WEAK: defined in fpprt-wasm-shim.c only. This file is linked into the
+ * native and threads builds too, where an unguarded reference does not
+ * link — the same mistake the heap auditor made. */
+uint32_t fpprt_dbg_mask_(void) __attribute__((weak));
 static int gc_log_ = -1;
 /* How many ODD (tagged-scalar) words has the tagged object walk actually met,
  * against how many pointers? The scanned form exists to carry a tagged scalar;
@@ -158,6 +162,8 @@ static void log_prepare_gc_(void *data, enum gc_collection_kind kind,
   if (gc_log_ < 0) {
     const char *e = getenv("FPP_GC_LOG");
     gc_log_ = e && e[0] == '1';
+    /* the host-settable mask, for browsers where getenv is dead */
+    if (!gc_log_ && fpprt_dbg_mask_ && (fpprt_dbg_mask_() & 8u)) gc_log_ = 1;
   }
   gc_count_++;
   if (gc_log_)

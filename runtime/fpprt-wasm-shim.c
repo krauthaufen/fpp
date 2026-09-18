@@ -8,6 +8,23 @@
 #include <string.h>   /* strlen */
 #include <stdio.h>    /* fprintf (FPP_MATCHDBG) */
 
+/* THE DEBUG FLAGS, SETTABLE FROM THE HOST.
+ *
+ * Every diagnostic in this runtime is read out of `getenv`, which works under
+ * wasmtime (`--env`) and is DEAD in a browser: the reactor is built --no-entry,
+ * so libc never initialises `environ` and the WASI environ hooks are never even
+ * called. The effect was that FPPRT_ROOTCHECK, FPPRT_UNTRACED, FPPRT_HEAPAUDIT,
+ * FPPRT_POISON and FPP_GC_LOG were all permanently inert in exactly the place
+ * the hard GC bugs live — fpp.dom and fpp.rendering fail in the browser, and
+ * none of the tools could be pointed at them.
+ *
+ * So the flags are also a MASK the host can set before `_start`. The env
+ * variables still work where they work; this is an additional source, ORed in,
+ * so nothing that reads a flag has to know where it came from. */
+static uint32_t g_dbg_mask = 0;
+void fpprt_set_dbg_mask(uint32_t m) { g_dbg_mask = m; }
+uint32_t fpprt_dbg_mask_(void) { return g_dbg_mask; }
+
 /* push a frame the mutator has already laid out in memory at `f`
  * (prev/nslots/slots/npods/pods filled in), making it the new top. */
 void fpprt_frame_push(struct fpprt_frame *f) {
@@ -240,6 +257,35 @@ static int fpprt_is_meta_(uint32_t v) {
   return 0;
 }
 
+/* FPP_HASHCHK: the value `hashv` is about to TRUST as an object.
+ *
+ * `fpprt_chkval` below reports only the copying collector's stale signature —
+ * a header that is itself a live object — which says nothing under mmc, where
+ * a dead object is not forwarded anywhere. This reports the other shape: an
+ * even, in-memory word whose header is not a plausible `(tid<<1)|1`. That is
+ * exactly what `hashv` dereferences before it faults, so it names the value
+ * and the garbage it read instead of leaving a wasm offset.
+ *
+ * It WILL also fire for a large even raw scalar riding a uniform word, which
+ * is a legitimate value `hashv` answers for itself — so read the output as a
+ * list of candidates, not as a list of bugs. The `$sp` argument is printed
+ * beside it: a shadow stack that has run past its registered range is the
+ * other way this word could be garbage. */
+void fpprt_chkobj(uint32_t v, uint32_t site, uint32_t sp) {
+  if (!v || (v & 1)) return;
+  if (fpprt_is_meta_(v)) return;
+  uintptr_t lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
+  if ((uintptr_t)v + sizeof(uintptr_t) > lim) {
+    fprintf(stderr, "CHKOBJ site=%u ptr=0x%08x sp=%u OUT-OF-MEMORY\n",
+            site, v, sp);
+    return;
+  }
+  uintptr_t tag = *(uintptr_t *)(uintptr_t)v;
+  if ((tag & 1) && (tag >> 1) < fpprt_ntypes_) return;   /* a live object */
+  fprintf(stderr, "CHKOBJ site=%u ptr=0x%08x hdr=0x%08x sp=%u ntypes=%u\n",
+          site, v, (unsigned)tag, sp, (unsigned)fpprt_ntypes_);
+}
+
 void fpprt_chkval(uint32_t v, uint32_t site) {
   /* small evens are RAW SCALARS riding a uniform word, not broken pointers */
   if (v < (1u << 20) || (v & 1)) return;
@@ -424,7 +470,8 @@ extern size_t fpprt_object_size_pub_(uintptr_t tag, void *obj);
 
 void fpprt_heap_audit_hook(void) {
   static int on = -1;
-  if (on < 0) { const char *s = getenv("FPPRT_HEAPAUDIT"); on = (s && *s == '1'); }
+  if (on < 0) { const char *s = getenv("FPPRT_HEAPAUDIT"); on = (s && *s == '1');
+                if (!on && (g_dbg_mask & 4u)) on = 1; }
   if (!on || !gc_dbg_tospace) return;
   uintptr_t base = 0, hp = 0, fbase = 0, fsize = 0;
   gc_dbg_tospace(gc_mutator_heap(fpprt_mutator_()), &base, &hp, &fbase, &fsize);

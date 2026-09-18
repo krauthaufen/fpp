@@ -1,7 +1,20 @@
 #include <malloc.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+/* FPPRT_POISON=1: overwrite the evacuated space after each collection, so a
+ * stale pointer stops reading correct data. See the use in `collect`. Read
+ * once; kept local to this file so it needs no embedder visibility. */
+/* WEAK: shim-only, and semi.c is linked natively too (see fpprt.c) */
+uint32_t fpprt_dbg_mask_(void) __attribute__((weak));
+static inline int fpprt_poison_(void) {
+  static int v = -1;
+  if (v < 0) { const char *s = getenv("FPPRT_POISON"); v = (s && *s == '1'); }
+  if (!v && fpprt_dbg_mask_ && (fpprt_dbg_mask_() & 16u)) return 1;
+  return v;
+}
 
 #include "gc-api.h"
 
@@ -436,8 +449,39 @@ static void collect(struct gc_mutator *mut) {
         heap->size);
   gc_heap_sizer_on_gc(heap->sizer, heap->size, live_size, pause_ns,
                       resize_heap);
-  reset_heap_limits(heap);  
+  reset_heap_limits(heap);
   clear_memory(semi->hp, semi->limit - semi->hp);
+
+  /* FPPRT_POISON=1: fill the space we just evacuated with a pattern.
+   *
+   * Without this, a STALE pointer reads CORRECTLY. Copying leaves the old
+   * object's bytes intact in from-space — only the header word is overwritten,
+   * with the forwarding address — so a field read through an address the
+   * collector has moved past still returns the right value until that memory
+   * is handed out again. Every small test therefore passes whether or not its
+   * roots are complete, which makes "it works" worth nothing: a missing root
+   * is invisible precisely when the test is small enough to debug.
+   *
+   * Poisoned, the same read returns the pattern and the test fails loudly at
+   * the first unrooted leaf. Odd, so a poisoned word read as a REFERENCE looks
+   * like a tagged scalar rather than a plausible address, and high, so it is
+   * not mistaken for a small integer. */
+  if (fpprt_poison_()) {
+    uintptr_t fb = semi->from_space.base;
+    size_t fsz = semi->from_space.active_size;
+    for (size_t o = 0; o + sizeof(uintptr_t) <= fsz; o += sizeof(uintptr_t))
+      *(uintptr_t *)(fb + o) = (uintptr_t)0xDEADBEE5u;
+    /* say so, once: a debug mode that silently does nothing reads exactly like
+     * a clean run, and this one exists to make clean runs mean something */
+    {
+      static int said = 0;
+      if (!said) {
+        said = 1;
+        fprintf(stderr, "[poison] evacuated space overwritten: %zu bytes at 0x%08x\n",
+                fsz, (unsigned)fb);
+      }
+    }
+  }
 
   HEAP_EVENT(heap, restarting_mutators);
   // fprintf(stderr, "%zd bytes copied\n", (space->size>>1)-(space->limit-space->hp));
@@ -648,8 +692,27 @@ static uint64_t get_allocation_counter(struct gc_heap *heap) {
   return heap->total_allocated_bytes_at_last_gc;
 }
 
+/* The counter must include what has been allocated SINCE the last collection.
+ *
+ * It used to answer `total_allocated_bytes_at_last_gc` alone, which is only
+ * written at a collection — so `GC.AllocatedBytes ()` read 0 for a program that
+ * had allocated 500k objects but not yet collected, and a measurement taken at
+ * a heap big enough not to collect reported zero for every shape whether or not
+ * it allocated. That is worse than no counter: it reads exactly like the answer
+ * a no-allocation gate is looking for. It cost a full round of false
+ * measurements before the cause was found.
+ *
+ * mmc has always added the in-progress amount (`allocation_counter` there); this
+ * is the same thing for the semispace. Live and correct: the mutator's inline
+ * bump pointer IS `space->hp` — `gc_allocator_allocation_pointer_offset()` is 0
+ * and the mutator embeds the heap, which embeds the semi space — so nothing is
+ * allocated behind this function's back. */
 uint64_t gc_allocation_counter(struct gc_heap *heap) {
-  return get_allocation_counter(heap);
+  uint64_t ret = get_allocation_counter(heap);
+  semi_space_add_to_allocation_counter(heap_semi_space(heap), &ret);
+  large_object_space_add_to_allocation_counter(heap_large_object_space(heap),
+                                               &ret);
+  return ret;
 }
 
 static void ignore_async_heap_size_adjustment(struct gc_heap *heap,

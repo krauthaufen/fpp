@@ -35,6 +35,12 @@ extern uint32_t fpprt_ntypes_;
 
 /* DEBUG: see the range-root probe in gc_trace_heap_roots. Read once — a
  * collection walks two million slots and getenv per slot is not viable. */
+uint32_t fpprt_dbg_mask_(void) __attribute__((weak));
+#define FPPRT_DBG_ROOTCHECK 1u
+#define FPPRT_DBG_UNTRACED  2u
+#define FPPRT_DBG_HEAPAUDIT 4u
+#define FPPRT_DBG_GCLOG     8u
+#define FPPRT_DBG_POISON    16u
 static inline int fpprt_rootcheck_(void) {
 #ifdef __wasm__
   static int v = -1;
@@ -42,6 +48,7 @@ static inline int fpprt_rootcheck_(void) {
     const char *s = getenv("FPPRT_ROOTCHECK");
     v = (s && *s == '1') ? 1 : ((s && *s == '2') ? 2 : 0);
   }
+  if (!v && fpprt_dbg_mask_ && (fpprt_dbg_mask_() & FPPRT_DBG_ROOTCHECK)) return 1;
   return v;
 #else
   /* wasm only: a RANGE root is the wasm backend's shadow stack, and the probe
@@ -62,6 +69,7 @@ static inline int fpprt_untraced_(void) {
 #ifdef __wasm__
   static int v = -1;
   if (v < 0) { const char *s = getenv("FPPRT_UNTRACED"); v = (s && *s == '1'); }
+  if (!v && fpprt_dbg_mask_ && (fpprt_dbg_mask_() & FPPRT_DBG_UNTRACED)) return 1;
   return v;
 #else
   return 0;
@@ -424,6 +432,7 @@ struct fpprt_static_range {
   uintptr_t *base;
   size_t n;
 };
+
 struct gc_heap_roots {
   uintptr_t *statics;              /* the idhash buckets */
   size_t nstatics;

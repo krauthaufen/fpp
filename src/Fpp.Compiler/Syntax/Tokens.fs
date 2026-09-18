@@ -63,3 +63,29 @@ module Keywords =
         ]
 
     let isKeyword (s : string) : bool = Set.contains s all
+
+module IndexTokens =
+
+    /// Is this index the WHOLE-ARRAY slice `a.[*]`?
+    ///
+    /// ONE definition, because two passes ask it — `Infer` to type the index
+    /// site and `Lower` to emit it — and when they disagreed the expression
+    /// typed as a slice and lowered as something else.
+    ///
+    /// The test used to be "the only operator token is `*`", which is also
+    /// true of `a.[2*i]`: that has operands around the star, but the operand
+    /// tokens are not operators so they were never looked at. The index then
+    /// typed as the whole ARRAY rather than an element, and
+    /// `data.[2*i] <- 1.0f` was rejected with "array<float32> vs float32" —
+    /// the assignment's target had become the array itself. `2*i+1` escaped
+    /// because its operator list is `["*"; "+"]`.
+    ///
+    /// A star slice has NO OPERANDS: nothing between the brackets but the
+    /// star. That is the property to test, and it cannot be confused with an
+    /// arithmetic index.
+    let isStarSlice (toks : Token list) : bool =
+        (toks |> List.filter (fun t -> t.Kind = Operator) |> List.map (fun t -> t.Text)) = [ "*" ]
+        && not (toks |> List.exists (fun t ->
+                    match t.Kind with
+                    | Ident | IntLit | FloatLit | StringLit | CharLit -> true
+                    | _ -> false))

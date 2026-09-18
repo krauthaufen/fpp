@@ -3332,7 +3332,23 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                             (fun acc (inr, tmp2, sch2, tn2) ->
                                                 structLetElems (structElems inr) tn2 (EVar (tmp2, sch2)) acc)
                                             x
-                                    pat2, Option.map wrap guard, wrap body
+                                    // every struct node bound whole here also has to TEST
+                                    // its refutable elements, for the same reason the
+                                    // top-level struct-tuple case does
+                                    let deepG =
+                                        vecToList wraps
+                                        |> List.rev
+                                        |> List.choose (fun (inr, tmp2, sch2, tn2) ->
+                                            structElemGuard (structElems inr) tn2 (EVar (tmp2, sch2)))
+                                        |> function
+                                           | [] -> None
+                                           | t :: rest -> Some (List.fold (fun a b -> EPrim ("&&", [ a; b ])) t rest)
+                                    pat2,
+                                    (match deepG, Option.map wrap guard with
+                                     | Some a, Some b -> Some (EPrim ("&&", [ a; b ]))
+                                     | Some a, None -> Some a
+                                     | None, b -> b),
+                                    wrap body
                             | [ p ] when p.NodeKind = StructTuplePat ->
                                 // `| struct(a, b) ->`: bind the whole value,
                                 // then read its fields into the binders
@@ -3343,8 +3359,15 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                     | None -> "StructTuple" + string elems.Length
                                 let tmp = { Path = path; Offset = offsetOf p + 4100000; Name = "_sm" }
                                 let sch = mono (TCon (tn, []))
+                                // …and TEST the elements that are not binders,
+                                // as a guard — see `structElemGuard`
+                                let userG = guard |> Option.map (structLetElems elems tn (EVar (tmp, sch)))
+                                let selfG = structElemGuard elems tn (EVar (tmp, sch))
                                 PVar (tmp, sch),
-                                (guard |> Option.map (structLetElems elems tn (EVar (tmp, sch)))),
+                                (match selfG, userG with
+                                 | Some a, Some b -> Some (EPrim ("&&", [ a; b ]))
+                                 | Some a, None -> Some a
+                                 | None, b -> b),
                                 structLetElems elems tn (EVar (tmp, sch)) body
                             // a struct pattern at ANY nesting depth —
                             // `(true, struct(r, cnt))`, a tuple position, a
@@ -3395,6 +3418,21 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                                      | None -> "?", mono (TCon ("?", []))
                                                  PCtor (cn, cs, rest |> List.filter (fun m -> isPatKind m.NodeKind) |> List.map fixDeep)
                                              | [] -> PWild)
+                                        // a struct tuple under a LIST shape —
+                                        // `| struct (n, m) :: t ->`. Without
+                                        // these the whole pattern went to
+                                        // `lowerPat`, which has no struct-tuple
+                                        // case at all, so no wrap was recorded
+                                        // and the element binders were never
+                                        // bound: the body read `n` as an
+                                        // unresolved variable and the clause
+                                        // came out as a trap.
+                                        | ConsPat ->
+                                            (match nodesOf q |> List.filter (fun m -> isPatKind m.NodeKind) with
+                                             | [ h; t ] -> PCons (fixDeep h, fixDeep t)
+                                             | _ -> lowerPat q)
+                                        | ListPat ->
+                                            PListLit (nodesOf q |> List.filter (fun m -> isPatKind m.NodeKind) |> List.map fixDeep)
                                         | _ -> lowerPat q
                                 let pat2 = fixDeep p
                                 let wrap (x : Expr) =
@@ -3404,7 +3442,23 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                         (fun acc (sq, tmp2, sch2, tn2) ->
                                             structLetElems (structElems sq) tn2 (EVar (tmp2, sch2)) acc)
                                         x
-                                pat2, Option.map wrap guard, wrap body
+                                // every struct node bound whole here also has to TEST
+                                // its refutable elements, for the same reason the
+                                // top-level struct-tuple case does
+                                let deepG =
+                                    vecToList wraps
+                                    |> List.rev
+                                    |> List.choose (fun (sq, tmp2, sch2, tn2) ->
+                                        structElemGuard (structElems sq) tn2 (EVar (tmp2, sch2)))
+                                    |> function
+                                       | [] -> None
+                                       | t :: rest -> Some (List.fold (fun a b -> EPrim ("&&", [ a; b ])) t rest)
+                                pat2,
+                                (match deepG, Option.map wrap guard with
+                                 | Some a, Some b -> Some (EPrim ("&&", [ a; b ]))
+                                 | Some a, None -> Some a
+                                 | None, b -> b),
+                                wrap body
                             | [ p ] -> lowerPat p, guard, body
                             | [] -> PWild, guard, body
                             | ps -> POr (alignOrBinders (List.map lowerPat ps)), guard, body   // bar-separated alternatives
@@ -3588,8 +3642,7 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          match ixToks with
                          | _ :: d :: _ -> d.Kind = Operator && d.Text = ".."
                          | _ -> false
-                     let starOnly =
-                         (ixToks |> List.filter (fun t -> t.Kind = Operator) |> List.map (fun t -> t.Text)) = [ "*" ]
+                     let starOnly = Fpp.Syntax.IndexTokens.isStarSlice ixToks
                      // a LIST indexes and slices through the prelude's own
                      // walk: it has no packed elements to address, and the
                      // array path answered 0 for `l.[1]` and faulted on
@@ -4846,6 +4899,52 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 (elems |> List.mapi (fun i b -> i, b))
                 body
         ELet (false, tmp, tsch, rhs, inner)
+
+    /// The TEST half of a struct-tuple pattern, as a guard.
+    ///
+    /// `structLetElems` only ever BINDS: a struct tuple clause lowers to
+    /// `PVar tmp` — which matches anything — and reads the elements out into
+    /// the binders. That is right for `| struct (a, b) ->`, and silently wrong
+    /// the moment an element is a TEST rather than a binder, because nothing
+    /// then distinguishes the clause from a wildcard. `match struct (7, "b")
+    /// with struct (0, s)` took the FIRST arm and bound s = "b".
+    ///
+    /// A guard is the exact remedy, not an approximation: a clause whose guard
+    /// fails falls through to the next clause, which is precisely what a
+    /// refutable element means. Each test is spelled as a match returning a
+    /// bool so that ANY sub-pattern works — a literal, a union case, a nested
+    /// struct — and the binders inside those elements still reach the body,
+    /// since `structLetElems` wraps it for exactly the elements this skips.
+    and structElemGuard (elems : GreenNode list) (tn : string) (recv : Expr) : Expr option =
+        let rec irrefutable (m : GreenNode) : bool =
+            match m.NodeKind with
+            | WildcardPat -> true
+            | IdentPat ->
+                // a NULLARY UNION CASE written as a bare name is a test, not a
+                // binder — `| struct (None, x) ->` must not match a Some
+                (match Green.tokens (GNode m) |> List.filter (fun t -> t.Kind = Ident) |> List.tryHead with
+                 | Some t ->
+                     (match dictTryFind useDefs t.Offset with
+                      | Some d -> d.Kind <> Resolve.DefCase
+                      | None -> true)
+                 | None -> true)
+            | ParenPat ->
+                (match nodesOf m |> List.filter (fun x -> isPatKind x.NodeKind) with
+                 | [ one ] -> irrefutable one
+                 | _ -> false)
+            | _ -> false
+        let tests =
+            elems
+            |> List.mapi (fun i m -> i, m)
+            |> List.filter (fun (_, m) -> not (irrefutable m))
+            |> List.map (fun (i, m) ->
+                let field = EField (recv, "Item" + string (i + 1), tn)
+                EMatch (field,
+                        [ lowerPat m, None, ELit (LBool true)
+                          PWild, None, ELit (LBool false) ]))
+        match tests with
+        | [] -> None
+        | t :: rest -> Some (List.fold (fun a b -> EPrim ("&&", [ a; b ])) t rest)
 
     /// Classify and lower a LetDecl node.
     and lowerLetParts (n : GreenNode) : LetShape option =

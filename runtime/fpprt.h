@@ -157,6 +157,21 @@ const char *fpprt_type_name(uint32_t tid);
  * (bit 0 set) or 0 are ignored. Startup-only, like type registration. */
 void fpprt_add_static_roots(fpprt_ref *base, size_t n);
 
+/* NOTE for the wasm backend's BY-VALUE STRUCT ABI, which now passes a struct
+ * carrying REFERENCE leaves. There is deliberately no stack-struct root table
+ * here, and one was built and removed rather than left unused: the struct-
+ * return region never holds a reference across a safepoint. A leaf lives in a
+ * wasm local, where the shadow stack roots it; the callee stores the leaves
+ * through the caller's destination as its LAST act, with no allocation after;
+ * and the caller reads them back either into locals or through the rooted
+ * push/pop that object construction already performs. So the raw region only
+ * ever holds references while nothing can collect.
+ *
+ * If that ever stops being true — a callee that allocates between writing the
+ * destination and returning — the region becomes an untraced edge and the
+ * table has to come back. `fpprt_frame_pod` below is the C backend's answer to
+ * the same question and is the shape to copy. */
+
 /* ---- identity hash ----------------------------------------------------- */
 
 /* .NET's default GetHashCode: a per-object value, assigned on first ask,
