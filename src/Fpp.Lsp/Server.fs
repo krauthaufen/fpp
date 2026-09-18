@@ -101,6 +101,15 @@ type Server(ws : Workspace) =
                    "children", jarr (List.map conv it.Children) ]
         jarr (ws.Outline uri |> List.map conv)
 
+    /// The PRELUDE opened as a disk file must be served as the builtin it
+    /// already is — treated as an ordinary project file it loads TWICE,
+    /// and the second copy has bodiless primitive instances and a
+    /// duplicate of every instance ("Ordered<int> and Ordered<int>").
+    member private _.MapPath (p : string) : string =
+        if p.EndsWith "/stdlib/prelude.fpp" || p.EndsWith "\\stdlib\\prelude.fpp" then
+            Fpp.Builtin.path
+        else p
+
     /// Handle one incoming message; returns the messages to send back.
     member this.Handle (msg : JsonNode) : JsonNode list =
         let method = match fld msg "method" with null -> "" | m -> m.GetValue<string>()
@@ -116,29 +125,41 @@ type Server(ws : Workspace) =
                     "documentSymbolProvider", jbool true
                     "definitionProvider", jbool true
                     "hoverProvider", jbool true
+                    "renameProvider", jobj [ "prepareProvider", jbool true ]
                     "completionProvider", jobj [ "triggerCharacters", jarr [ jstr "." ] ] ]
                 "serverInfo", jobj [ "name", jstr "fpp-lsp"; "version", jstr "0.1" ] ])
         | "initialized" -> []
         | "textDocument/didOpen" ->
             let doc = fld ps "textDocument"
-            let path = Uri.toPath ((fld doc "uri").GetValue<string>())
+            let rawPath = Uri.toPath ((fld doc "uri").GetValue<string>())
+            if this.MapPath rawPath = Fpp.Builtin.path then
+                // the prelude: already loaded as the builtin — read-only
+                // view, clean by construction
+                [ jobj [ "jsonrpc", jstr "2.0"
+                         "method", jstr "textDocument/publishDiagnostics"
+                         "params", jobj [ "uri", jstr (Uri.ofPath rawPath); "diagnostics", jarr [] ] ] ]
+            else
+            let path = rawPath
             // the project first, so the file lands in its declared position
             // in the compile order rather than being appended
             this.EnsureProject path
             ws.SetFileText path ((fld doc "text").GetValue<string>())
             [ this.PublishDiagnostics path ]
         | "textDocument/didChange" ->
-            let path = Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>())
+            let rawPath = Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>())
+            if this.MapPath rawPath = Fpp.Builtin.path then []
+            else
+            let path = rawPath
             let changes = (fld ps "contentChanges").AsArray()
             if changes.Count > 0 then
                 ws.SetFileText path ((fld changes.[changes.Count - 1] "text").GetValue<string>())
             [ this.PublishDiagnostics path ]
         | "textDocument/didClose" -> []
         | "textDocument/documentSymbol" ->
-            let path = Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>())
+            let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
             respond (this.Symbols path)
         | "textDocument/definition" ->
-            let path = Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>())
+            let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
             let line = (fld (fld ps "position") "line").GetValue<int>()
             let ch = (fld (fld ps "position") "character").GetValue<int>()
             let starts = Lines.starts (ws.FileText path)
@@ -165,7 +186,7 @@ type Server(ws : Workspace) =
                 respond (jobj [ "uri", jstr (Uri.ofPath target); "range", range sl sc el ec ])
             | None -> respond null
         | "textDocument/hover" ->
-            let path = Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>())
+            let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
             let line = (fld (fld ps "position") "line").GetValue<int>()
             let ch = (fld (fld ps "position") "character").GetValue<int>()
             let starts = Lines.starts (ws.FileText path)
@@ -178,7 +199,7 @@ type Server(ws : Workspace) =
                 respond (jobj [ "contents", jobj [ "kind", jstr "markdown"; "value", jstr md ] ])
             | None -> respond null
         | "textDocument/completion" ->
-            let path = Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>())
+            let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
             this.EnsureProject path
             // after a DOT, offer the receiver's OWN members — the flat
             // export list cannot know the receiver, and `v.` deserves
@@ -213,6 +234,55 @@ type Server(ws : Workspace) =
                            "detail", jstr (if ty = "" then full else ty)
                            "documentation", jstr full ])
             respond (jarr items)
+        | "textDocument/prepareRename" ->
+            let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
+            let line = (fld (fld ps "position") "line").GetValue<int>()
+            let ch = (fld (fld ps "position") "character").GetValue<int>()
+            let text = ws.FileText path
+            let starts = Lines.starts text
+            let offset = (if line < starts.Length then starts.[line] else 0) + ch
+            // answering here is a PROMISE the rename will find every
+            // occurrence, so it runs the same search rename does
+            let occ =
+                ws.RenameAt path offset
+                |> List.tryFind (fun (f, o, l) -> f = path && offset >= o && offset < o + l)
+            (match occ with
+             | Some (_, o, l) ->
+                 let sl, sc = Lines.toLineCol starts o
+                 let el, ec = Lines.toLineCol starts (o + l)
+                 respond (jobj [ "range", range sl sc el ec
+                                 "placeholder", jstr (text.Substring (o, l)) ])
+             | None -> respond null)
+        | "textDocument/rename" ->
+            let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
+            let line = (fld (fld ps "position") "line").GetValue<int>()
+            let ch = (fld (fld ps "position") "character").GetValue<int>()
+            let starts = Lines.starts (ws.FileText path)
+            let offset = (if line < starts.Length then starts.[line] else 0) + ch
+            let newName = (fld ps "newName").GetValue<string>()
+            let tick = "'".[0]
+            let goodChar (c : char) =
+                (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c = '_' || c = tick
+            let mutable validIdent =
+                newName.Length > 0
+                && not (newName.[0] >= '0' && newName.[0] <= '9')
+            for i in 0 .. newName.Length - 1 do
+                if not (goodChar newName.[i]) then validIdent <- false
+            let occs = if validIdent then ws.RenameAt path offset else []
+            if List.isEmpty occs then respond null
+            else
+                let byFile = occs |> List.groupBy (fun (f, _, _) -> f)
+                let changes = JsonObject()
+                for f, os in byFile do
+                    let fStarts = Lines.starts (ws.FileText f)
+                    let edits =
+                        os |> List.map (fun (_, o, l) ->
+                            let sl, sc = Lines.toLineCol fStarts o
+                            let el, ec = Lines.toLineCol fStarts (o + l)
+                            jobj [ "range", range sl sc el ec; "newText", jstr newName ])
+                    changes.[Uri.ofPath f] <- jarr edits
+                respond (jobj [ "changes", changes ])
         | "shutdown" -> respond null
         | "exit" ->
             exitRequested <- true

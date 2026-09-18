@@ -425,10 +425,8 @@ let private selectCore (t : Tables) (eager : bool) (cls : string) (args : Type l
     // the whole program's. A GROUND match may commit: the orphan rule plus
     // declare-before-use means every instance that could match a ground
     // type is already visible when it is solved.
-    let openMatch (sub : Dict<int, Type>) =
-        dictPairs sub |> List.exists (fun (_, ty) -> not (List.isEmpty (freeVars ty)))
     let settle (i : InstanceDef) (sub : Dict<int, Type>) =
-        if overtakable i || (not eager && openMatch sub) then Deferred else Solved (i, sub)
+        if overtakable i then Deferred else Solved (i, sub)
     match exact with
     | [ (i, sub) ] -> settle i sub
     // OVERLAPPING instances: the most specific one wins, and it has to be
@@ -463,7 +461,12 @@ let private selectCore (t : Tables) (eager : bool) (cls : string) (args : Type l
 /// One line per selection for the pick checker: a term grammar the checker
 /// parses back — `name`, `name(a,b)`, `?7` for a variable, `tup(..)`,
 /// `fn(a,b)`, `app(h,a)`.
-let rec private dumpTy (t : Type) : string =
+/// Identity-precise rendering: variables print by ID. `typeString` names
+/// two DIFFERENT variables identically ('a here and 'a there), which is
+/// right for a human and wrong for a KEY — a solver dedup keyed on it
+/// collapsed one declaration's leftover wanted with the next
+/// declaration's live one, and the live one starved unsolved.
+let rec dumpTy (t : Type) : string =
     match prune t with
     | TCon (n, []) -> n
     | TCon (n, args) -> n + "(" + String.concat "," (List.map dumpTy args) + ")"
@@ -494,6 +497,17 @@ let select (t : Tables) (eager : bool) (cls : string) (args : Type list) (assoc 
              + String.concat "|" (cands |> List.map (fun i ->
                  String.concat ";" (List.map dumpTy i.Head))))
     result
+
+/// An OPEN match bound an instance variable to a type still containing
+/// a variable: the caller has not finished asking. The TYPE-level
+/// consequences of a unique such match commit anyway — its context is
+/// re-posed and its associated types improve, which is what lets
+/// `Mul<'a, float>` pin 'a when only one scalar instance fits — but
+/// CODE must not bind to it: which body runs is the stamp's decision,
+/// where the argument is concrete and the whole program's instances are
+/// on the table. Consumers split on this predicate.
+let openSub (sub : Dict<int, Type>) : bool =
+    dictPairs sub |> List.exists (fun (_, ty) -> not (List.isEmpty (freeVars ty)))
 
 /// Substitute an instance's own variables into one of its types.
 let substInst (sub : Dict<int, Type>) (t : Type) : Type =

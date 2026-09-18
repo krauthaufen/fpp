@@ -215,11 +215,88 @@ let editorRobustnessTests =
         }
         test "hover answers on a class-applied member" {
             let ws = Fpp.Workspace()
-            let src = "module M\nlet z = Num<float>.Zero\n"
+            let src = "module M\nlet z = Zero<float>.Zero\n"
             ws.SetFileText "t.fpp" src
             match ws.HoverAt "t.fpp" (src.IndexOf ".Zero" + 2) with
-            | Some h -> Expect.stringContains h "Num.Zero" "names the class member"
+            | Some h -> Expect.stringContains h "Zero.Zero" "names the class member"
             | None -> failtest "no hover on the applied member"
+        }
+        test "rename finds the definition and every use, nothing else" {
+            let ws = Fpp.Workspace()
+            let src = "module M\nlet count = 1\nlet counted = count + count\n"
+            ws.SetFileText "t.fpp" src
+            let occs = ws.RenameAt "t.fpp" (src.IndexOf "count = 1")
+            let offs = occs |> List.map (fun (_, o, _) -> o) |> List.sort
+            let expected =
+                [ src.IndexOf "count = 1"
+                  src.IndexOf "count + count"
+                  src.LastIndexOf "count" ] |> List.sort
+            Expect.equal offs expected "the three counts, not `counted`"
+            Expect.isTrue (occs |> List.forall (fun (_, _, l) -> l = 5)) "token-sized ranges"
+        }
+        test "rename from a member USE reaches the declaration and other uses" {
+            let ws = Fpp.Workspace()
+            let src =
+                String.concat "\n" [
+                    "module M"
+                    "type S() ="
+                    "    member x.Halt = 2"
+                    "let a = S().Halt"
+                    "let b = S().Halt"
+                    "" ]
+            ws.SetFileText "t.fpp" src
+            let occs = ws.RenameAt "t.fpp" (src.IndexOf ".Halt" + 1)
+            Expect.equal occs.Length 3 "declaration plus both dot uses"
+        }
+        test "a prelude name refuses to rename" {
+            let ws = Fpp.Workspace()
+            let src = "module M\nlet n = List.sum [ 1; 2 ]\n"
+            ws.SetFileText "t.fpp" src
+            Expect.isEmpty (ws.RenameAt "t.fpp" (src.IndexOf "sum")) "not the user's to rename"
+        }
+        test "rename request answers a WorkspaceEdit over the wire" {
+            let server = Fpp.Lsp.Server.Server(Workspace())
+            server.Handle (JsonNode.Parse """{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///t.fpp","languageId":"fpp","version":1,"text":"let abc = 1\nlet d = abc + 1\n"}}}""") |> ignore
+            let prep = JsonNode.Parse """{"jsonrpc":"2.0","id":7,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file:///t.fpp"},"position":{"line":1,"character":9}}}"""
+            match server.Handle prep with
+            | [ resp ] ->
+                Expect.equal (resp.["result"].["placeholder"].GetValue<string>()) "abc" "placeholder is the token"
+            | _ -> failtest "expected one prepare response"
+            let req = JsonNode.Parse """{"jsonrpc":"2.0","id":8,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///t.fpp"},"position":{"line":1,"character":9},"newName":"xyz"}}"""
+            match server.Handle req with
+            | [ resp ] ->
+                let edits = resp.["result"].["changes"].["file:///t.fpp"].AsArray()
+                Expect.equal edits.Count 2 "definition and use"
+            | _ -> failtest "expected one rename response"
+            // an invalid identifier must not produce an edit at all
+            let bad = JsonNode.Parse """{"jsonrpc":"2.0","id":9,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///t.fpp"},"position":{"line":1,"character":9},"newName":"not valid"}}"""
+            match server.Handle bad with
+            | [ resp ] -> Expect.isTrue (isNull resp.["result"]) "refused"
+            | _ -> failtest "expected one response"
+        }
+        test "a name that exists nowhere errors at check, not in the backend" {
+            // `greet` was deleted from the library but a call remained: the
+            // missing-open path only knows names some module still exports,
+            // so the call sailed through check and trapped as a backend stub
+            let ws = Fpp.Workspace()
+            ws.SetFileText "lib.fpp" "module Lib\nlet whole = 1\n"
+            ws.SetFileText "t.fpp" "module M\nopen Lib\nlet a = print (string (greet 1))\n"
+            let msgs = ws.Diagnostics "t.fpp" |> List.map (fun d -> d.Message)
+            // the wording is "unbound value 'x'", which is what
+            // neg/undefined-ident.fpp pins; this branch reports the case
+            // through the Missing-and-fresh path rather than the
+            // fresh-and-not-Missing one, and the requirement — reported AT
+            // CHECK rather than as a backend stub — is the same either way
+            Expect.exists msgs (fun m -> m.Contains "unbound value 'greet'") "reported at check time"
+            // a name an unopened module DOES export keeps its better message
+            let ws2 = Fpp.Workspace()
+            ws2.SetFileText "lib.fpp" "module Lib\nlet greet (n : int) = n\n"
+            ws2.SetFileText "t.fpp" "module M\nlet a = print (string (greet 1))\n"
+            let msgs2 = ws2.Diagnostics "t.fpp" |> List.map (fun d -> d.Message)
+            Expect.exists msgs2 (fun m -> m.Contains "open") "still suggests the open"
+            // the two unbound-name paths must not BOTH fire on it
+            Expect.equal (msgs2 |> List.filter (fun m -> m.Contains "greet") |> List.length) 1
+                "not double-reported"
         }
         test "the prelude pseudo-file checks like a file" {
             let ws = Fpp.Workspace()

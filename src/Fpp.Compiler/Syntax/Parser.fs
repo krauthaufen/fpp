@@ -932,9 +932,19 @@ let parseSeeded (apSeed : ApDef list) (src : string) : ParseResult =
 
     and parseAppType (ctx : int) : Green =
         let atom = parseAtomType ctx
-        if s.IsOp "<" && s.SameLine then
-            Green.node AppType (atom :: parseAngleArgs ctx)
-        else atom
+        let applied =
+            if s.IsOp "<" && s.SameLine then
+                Green.node AppType (atom :: parseAngleArgs ctx)
+            else atom
+        // an associated-type PROJECTION: `Mul<'a,'b>.Result` is a type —
+        // it desugars in inference to a fresh variable bound by the
+        // constraint `Mul<'a,'b> with Result = 'r`. A plain dotted NAME
+        // (`System.String`) never reaches here: its dots are consumed
+        // inside the atom, so a dot at this point is only ever the
+        // projection.
+        if s.IsOp "." && s.SameLine && (s.Peek 1).Kind = Ident then
+            Green.node AssocType [ applied; s.Bump (); s.Bump () ]
+        else applied
 
     /// `<` typeArgs `>`, tolerant of `when`-constraints and `_` holes; splits
     /// a `>>` run so nested generics close correctly.
@@ -2104,9 +2114,11 @@ let parseSeeded (apSeed : ApDef list) (src : string) : ParseResult =
         if s.IsOp ":" then
             vecAdd acc (s.Bump ())
             vecAdd acc (parseType letCol)
-            // declared constraints: `let solve ... : Vector<'a> when Fractional<'a> = ...`
-            while s.IsKw "when" && (s.SameLine || s.CurCol > letCol) do
-                for w__ in parseWhen false letCol do vecAdd acc w__
+        // declared constraints — after the ascription (`... : Vector<'a>
+        // when Fractional<'a>`) or standing alone (`let lengthSq v when
+        // VecSpace<'v> = ...`), exactly as a member's may
+        while s.IsKw "when" && (s.SameLine || s.CurCol > letCol) do
+            for w__ in parseWhen false letCol do vecAdd acc w__
         if s.IsOp "=" then
             vecAdd acc (s.Bump ())
             if s.AtEof || (not s.SameLine && s.CurCol <= letCol) then s.Diag "expected a binding body"
@@ -2808,7 +2820,12 @@ let parseSeeded (apSeed : ApDef list) (src : string) : ParseResult =
                 sawWith <- true
                 vecAdd acc (s.Bump ())
                 if s.Is Ident then vecAdd acc (s.Bump ())
-            if s.IsOp "=" && (allowEq || sawWith) then
+            // `= 'c` cannot open a body — no expression is a lone type
+            // variable (a char literal is one CharLit token) — so the
+            // equality is safe to take even where allowEq is off. A
+            // non-variable right side (`= float`) stays ambiguous there
+            // and still needs the `with Result =` spelling.
+            if s.IsOp "=" && (allowEq || sawWith || (s.Peek 1).Text = "'") then
                 vecAdd acc (s.Bump ())
                 vecAdd acc (parseType col)
             vecAdd out (Green.node WhenDecl (vecToList acc))

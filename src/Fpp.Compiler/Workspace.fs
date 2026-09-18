@@ -887,6 +887,82 @@ type Workspace() =
             // definition just forbids it from here
             @ ((this.Resolve path).AccessErrors
                |> List.map (fun (off, msg) -> at off msg))
+            // a name that exists NOWHERE — deleted from its module, or
+            // never written — used to slip through to the backend as a
+            // stub: Missing only knows names some unopened module still
+            // exports. Inference tried every later owner (class members,
+            // builtins) before bottoming out at fresh, so what is fresh
+            // and not Missing is simply unbound. Guarded on the prelude:
+            // the dogfooding gate infers sources with NOTHING resolved,
+            // where every name would flood this.
+            @ (if (dictTryFind (this.ProjectCheck ()).Classes.Classes "Num").IsNone then []
+               else
+                   // the FORMS the backend owns: no definition anywhere,
+                   // typed at their application and emitted directly, so
+                   // their head idents legitimately bottom out fresh
+                   let builtinForms =
+                       [ "print"; "printf"; "printfn"; "eprintf"; "eprintfn"; "sprintf"
+                         "failwith"; "failwithf"; "raise"; "reraise"; "ignore"; "exit"
+                         "box"; "unbox"; "assert"; "lock"; "nameof"; "sizeof"; "typeof"
+                         "int"; "int64"; "uint32"; "uint64"; "int16"; "uint16"; "float"
+                         "float32"; "float16"; "string"; "char"; "byte"; "sbyte"
+                         "nativeint"; "fixed"; "stackalloc"; "hash"
+                         "refEq"; "defaultArg"
+                         // the .NET-shaped throw helpers: Lower gives them
+                         // their message SHAPE and WasmLin emits them, so they
+                         // have no definition to resolve to either. MUST stay
+                         // in step with the same-purpose list in Resolve.fs
+                         // ("unbound value") — this cross-check only reports a
+                         // name that BOTH passes bottomed out on, so a name
+                         // listed there and not here fails exactly here, which
+                         // is how the merge found these three.
+                         "invalidArg"; "invalidOp"; "nullArg"
+                         "obj"; "not"; "id"; "fst"; "snd" ]
+                   let missingOffs = (this.Resolve path).Missing |> List.map fst |> Set.ofList
+                   let toks = Green.tokens (GNode r.Root)
+                   let text = this.FileText path
+                   // QUOTED code is data — its binders and uses live when
+                   // the quote is spliced, not here
+                   let quoteAcc = vecNew<int * int> ()
+                   let rec walkQuotes (g : Green) =
+                       match g with
+                       | GNode n when n.NodeKind = QuoteExpr ->
+                           let ts = Green.tokens g
+                           (match ts with
+                            | first :: _ ->
+                                let last = List.last ts
+                                vecAdd quoteAcc (first.Offset, last.Offset + strLen last.Text)
+                            | [] -> ())
+                       | GNode n -> for c in n.Children do walkQuotes c
+                       | _ -> ()
+                   walkQuotes (GNode r.Root)
+                   let quoteSpans = vecToList quoteAcc
+                   let quoted (off : int) =
+                       quoteSpans |> List.exists (fun (s, e) -> off >= s && off < e)
+                   // only a BARE lowercase use: the head of a dotted path
+                   // (`System.Object.…`, `Module.f`) is qualification with
+                   // its own better-aimed channels, and an unresolved
+                   // UPPERCASE name is a host-seam type or constructor
+                   // (`JsonObject()` in the LSP), which the .NET build owns
+                   let bare (tk : Syntax.Token) =
+                       let after = tk.Offset + strLen tk.Text
+                       // an ident right before `=` is a NAMED-ARGUMENT
+                       // label (`Get(recursive = true)`), which binds to a
+                       // parameter at lowering, not to a value here
+                       let mutable i = after
+                       while i < strLen text && (text.[i] = ' ' || text.[i] = '\t') do i <- i + 1
+                       (after >= strLen text || text.[after] <> '.')
+                       && (i >= strLen text || text.[i] <> '=')
+                       && tk.Text.Length > 0 && tk.Text.[0] >= 'a' && tk.Text.[0] <= 'z'
+                   t.FreshIdents
+                   |> List.filter (fun off -> not (Set.contains off missingOffs) && not (quoted off))
+                   |> List.choose (fun off ->
+                       toks
+                       |> List.tryFind (fun tk ->
+                           tk.Offset = off && tk.Kind = Syntax.Ident
+                           && not (List.contains tk.Text builtinForms)
+                           && bare tk)
+                       |> Option.map (fun tk -> at off ("unbound name " + tk.Text))))
             // by (Line, Col), spelled out: `Ordered` has no instance at a
             // TUPLE type, so a tuple key cannot drive `sortBy` (see PLAN.md)
             |> List.sortWith (fun a b ->
@@ -1748,6 +1824,61 @@ type Workspace() =
                          | _ -> "")
                     | None -> ""
             vecToList out |> List.sortBy fst
+
+    /// Every occurrence of the symbol at `offset`, project-wide: the
+    /// definition's own name token plus each use that resolves to it,
+    /// as (file, offset, length). Empty when the offset names nothing
+    /// renameable — a prelude definition is not the user's to rename,
+    /// and renaming what cannot be fully found would silently break code.
+    member this.RenameAt (path : string) (offset : int) : (string * int * int) list =
+        let r = this.ProjectCheck ()
+        // a member USE (`v.Dot`) never appears in Resolutions — inference
+        // binds it through the receiver's type. Map the token to its member
+        // definition the same way the compiler does: site -> owner -> member.
+        let memberDefAt () : Analysis.Resolve.Definition option =
+            match dictTryFind r.Files path with
+            | Some (_, inf) ->
+                let tok =
+                    Green.tokens (GNode (this.ParseFile path).Root)
+                    |> List.tryFind (fun t ->
+                        t.Kind = Syntax.Ident && offset >= t.Offset && offset < t.Offset + strLen t.Text)
+                (match tok with
+                 | Some t ->
+                     inf.MemberSites
+                     |> List.tryFind (fun (off, _) -> off = t.Offset)
+                     |> Option.bind (fun (_, tn) -> dictTryFind r.Members (tn + "." + t.Text))
+                 | None -> None)
+            | None -> None
+        let def =
+            match this.DefinitionAt path offset with
+            | Some d -> Some d
+            | None -> memberDefAt ()
+        match def with
+        | Some d when d.Path <> Builtin.path ->
+            let seen = dictNew<string, bool> ()
+            let out = vecNew<string * int * int> ()
+            let add (file : string) (off : int) (len : int) =
+                let key = file + ":" + string off
+                if (dictTryFind seen key).IsNone then
+                    dictSet seen key true
+                    vecAdd out (file, off, len)
+            add d.Path d.Offset d.Length
+            // the spellings this definition answers to as a member
+            // ("Type.Member"), so dot-bound uses are found too
+            let memberKeys =
+                dictPairs r.Members
+                |> List.filter (fun (_, md) -> md.Path = d.Path && md.Offset = d.Offset)
+                |> List.map fst
+            for file, (b, inf) in dictPairs r.Files do
+                for u in b.Resolutions do
+                    if u.Def.Path = d.Path && u.Def.Offset = d.Offset then
+                        add file u.UseOffset u.UseLength
+                if not (List.isEmpty memberKeys) then
+                    for off, tn in inf.MemberSites do
+                        if List.contains (tn + "." + d.Name) memberKeys then
+                            add file off (strLen d.Name)
+            vecToList out |> List.sortBy (fun (f, o, _) -> (f, o))
+        | _ -> []
 
     member this.HoverAt (path : string) (offset : int) : string option =
         match this.DefinitionAt path offset with

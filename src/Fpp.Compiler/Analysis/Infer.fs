@@ -695,6 +695,14 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         && System.Object.ReferenceEquals (e.WGivens, givens)
         && System.Object.ReferenceEquals (e.WSeat, seatOf e.WOff)
         && e.WVars |> List.forall (fun v -> v.Link.IsNone)
+    /// projection constraints minted by `C<args>.Assoc` in TYPE position —
+    /// an instance declaration drains the ones minted while its assoc
+    /// types were read into its OWN context, so every use re-poses them
+    let projCons = vecNew<Constraint> ()
+    /// every class NAME a written `when` clause used, validated once the
+    /// file's own classes are all declared: an unknown one used to pass
+    /// silently and surface as `no instance` at every distant use
+    let writtenConNames = vecNew<int * string> ()
 
     let addWanted (offset : int) (c : Constraint) : unit =
         if inMemberBody then dictSet eagerSeats offset true
@@ -1814,7 +1822,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
 
     let isTypeKind (k : NodeKind) =
         k = NamedType || k = VarType || k = AnonType || k = TupleType || k = StructTupleType
-        || k = FunType || k = AppType || k = PostfixType || k = ParenType
+        || k = FunType || k = AppType || k = AssocType || k = PostfixType || k = ParenType
 
     let isExprish (k : NodeKind) = not (isPatKind k) && not (isTypeKind k) && k <> TyParams
 
@@ -1951,6 +1959,52 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
              | Some t -> namedVar t.Text
              | None -> st.Fresh ())
         | AnonType -> st.Fresh ()
+        | AssocType ->
+            // `Mul<'a,'b>.Result` — the projection is not a type FUNCTION
+            // (unification stays first-order): it is a fresh variable
+            // bound by the constraint `Mul<'a,'b> with Result = 'r` at
+            // this spot. Concrete arguments solve on the spot; generic
+            // ones ride the enclosing declaration like any inferred
+            // context.
+            (match nodesOf n, tokensOf n |> List.tryLast with
+             | inner :: _, Some assocTok when assocTok.Kind = Ident ->
+                 let clsName =
+                     match nodesOf inner with
+                     | h :: _ ->
+                         (match tokensOf h |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                          | Some t -> t.Text
+                          | None -> "?")
+                     | [] ->
+                         (match tokensOf inner |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                          | Some t -> t.Text
+                          | None -> "?")
+                 let args =
+                     nodesOf inner |> List.tail
+                     |> List.filter (fun m -> isTypeKind m.NodeKind)
+                     |> List.map (typeFromNode vars)
+                 (match dictTryFind classes.Classes clsName with
+                  | Some cd when List.contains assocTok.Text cd.Assoc ->
+                      if cd.Params.Length <> args.Length then
+                          vecAdd diags
+                              (assocTok.Offset,
+                               "class " + clsName + " takes " + string cd.Params.Length
+                               + " type arguments, not " + string args.Length)
+                      let r = st.Fresh ()
+                      let con = { Class = clsName; Args = args; Assoc = [ assocTok.Text, r ] }
+                      addWanted assocTok.Offset con
+                      vecAdd projCons con
+                      r
+                  | Some cd ->
+                      vecAdd diags
+                          (assocTok.Offset,
+                           "class " + cd.Name + " has no associated type " + assocTok.Text)
+                      st.Fresh ()
+                  | None ->
+                      vecAdd diags
+                          (assocTok.Offset,
+                           clsName + " is not a class, so it has no associated type to project")
+                      st.Fresh ())
+             | _ -> st.Fresh ())
         | NamedType ->
             let nameTok =
                 tokensOf n |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
@@ -2523,15 +2577,24 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         // an instance context that re-demands its own class would grow the
         // queue forever INSIDE this pass — dedupe repeats, bound the work
         let seenKey = dictNew<string, bool> ()
-        let keyOf (c : Constraint) =
-            c.Class + "|" + String.concat "," (List.map typeString c.Args)
+        // the key must separate what is genuinely distinct: variables by ID
+        // (typeString prints two different 'a alike, and a key collision
+        // STARVES the later wanted — it re-deduped against a leftover every
+        // pass and its discharge never ran), and the SITE, so two call sites
+        // sharing a constraint each get their assoc pinned. What remains
+        // deduped is one site re-demanding the same constraint in one pass.
+        let keyOf (offset : int) (c : Constraint) =
+            string offset + "|" + c.Class + "|" + String.concat "," (List.map Classes.dumpTy c.Args)
         let budget = vecLen queue * 4 + 256
         while i < vecLen queue && i < budget do
             let entry = vecGet queue i
             let offset = entry.WOff
             let c = entry.WCon
             i <- i + 1
-            let k = keyOf c
+            // main's SITE-keyed dedup, this branch's WEntry pool: the key
+            // gained the offset so two call sites sharing a constraint each
+            // get their assoc pinned, and the pool carries the entry whole
+            let k = keyOf offset c
             if (dictTryFind seenKey k).IsSome then vecAdd survivors entry
             else
             dictSet seenKey k true
@@ -2818,6 +2881,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         // `eager` for a member-body use (nothing to ride); a let-body OPEN
         // use answers None here and takes the caller's stamping fallback
         match Classes.select classes eager c.Class c.Args c.Assoc with
+        | Classes.Solved (_, sub) when not eager && Classes.openSub sub ->
+            // the TYPES committed in the solver; the CODE waits for the
+            // stamp — binding here froze a later file's better instance out
+            None
         | Classes.Solved (inst, sub) ->
             let nameTy (t : Type) : string =
                 match prune t with
@@ -3135,6 +3202,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         | None ->
         classHead vars n
         |> Option.map (fun (cls, args) ->
+            // remember the written name for end-of-file validation —
+            // except subtype bounds (`when 'B :> IFace`), whose "head"
+            // is not a class use
+            (if not (tokensOf n |> List.exists (fun tk -> tk.Kind = Operator && tk.Text = ":>")) then
+                match tokensOf n |> List.tryHead with
+                | Some t -> vecAdd writtenConNames (t.Offset, cls)
+                | None -> ())
             let assocName =
                     match tokensOf n |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
                     | Some t when tokensOf n |> List.exists (fun t2 -> t2.Kind = Keyword && t2.Text = "with") -> Some t.Text
@@ -6405,9 +6479,14 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                             vecAdd instRaw (mtk.Offset, fresh)
                                             Some ty
                                         | None ->
+                                            let hint =
+                                                match dictTryFind classes.MemberOwner mtk.Text with
+                                                | Some owner ->
+                                                    " — " + mtk.Text + " is a member of class " + owner
+                                                | None -> ""
                                             vecAdd diags
                                                 (mtk.Offset,
-                                                 "class " + cd.Name + " has no member " + mtk.Text)
+                                                 "class " + cd.Name + " has no member " + mtk.Text + hint)
                                             Some (st.Fresh ()))
                                    | None -> None)
                               | None -> None)
@@ -8914,7 +8993,16 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                             | None -> ()
                                 Some ty
                             | None ->
-                                vecAdd diags (t.Offset, "class " + name + " has no member " + t.Text)
+                                // after the Zero/One/Num split this is an easy
+                                // slip: `instance Num` with the operators in
+                                // it. Name the class that owns the member.
+                                let hint =
+                                    match dictTryFind classes.MemberOwner t.Text with
+                                    | Some owner ->
+                                        " — " + t.Text + " is a member of class " + owner
+                                        + "; declare `instance " + owner + "<...>`"
+                                    | None -> ""
+                                vecAdd diags (t.Offset, "class " + name + " has no member " + t.Text + hint)
                                 None
                         inferInstanceMember expected t m
                 // Solve WHILE the context is still given. A member body's
@@ -9123,15 +9211,24 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         | Some (name, args) ->
             let ps = args |> List.collect freeVars |> List.distinctBy (fun v -> v.Id)
             let members = nodesOf n |> List.filter (fun m -> m.NodeKind = MemberDecl)
+            let projMark = vecLen projCons
             let assoc =
                 members |> List.filter isAssocDecl
                 |> List.choose (fun m ->
                     match memberNameOf m, nodesOf m |> List.tryFind (fun x -> isTypeKind x.NodeKind) with
                     | Some t, Some tn -> Some (t.Text, typeFromNode vars tn)
                     | _ -> None)
+            // a projection in an assoc definition (`type Result =
+            // V3<Mul<'a,'b>.Result>`) is a REQUIREMENT of the instance:
+            // carried in its context, every use re-poses it substituted,
+            // and the per-use freshening keys the assoc and the context
+            // through one substitution so the result variable coheres
+            let projected =
+                [ for i in projMark .. vecLen projCons - 1 -> vecGet projCons i ]
             let context =
-                nodesOf n |> List.filter (fun m -> m.NodeKind = WhenDecl)
-                |> List.choose (constraintOf vars)
+                (nodesOf n |> List.filter (fun m -> m.NodeKind = WhenDecl)
+                 |> List.choose (constraintOf vars))
+                @ projected
             // the instance's variables are DECLARATION-level, exactly like a
             // top-level binding's: shared project-wide through the stored
             // head, context and associated types. Left at inner level, one
@@ -9493,6 +9590,23 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     // never written (the class is sealed); a generic struct derives with
     // Unmanaged contexts on its parameters, and a nested struct field
     // gates through its OWN derived instance at solve time
+    // written constraints must name DECLARED classes — checked here, once
+    // the file's own classes are all registered. `when Zero<'a>` with no
+    // class Zero passed silently and every use said `no instance
+    // Zero<float>`, far from the sin; and Zero IS known — as a MEMBER of
+    // Num — which is worth saying.
+    if (dictTryFind classes.Classes "Num").IsSome then
+        for coff, cname in vecToList writtenConNames do
+            if (dictTryFind classes.Classes cname).IsNone then
+                match dictTryFind classes.MemberOwner cname with
+                | Some owner ->
+                    vecAdd diags
+                        (coff,
+                         cname + " is a member of class " + owner + ", not a class — `when "
+                         + owner + "<...>` is the constraint that provides it")
+                | None ->
+                    vecAdd diags (coff, "unknown class " + cname + " in constraint")
+
     // superclass requirements of this file's instances: a fully concrete
     // one must have an instance NOW (everything that could provide it is
     // declared by the end of this file — the same reasoning as the orphan
@@ -9642,20 +9756,39 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             (match Classes.select classes true c.Class (c.Args |> List.map (fun _ -> tInt)) [] with
              | Classes.Solved _ ->
                  // a defaulting unification can FAIL (the arg is a tuple,
-                 // int is not): report once and drop the constraint, or
-                 // tryFind selects the very same one forever
+                 // int is not — or a matrix whose element type nothing
+                 // determined): report once and drop the constraint, or
+                 // tryFind selects the very same one forever. The raw
+                 // unifier message ("M33<'a> vs int") reads as a compiler
+                 // bug; the actual situation is an UNDETERMINED type, and
+                 // the fix is the user's — say so.
                  let mutable failed = false
                  for a in c.Args do
                      match unify a tInt with
-                     | Some err ->
-                         failed <- true
-                         vecAdd diags (offset, err)
+                     | Some _ -> failed <- true
                      | None -> ()
                  if failed then
+                     vecAdd diags
+                         (offset,
+                          "the type here cannot be determined: " + c.Class + "<"
+                          + String.concat ", " (List.map typeString c.Args)
+                          + "> is still open once everything else is solved, and no"
+                          + " default applies — annotate an operand to pin it")
                      wanted <- wanted |> List.filter (fun e -> not (System.Object.ReferenceEquals (e.WCon, c)))
                  defaulting <- true
                  solveWanted ()
-             | _ -> wanted <- wanted |> List.filter (fun e -> not (System.Object.ReferenceEquals (e.WCon, c))))
+             | _ ->
+                 // no int-shaped instance either: the constraint cannot
+                 // resolve and cannot default. Dropping it SILENTLY left
+                 // a binding hovering as a bare 'a with no error anywhere.
+                 (if (dictTryFind classes.Classes c.Class).IsSome then
+                     vecAdd diags
+                         (offset,
+                          "the type here cannot be determined: " + c.Class + "<"
+                          + String.concat ", " (List.map typeString c.Args)
+                          + "> is still open once everything else is solved —"
+                          + " annotate an operand to pin it"))
+                 wanted <- wanted |> List.filter (fun e -> not (System.Object.ReferenceEquals (e.WCon, c))))
         | None -> ()
 
     // a class-member use binds to an instance member only once solving has

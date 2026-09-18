@@ -50,9 +50,11 @@ let private v2d =
       "instance Mul<V2d, V2d>"
       "    type Result = V2d"
       "    static (*) a b = { X = a.X * b.X; Y = a.Y * b.Y }"
-      "instance Num<V2d>"
+      "instance Zero<V2d>"
       "    static Zero = { X = 0.0; Y = 0.0 }"
-      "    static One = { X = 1.0; Y = 1.0 }" ]
+      "instance One<V2d>"
+      "    static One = { X = 1.0; Y = 1.0 }"
+      "instance Num<V2d>" ]
 
 [<Tests>]
 let primitiveInstanceTests =
@@ -371,7 +373,7 @@ let qualificationTests =
     testList "classes: qualified members" [
         test "a member can always be named through its class" {
             let out =
-                run [ "let a = print (Num.Zero + Num.One)"
+                run [ "let a = print (Zero.Zero + One.One)"
                       "let b = print (Add.(+) 3 4)"
                       "let c = print (Mul.(*) 2.5 4.0)" ]
             // the qualification says which CLASS; the instance is still
@@ -381,13 +383,13 @@ let qualificationTests =
         test "qualification survives at a user instance" {
             let out =
                 run (v2d @
-                     [ "let z : V2d = Num.One"
+                     [ "let z : V2d = One.One"
                        "let a = print (Add.(+) z z).X" ])
             Expect.equal out "2\n" "the operator member is the instance's body"
         }
         test "a qualified member still picks the instance by type" {
-            let out = run (v2d @ [ "let z : V2d = Num.Zero"; "let a = print z.Y" ])
-            Expect.equal out "0\n" "Num.Zero at V2d is the user instance's Zero"
+            let out = run (v2d @ [ "let z : V2d = Zero.Zero"; "let a = print z.Y" ])
+            Expect.equal out "0\n" "Zero.Zero at V2d is the user instance's Zero"
         }
     ]
 
@@ -2062,11 +2064,302 @@ let resolutionRuleTests =
         }
     ]
 
+// Typical typeclass programs, the shapes a user actually writes — each
+// verified by running before its output was frozen here.
+[<Tests>]
+let typeclassPracticeTests =
+    testList "typeclasses in practice" [
+        test "a member-level `when C = 'c and D` keeps its body" {
+            // `when Mul<'a,'b> = 'c and Add<'c,'c> = <body>`: the first `=`
+            // binds the associated type — it cannot open the body, since no
+            // expression is a lone type variable. It used to be read as the
+            // body's `=`, which type-checked by accident (the body became
+            // `'c`) and trapped in the backend as an unported unknown.
+            let out =
+                run [ "type V2<'a>(x : 'a, y : 'a) ="
+                      "    member this.X = x"
+                      "    member this.Y = y"
+                      "    member v.Dot(o : V2<'b>) when Mul<'a, 'b> = 'c and Add<'c, 'c> ="
+                      "        v.X * o.X + v.Y * o.Y"
+                      "let a = V2(1, 2)"
+                      "let r = print (string (a.Dot (V2(3, 4))))" ]
+            Expect.equal out "11\n" "the dot product, not the mis-parsed remnant"
+        }
+        test "lerp composes vector add, sub and scalar mul" {
+            let out =
+                run [ "[<Struct>]"
+                      "type V3<'a> = { X : 'a; Y : 'a; Z : 'a }"
+                      "instance Add<V3<'a>, V3<'a>> when Num<'a>"
+                      "    type Result = V3<'a>"
+                      "    static (+) a b = { X = a.X + b.X; Y = a.Y + b.Y; Z = a.Z + b.Z }"
+                      "instance Sub<V3<'a>, V3<'a>> when Num<'a>"
+                      "    type Result = V3<'a>"
+                      "    static (-) a b = { X = a.X - b.X; Y = a.Y - b.Y; Z = a.Z - b.Z }"
+                      "instance Mul<V3<'a>, 'a> when Num<'a>"
+                      "    type Result = V3<'a>"
+                      "    static (*) v k = { X = v.X * k; Y = v.Y * k; Z = v.Z * k }"
+                      "let lerp (t : float) (a : V3<float>) (b : V3<float>) = a + (b - a) * t"
+                      "let p = lerp 0.25 { X = 0.0; Y = 0.0; Z = 0.0 } { X = 4.0; Y = 8.0; Z = 12.0 }"
+                      "let r1 = print (string p.Y)"
+                      "let q = { X = 1; Y = 2; Z = 3 } * 10"
+                      "let r2 = print (string (q.X + q.Y + q.Z))" ]
+            Expect.equal out "2\n60\n" "vector-scalar Mul at float and int"
+        }
+        test "generic dot product and squared length over Num" {
+            let out =
+                run [ "[<Struct>]"
+                      "type V3<'a> = { X : 'a; Y : 'a; Z : 'a }"
+                      "let dot (a : V3<'a>) (b : V3<'a>) : 'a when Num<'a> ="
+                      "    a.X * b.X + a.Y * b.Y + a.Z * b.Z"
+                      "let lengthSq (v : V3<'a>) : 'a when Num<'a> = dot v v"
+                      "let r1 = print (string (dot { X = 1.0; Y = 2.0; Z = 3.0 } { X = 4.0; Y = 5.0; Z = 6.0 }))"
+                      "let r2 = print (string (lengthSq { X = 3; Y = 4; Z = 12 }))" ]
+            Expect.equal out "32\n169\n" "one generic body, both element kinds"
+        }
+        test "a matrix pipeline: identity, composition, rotation" {
+            // rot90 twice is -I, so (3,4) lands on (-3,-4); the identity
+            // member stamps at the use exactly as the user's M33 did
+            let out =
+                run [ "[<Struct>]"
+                      "type V2<'a> = { X : 'a; Y : 'a }"
+                      "[<Struct>]"
+                      "type M22<'a> ="
+                      "    { M00 : 'a; M01 : 'a"
+                      "      M10 : 'a; M11 : 'a }"
+                      "    static member Identity when Num<'a> ="
+                      "        { M00 = One; M01 = Zero"
+                      "          M10 = Zero; M11 = One }"
+                      "instance Mul<M22<'a>, M22<'a>> when Num<'a>"
+                      "    type Result = M22<'a>"
+                      "    static (*) a b ="
+                      "        { M00 = a.M00 * b.M00 + a.M01 * b.M10; M01 = a.M00 * b.M01 + a.M01 * b.M11"
+                      "          M10 = a.M10 * b.M00 + a.M11 * b.M10; M11 = a.M10 * b.M01 + a.M11 * b.M11 }"
+                      "instance Mul<M22<'a>, V2<'a>> when Num<'a>"
+                      "    type Result = V2<'a>"
+                      "    static (*) m v ="
+                      "        { X = m.M00 * v.X + m.M01 * v.Y"
+                      "          Y = m.M10 * v.X + m.M11 * v.Y }"
+                      "let rot90 = { M00 = 0.0; M01 = 0.0 - 1.0; M10 = 1.0; M11 = 0.0 }"
+                      "let v = rot90 * rot90 * { X = 3.0; Y = 4.0 }"
+                      "let r1 = print (string v.X + \" \" + string v.Y)"
+                      "let w = M22.Identity * { X = 7.0; Y = 9.0 }"
+                      "let r2 = print (string w.X + \" \" + string w.Y)" ]
+            Expect.equal out "-3 -4\n7 9\n" "two multiplies chain through Result"
+        }
+        test "an associated type projects as a TYPE in annotations" {
+            // `Mul<'a,'b>.Result` in type position desugars to a fresh
+            // variable bound by the constraint at that spot — first-order
+            // unification throughout, concrete arguments solve on sight
+            let out =
+                run [ "let a : Mul<float, float>.Result = 1.5 * 2.0"
+                      "let r1 = print (string a)"
+                      "let b : Add<int, int>.Result = 40 + 2"
+                      "let r2 = print (string b)" ]
+            Expect.equal out "3\n42\n" "ground projections resolve on the spot"
+        }
+        test "a heterogeneous instance names its result through a projection" {
+            // the user's matrix: independent element types, the result
+            // element projected from Mul — note the ANNOTATED matrices:
+            // with 'a and 'b independent, nothing else determines the
+            // matrix's element type
+            let out =
+                run [ "[<Struct>]"
+                      "type V3<'a> = { X : 'a; Y : 'a; Z : 'a }"
+                      "[<Struct>]"
+                      "type M33<'a> ="
+                      "    { M00 : 'a; M01 : 'a; M02 : 'a"
+                      "      M10 : 'a; M11 : 'a; M12 : 'a"
+                      "      M20 : 'a; M21 : 'a; M22 : 'a }"
+                      "    static member Identity when Num<'a> ="
+                      "        { M00 = One; M01 = Zero; M02 = Zero"
+                      "          M10 = Zero; M11 = One; M12 = Zero"
+                      "          M20 = Zero; M21 = Zero; M22 = One }"
+                      "instance Mul<M33<'a>, V3<'b>>"
+                      "    type Result = V3<Mul<'a, 'b>.Result>"
+                      "    static (*) a b ="
+                      "        { X = a.M00 * b.X + a.M01 * b.Y + a.M02 * b.Z"
+                      "          Y = a.M10 * b.X + a.M11 * b.Y + a.M12 * b.Z"
+                      "          Z = a.M20 * b.X + a.M21 * b.Y + a.M22 * b.Z }"
+                      "let m : M33<float> = M33.Identity"
+                      "let r = m * { X = 3.0; Y = 4.0; Z = 7.0 }"
+                      "let p1 = print (string r.Y)"
+                      "let mi : M33<int> = M33.Identity"
+                      "let ri = mi * { X = 3; Y = 4; Z = 7 }"
+                      "let p2 = print (string (ri.X + ri.Z))" ]
+            Expect.equal out "4\n10\n" "the projection carries the element through"
+        }
+        test "a projected result chains into the next operator" {
+            // (m * v) + w: the projection constraint rides the INSTANCE's
+            // context, so every use re-poses it — posed only once at the
+            // declaration, each use got a fresh result variable with no
+            // constraint, and the chain died as "cannot be determined"
+            let out =
+                run [ "[<Struct>]"
+                      "type V3<'a> = { X : 'a; Y : 'a; Z : 'a }"
+                      "[<Struct>]"
+                      "type M33<'a> ="
+                      "    { M00 : 'a; M01 : 'a; M02 : 'a"
+                      "      M10 : 'a; M11 : 'a; M12 : 'a"
+                      "      M20 : 'a; M21 : 'a; M22 : 'a }"
+                      "    static member Identity when Num<'a> ="
+                      "        { M00 = One; M01 = Zero; M02 = Zero"
+                      "          M10 = Zero; M11 = One; M12 = Zero"
+                      "          M20 = Zero; M21 = Zero; M22 = One }"
+                      "instance Add<V3<'a>, V3<'b>> when Add<'a, 'b> = 'c"
+                      "    type Result = V3<'c>"
+                      "    static (+) a b = { X = a.X + b.X; Y = a.Y + b.Y; Z = a.Z + b.Z }"
+                      "instance Mul<M33<'a>, V3<'b>>"
+                      "    type Result = V3<Mul<'a, 'b>.Result>"
+                      "    static (*) a b ="
+                      "        { X = a.M00 * b.X + a.M01 * b.Y + a.M02 * b.Z"
+                      "          Y = a.M10 * b.X + a.M11 * b.Y + a.M12 * b.Z"
+                      "          Z = a.M20 * b.X + a.M21 * b.Y + a.M22 * b.Z }"
+                      "let m : M33<float> = M33.Identity"
+                      "let t = m * { X = 1.0; Y = 2.0; Z = 3.0 } + { X = 3.0; Y = 4.0; Z = 7.0 }"
+                      "let p = print (string t.X + \" \" + string t.Z)" ]
+            Expect.equal out "4 10\n" "identity times v plus w, componentwise"
+        }
+        test "an open match still improves: one fitting scalar instance pins the element" {
+            // M33.Identity * v with independent 'a/'b: the vector fixes 'b
+            // = float, the instance context re-poses Mul<'a, float>, and
+            // exactly ONE scalar instance fits a float second argument —
+            // improvement pins 'a, no annotation anywhere. The open-match
+            // deferral used to withhold the context and call it ambiguous;
+            // now types commit while the CODE still waits for the stamp
+            let out =
+                run [ "[<Struct>]"
+                      "type V3<'a> = { X : 'a; Y : 'a; Z : 'a }"
+                      "[<Struct>]"
+                      "type M33<'a> ="
+                      "    { M00 : 'a; M01 : 'a; M02 : 'a"
+                      "      M10 : 'a; M11 : 'a; M12 : 'a"
+                      "      M20 : 'a; M21 : 'a; M22 : 'a }"
+                      "    static member Identity when Num<'a> ="
+                      "        { M00 = One; M01 = Zero; M02 = Zero"
+                      "          M10 = Zero; M11 = One; M12 = Zero"
+                      "          M20 = Zero; M21 = Zero; M22 = One }"
+                      "instance Add<V3<'a>, V3<'b>> when Add<'a, 'b> = 'c"
+                      "    type Result = V3<'c>"
+                      "    static (+) a b = { X = a.X + b.X; Y = a.Y + b.Y; Z = a.Z + b.Z }"
+                      "instance Mul<M33<'a>, V3<'b>>"
+                      "    type Result = V3<Mul<'a, 'b>.Result>"
+                      "    static (*) a b ="
+                      "        { X = a.M00 * b.X + a.M01 * b.Y + a.M02 * b.Z"
+                      "          Y = a.M10 * b.X + a.M11 * b.Y + a.M12 * b.Z"
+                      "          Z = a.M20 * b.X + a.M21 * b.Y + a.M22 * b.Z }"
+                      "let test2 = M33.Identity * { X = 1.0; Y = 2.0; Z = 3.0 } + { X = 3.0; Y = 4.0; Z = 7.0 }"
+                      "let p = print (string test2.X + \" \" + string test2.Y + \" \" + string test2.Z)" ]
+            Expect.equal out "4 6 10\n" "no annotation needed anywhere"
+        }
+        test "an undetermined operand says so instead of mumbling about int" {
+            // TWO scalar instances fit Mul<'a, float> here, so improvement
+            // rightly refuses to guess — and the error says what to do
+            let errs =
+                diagnostics
+                    [ "[<Struct>]"
+                      "type Ratio = { N : int }"
+                      "instance Mul<Ratio, float>"
+                      "    type Result = float"
+                      "    static (*) r x = x"
+                      "[<Struct>]"
+                      "type V3<'a> = { X : 'a; Y : 'a; Z : 'a }"
+                      "[<Struct>]"
+                      "type M33<'a> = { M00 : 'a }"
+                      "    static member Identity when Num<'a> = { M00 = One }"
+                      "instance Mul<M33<'a>, V3<'b>>"
+                      "    type Result = V3<Mul<'a, 'b>.Result>"
+                      "    static (*) a b = { X = a.M00 * b.X; Y = a.M00 * b.Y; Z = a.M00 * b.Z }"
+                      "let t = M33.Identity * { X = 1.0; Y = 2.0; Z = 3.0 }" ]
+            Expect.exists errs (fun e ->
+                e.Contains "cannot be determined" && e.Contains "annotate")
+                "two candidates, no guess — the remedy is named"
+        }
+        test "a projection on a missing associated type says so" {
+            let errs =
+                diagnostics [ "let x : Mul<int, int>.Bogus = 1" ]
+            Expect.exists errs (fun e -> e.Contains "class Mul has no associated type Bogus")
+                "reported at the annotation, naming the class"
+        }
+        test "an associated-type class of one's own dispatches by dimension" {
+            // ascription-free `let ... when VecSpace<'v> =` parses since the
+            // let-when hoist — the member form's twin
+            let out =
+                run [ "[<Struct>]"
+                      "type V2<'a> = { X : 'a; Y : 'a }"
+                      "[<Struct>]"
+                      "type V3<'a> = { X : 'a; Y : 'a; Z : 'a }"
+                      "class VecSpace<'v>"
+                      "    type Scalar"
+                      "    static dot : 'v -> 'v -> Scalar"
+                      "instance VecSpace<V2<float>>"
+                      "    type Scalar = float"
+                      "    static dot a b = a.X * b.X + a.Y * b.Y"
+                      "instance VecSpace<V3<float>>"
+                      "    type Scalar = float"
+                      "    static dot a b = a.X * b.X + a.Y * b.Y + a.Z * b.Z"
+                      "let lengthSq (v : 'v) when VecSpace<'v> = VecSpace.dot v v"
+                      "let r1 = print (string (lengthSq { X = 3.0; Y = 4.0 }))"
+                      "let r2 = print (string (lengthSq { X = 1.0; Y = 2.0; Z = 2.0 }))" ]
+            Expect.equal out "25\n9\n" "Scalar rides the instance; the head picks by shape"
+        }
+    ]
+
 // Diagnostics that stop a clean check from handing over a broken binary —
 // each of these compiled silently and misbehaved before its check existed.
 [<Tests>]
 let declarationCheckTests =
     testList "declaration checks" [
+        test "a leftover deferred wanted cannot starve a later instance's check" {
+            // the solver dedup was keyed on typeString, which prints two
+            // DIFFERENT variables alike: V3.Dot's undischargeable Add
+            // wanted collapsed with the Add instance body's live one, the
+            // live one never reached its givens, and the occurs error —
+            // Result declared 'c while the body returns V2<'c> — vanished.
+            // The instance was accepted clean and trapped in the backend.
+            let errs =
+                diagnostics
+                    [ "[<Struct>]"
+                      "type V2<'a>(x : 'a, y : 'a) ="
+                      "    member this.X = x"
+                      "    member this.Y = y"
+                      "[<Struct>]"
+                      "type V3<'a>(x : 'a, y : 'a, z : 'a) ="
+                      "    member this.X = x"
+                      "    member this.Y = y"
+                      "    member this.Z = z"
+                      "    member x.Dot(y : V3<'b>) when Mul<'a, 'b> = 'c and Add<'c, 'c> ="
+                      "        x.X * y.X + x.Y * y.Y + x.Z * y.Z"
+                      "instance Add<V2<'a>, V2<'b>> when Add<'a, 'b> = 'c"
+                      "    type Result = 'c"
+                      "    static (+) x y = V2(x.X + y.X, x.Y + y.Y)" ]
+            Expect.exists errs (fun e -> e.Contains "would contain itself")
+                "the contradictory Result declaration is reported"
+        }
+        test "an operator in the wrong instance names its owner class" {
+            let errs =
+                diagnostics
+                    [ "type P = { V : int }"
+                      "instance Zero<P>"
+                      "    static Zero = { V = 0 }"
+                      "    static One = { V = 1 }" ]
+            Expect.exists errs (fun e ->
+                e.Contains "class Zero has no member One"
+                && e.Contains "One is a member of class One")
+                "the hint points at the owning class"
+        }
+        test "an unused constrained generic member does not break the build" {
+            // M33.Identity written but never used at a ground type: its
+            // template keeps the `$class:` stamp marker forever. That is a
+            // library's normal state, not a trap — the template is
+            // unreachable (every real call goes through a stamped copy)
+            let out =
+                run [ "[<Struct>]"
+                      "type M2<'a> = { A : 'a; B : 'a }"
+                      "    static member Identity : M2<'a> when One<'a> ="
+                      "        { A = One; B = One }"
+                      "let r = print (string 7)" ]
+            Expect.equal out "7\n" "the program runs; the dead template stays dead"
+        }
         test "an instance must honor its class' when-promise" {
             // `class Aa when Bb<'a>` says every Aa is a Bb; an Aa<int>
             // without Bb<int> compiled clean and trapped at the first use
@@ -2128,9 +2421,9 @@ let declarationCheckTests =
             // Num<float>.One and One<float> both mean float's one — the
             // pin is only VISIBLE where int and float differ, so divide
             let out =
-                run [ "let a = print (string (Num<float>.One / 2.0))"
+                run [ "let a = print (string (One<float>.One / 2.0))"
                       "let b = print (string (One<float> / 4.0))"
-                      "let c = print (string (Num<int>.One + 1))" ]
+                      "let c = print (string (One<int>.One + 1))" ]
             Expect.equal out "0.5\n0.25\n2\n" "the written argument decides"
         }
         test "a class-applied member that does not exist says so" {
@@ -2156,6 +2449,38 @@ let declarationCheckTests =
             // class-member name, and known-somewhere names are left to the
             // by-name binder (the arity-split sibling shape in the port
             // legitimately resolves that way)
+        }
+        test "a when-clause naming a class MEMBER points at its class" {
+            // `when compare<'a>` looks plausible and is wrong — compare
+            // is Ordered's member. The clause itself names the class
+            let errs =
+                diagnostics [ "let f (x : 'a) : 'a when compare<'a> = x" ]
+            Expect.exists errs (fun e ->
+                e.Contains "compare is a member of class Ordered" && e.Contains "when Ordered<...>")
+                "the remedy is spelled out at the clause"
+        }
+        test "Zero and One are their own classes; Num requires them" {
+            // the day-one spelling works, Num still entails both, and the
+            // string monoid gets the identity its concat deserves — with
+            // no One in sight
+            let out =
+                run [ "[<Struct>]"
+                      "type M22<'a> = { M00 : 'a; M11 : 'a }"
+                      "    static member Identity when Zero<'a> and One<'a> ="
+                      "        { M00 = One; M11 = One }"
+                      "let m : M22<float> = M22.Identity"
+                      "let r1 = print (string (m.M00 + m.M11))"
+                      "let viaNum (x : 'a) : 'a when Num<'a> = x * One + Zero"
+                      "let r2 = print (string (viaNum 21))"
+                      "let r3 = print (Zero + \"monoid\" + Zero)"
+                      "let r4 = print (List.fold (fun a b -> a + b) Zero [ \"a\"; \"b\"; \"c\" ])" ]
+            Expect.equal out "2\n21\nmonoid\nabc\n" "split classes, entailment, string zero"
+        }
+        test "a when-clause naming nothing known says so at the clause" {
+            let errs =
+                diagnostics [ "let zz (x : 'a) : 'a when Bogus<'a> = x" ]
+            Expect.exists errs (fun e -> e.Contains "unknown class Bogus in constraint")
+                "reported at the declaration, not the use"
         }
         test "an abbreviation applied at the wrong argument count says so" {
             // it used to fall through and invent a type named after the
