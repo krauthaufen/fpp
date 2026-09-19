@@ -28,6 +28,24 @@ type S =
     static member Sphere (radius : float, color : string, ?tessellation : int) = defaultArg tessellation 32
     static member Sphere (radius : float, ?color : int, ?tessellation : int) = defaultArg tessellation 32
 
+// …and when several candidates cover the label AND the argument count, only
+// the POSITIONAL TYPES tell them apart. Taking the first that covered chose
+// the `string` one and `P.Sphere(2.0, tessellation = 8)` was rejected
+// "string vs float".
+type P =
+    static member Sphere (radius : string, ?color : int, ?tessellation : int) = 100 + defaultArg tessellation 32
+    static member Sphere (radius : float, ?color : int, ?tessellation : int) = 200 + defaultArg tessellation 32
+
+// the consumer's shape: a wrapper type, a bare scalar and a record, each with
+// the same trailing optional
+type Box<'a>(v : 'a) =
+    member b.V = v
+type Sphere3d = { C : float; R : float }
+type W =
+    static member Wire (r : Box<float>, ?tess : int) = 1000 + defaultArg tess 1
+    static member Wire (r : float, ?tess : int) = 2000 + defaultArg tess 1
+    static member Wire (s : Sphere3d, ?tess : int) = 3000 + defaultArg tess 1
+
 let mutable tests = 0
 let mutable failures = 0
 let check (name : string) (got : int) (want : int) : unit =
@@ -76,5 +94,13 @@ check "skips an earlier optional" (e.J(2.0, u = 5)) 6
 check "names both optionals" (e.J(2.0, t = 7, u = 5)) 12
 check "names them out of order" (e.J(2.0, u = 5, t = 7)) 12
 check "names only the first" (e.J(2.0, t = 7)) 9
+
+// ---- several candidates fit the label; the positional TYPE decides -------
+check "positional type picks float" (P.Sphere(2.0, tessellation = 8)) 208
+check "positional type picks string" (P.Sphere("r", tessellation = 9)) 109
+check "wrapper argument" (W.Wire(Box<float>(1.0), tess = 5)) 1005
+check "bare scalar argument" (W.Wire(2.0, tess = 6)) 2006
+check "record argument" (W.Wire({ C = 1.0; R = 2.0 }, tess = 7)) 3007
+check "and with the optional omitted" (W.Wire 2.0) 2001
 
 printfn "DONE tests=%d failures=%d" tests failures

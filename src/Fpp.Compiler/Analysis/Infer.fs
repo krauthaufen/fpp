@@ -4832,6 +4832,45 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                     // the label alone chose that one and the
                                     // reorder then refused, leaving the call
                                     // to reach the backend as a stub.
+                                    // …and the POSITIONAL TYPES have to fit
+                                    // too. Two overloads can both declare the
+                                    // label and both take the written count —
+                                    // `Sphere(radius : string, ?color,
+                                    // ?tessellation)` beside `Sphere(radius :
+                                    // float, …)` — and then only the argument
+                                    // types tell them apart. Taking the first
+                                    // that covered chose the string one and
+                                    // `S.Sphere(2.0, tessellation = 8)` was
+                                    // rejected "string vs float".
+                                    //
+                                    // Only a DEFINITE clash rejects: two
+                                    // concrete constructors with different
+                                    // names, neither widening to the other. A
+                                    // variable on either side fits, so a
+                                    // generic parameter or an argument whose
+                                    // type is not settled yet never narrows
+                                    // the set here — this picks the signature
+                                    // whose LABELS to read, it does not
+                                    // replace overload selection.
+                                    let isLabelledElem (a : GreenNode) =
+                                        a.NodeKind = BinaryExpr
+                                        && (match nodesOf a |> List.filter (fun m -> isExprish m.NodeKind), tokensOf a with
+                                            | [ l; _ ], [ op ] -> op.Text = "=" && l.NodeKind = IdentExpr
+                                            | _ -> false)
+                                    let positionalElems = writtenElems |> List.filter (isLabelledElem >> not)
+                                    let paramTys (fi : FieldInfo) =
+                                        match prune fi.FieldType with
+                                        | TFun (d, _) -> (match prune d with TTuple xs -> xs | one -> [ one ])
+                                        | _ -> []
+                                    let compatible (pty : Type) (aty : Type) =
+                                        let unwrap (t : Type) =
+                                            match prune t with
+                                            | TCon ("Option", [ inner ]) -> prune inner
+                                            | other -> other
+                                        match unwrap pty, prune aty with
+                                        | TVar _, _ | _, TVar _ -> true
+                                        | TCon (pn, _), TCon (an, _) -> pn = an || isSupertypeOf pn an
+                                        | _ -> true
                                     let covers (fi : FieldInfo) =
                                         let n = List.length fi.ParamNames
                                         let required = n - fi.Optionals
@@ -4839,17 +4878,26 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                             labels
                                             |> List.choose (fun l -> List.tryFindIndex (fun x -> x = l) fi.ParamNames)
                                             |> Set.ofList
+                                        let ptys = paramTys fi
                                         labels |> List.forall (fun l -> List.contains l fi.ParamNames)
                                         && Set.count labelled = List.length labels
-                                        && (let mutable free = List.length writtenElems - List.length labels
+                                        && (let mutable rest = positionalElems
                                             let mutable ok = true
                                             for i in 0 .. n - 1 do
                                                 let filled =
                                                     if Set.contains i labelled then true
-                                                    elif free > 0 then (free <- free - 1; true)
-                                                    else false
+                                                    else
+                                                        match rest with
+                                                        | a :: tl ->
+                                                            rest <- tl
+                                                            (match List.tryItem i ptys with
+                                                             | Some pty when not (compatible pty (exprType (GNode a))) ->
+                                                                 ok <- false
+                                                             | _ -> ())
+                                                            true
+                                                        | [] -> false
                                                 if not filled && i < required then ok <- false
-                                            ok && free = 0)
+                                            ok && List.isEmpty rest)
                                     let byLabel () =
                                         if List.isEmpty labels then None
                                         else
