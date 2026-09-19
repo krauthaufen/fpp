@@ -19,6 +19,15 @@ type C() =
 type D =
     static member K (x : float, t : int) = t
 
+// OVERLOADS, where the written label is itself the discriminator. Two of
+// these declare `tessellation`, and only the last can take a call that omits
+// `color` — picking by the label alone chose the other and the reorder then
+// refused, leaving the call to reach the backend as a stub.
+type S =
+    static member Sphere (color : string) = 0
+    static member Sphere (radius : float, color : string, ?tessellation : int) = defaultArg tessellation 32
+    static member Sphere (radius : float, ?color : int, ?tessellation : int) = defaultArg tessellation 32
+
 let mutable tests = 0
 let mutable failures = 0
 let check (name : string) (got : int) (want : int) : unit =
@@ -52,5 +61,20 @@ check "call as the receiver twice" (C().H(float (C().H 2.0), t = 4)) 4
 let eq = (1 = 1)
 check "equality is still equality" (if eq then 1 else 0) 1
 check "named beside a comparison" (A.F(2.0, t = (if eq then 5 else 6))) 5
+
+// ---- an overloaded static with optionals --------------------------------
+check "overload, label picks the one that fits" (S.Sphere(2.0, tessellation = 8)) 8
+check "overload, label with a positional too" (S.Sphere(2.0, "red", tessellation = 8)) 8
+check "overload, no label at all" (S.Sphere "red") 0
+check "overload, optionals omitted" (S.Sphere 2.0) 32
+
+// ---- an optional NAMED past one that is skipped -------------------------
+type E() =
+    member e.J (x : float, ?t : int, ?u : int) = defaultArg t 1 + defaultArg u 2
+let e = E()
+check "skips an earlier optional" (e.J(2.0, u = 5)) 6
+check "names both optionals" (e.J(2.0, t = 7, u = 5)) 12
+check "names them out of order" (e.J(2.0, u = 5, t = 7)) 12
+check "names only the first" (e.J(2.0, t = 7)) 9
 
 printfn "DONE tests=%d failures=%d" tests failures

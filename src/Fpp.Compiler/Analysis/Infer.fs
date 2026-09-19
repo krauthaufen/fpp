@@ -4626,7 +4626,42 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      (match memberDemandTok head, args |> List.filter (fun a -> isExprish a.NodeKind) with
                       | Some mt, ([ only ] as argNodes) ->
                           let argTys = argNodes |> List.map (fun a -> exprType (GNode a))
-                          let argTy = match argTys with [ one ] -> one | many -> TTuple many
+                          let argTy0 = match argTys with [ one ] -> one | many -> TTuple many
+                          // A NAMED ARGUMENT HAS NO TYPE YET. `t = 8` reads as
+                          // a COMPARISON until the reorder runs, so typing the
+                          // argument list here puts `bool` in the demand — and
+                          // the demand is what chooses the overload and what
+                          // `optJoinDemand` pads positionally. Both then met
+                          // `bool` where the callee declares `Option<int>`:
+                          // `c.J(2.0, u = 5)` was rejected "Option<int> vs
+                          // bool", and the overloaded `S.Sphere(2.0,
+                          // tessellation = 8)` "string vs float * bool".
+                          //
+                          // Which parameter it fills is not known until the
+                          // callee is chosen, so the honest demand for such a
+                          // position is a VARIABLE — unknown, fits anything.
+                          // The reorder types it properly a moment later, and
+                          // a position that really was a comparison is typed
+                          // bool there just the same.
+                          let elemNodes =
+                              if only.NodeKind = ParenExpr then
+                                  match nodesOf only |> List.filter (fun m -> isExprish m.NodeKind) with
+                                  | [ t ] when t.NodeKind = TupleExpr ->
+                                      nodesOf t |> List.filter (fun x -> isExprish x.NodeKind)
+                                  | xs -> xs
+                              else [ only ]
+                          let looksNamed (a : GreenNode) =
+                              a.NodeKind = BinaryExpr
+                              && (match nodesOf a |> List.filter (fun m -> isExprish m.NodeKind), tokensOf a with
+                                  | [ l; _ ], [ op ] -> op.Text = "=" && l.NodeKind = IdentExpr
+                                  | _ -> false)
+                          let argTy =
+                              match prune argTy0, elemNodes with
+                              | TTuple ys, ns when List.length ys = List.length ns
+                                                   && List.exists looksNamed ns ->
+                                  TTuple (List.map2 (fun y nd -> if looksNamed nd then st.Fresh () else y) ys ns)
+                              | _, [ one ] when looksNamed one -> st.Fresh ()
+                              | _ -> argTy0
                           (match Green.tokens (GNode only) |> List.tryHead with
                            | Some t -> demandArg <- Some (t.Offset, argTy)
                            | None -> ())
@@ -4745,6 +4780,91 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                        | Some fi when fi.TypeName = tn -> Some fi
                                        | _ -> None)
                                   | None -> None)
+                             |> fun bySigOrOwner ->
+                                    // A WRITTEN LABEL PICKS THE OVERLOAD.
+                                    //
+                                    // Without a pinned signature there are no
+                                    // parameter NAMES, so `tessellation = 8`
+                                    // stays a comparison and `tessellation`
+                                    // comes out an unbound value. Worse, the
+                                    // lookup may pin the WRONG candidate —
+                                    // `S.Sphere(2.0, tessellation = 8)` found
+                                    // `Sphere(color : string)`, whose
+                                    // parameters do not include the label, so
+                                    // the reorder never ran at all.
+                                    //
+                                    // A label the call wrote is itself a
+                                    // discriminator: prefer the candidate of
+                                    // this member name that DECLARES every
+                                    // label written. Only used to recognize
+                                    // the labels and order the arguments —
+                                    // the overload is still chosen by the
+                                    // demand — and a call that names nothing
+                                    // keeps whatever the lookup found.
+                                    let writtenElems =
+                                        let rec elems (a : GreenNode) =
+                                            if a.NodeKind = ParenExpr || a.NodeKind = TupleExpr then
+                                                nodesOf a |> List.filter (fun x -> isExprish x.NodeKind)
+                                                |> List.collect elems
+                                            else [ a ]
+                                        args |> List.filter (fun a -> isExprish a.NodeKind)
+                                        |> List.collect elems
+                                    let labels =
+                                        writtenElems
+                                        |> List.choose (fun a ->
+                                            if a.NodeKind <> BinaryExpr then None
+                                            else
+                                                match nodesOf a |> List.filter (fun m -> isExprish m.NodeKind), tokensOf a with
+                                                | [ l; _ ], [ op ] when op.Text = "=" && l.NodeKind = IdentExpr ->
+                                                    (match tokensOf l |> List.filter (fun t -> t.Kind = Ident) with
+                                                     | [ nt ] -> Some nt.Text
+                                                     | _ -> None)
+                                                | _ -> None)
+                                    // COVERING THE LABELS IS NOT ENOUGH: the
+                                    // written arguments must also be able to
+                                    // fill every REQUIRED parameter. Both
+                                    // `Sphere(radius, color : string,
+                                    // ?tessellation)` and `Sphere(radius,
+                                    // ?color, ?tessellation)` declare
+                                    // `tessellation`, and only the second can
+                                    // take `Sphere(2.0, tessellation = 8)` —
+                                    // the first needs a `color`. Picking by
+                                    // the label alone chose that one and the
+                                    // reorder then refused, leaving the call
+                                    // to reach the backend as a stub.
+                                    let covers (fi : FieldInfo) =
+                                        let n = List.length fi.ParamNames
+                                        let required = n - fi.Optionals
+                                        let labelled =
+                                            labels
+                                            |> List.choose (fun l -> List.tryFindIndex (fun x -> x = l) fi.ParamNames)
+                                            |> Set.ofList
+                                        labels |> List.forall (fun l -> List.contains l fi.ParamNames)
+                                        && Set.count labelled = List.length labels
+                                        && (let mutable free = List.length writtenElems - List.length labels
+                                            let mutable ok = true
+                                            for i in 0 .. n - 1 do
+                                                let filled =
+                                                    if Set.contains i labelled then true
+                                                    elif free > 0 then (free <- free - 1; true)
+                                                    else false
+                                                if not filled && i < required then ok <- false
+                                            ok && free = 0)
+                                    let byLabel () =
+                                        if List.isEmpty labels then None
+                                        else
+                                            dictPairs fields
+                                            |> List.tryPick (fun (k, (fi : FieldInfo)) ->
+                                                let mem =
+                                                    let bare = if k.Contains "#" then k.Substring (0, k.IndexOf "#") else k
+                                                    match bare.LastIndexOf '.' with
+                                                    | i when i >= 0 -> bare.Substring (i + 1)
+                                                    | _ -> bare
+                                                if mem = ht.Text && covers fi then Some fi else None)
+                                    match bySigOrOwner with
+                                    | Some fi when List.isEmpty labels || covers fi -> Some fi
+                                    | Some fi -> (match byLabel () with Some g -> Some g | None -> Some fi)
+                                    | None -> byLabel ()
                          | None -> None
                      let omittable =
                          match calleeSig with
