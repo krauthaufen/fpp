@@ -4828,6 +4828,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                             | None -> ())
                      let mutable handled = false
                      (if anyNamed then
+                        (if System.Environment.GetEnvironmentVariable "FPP_NAMEDARG" = "1" then
+                            eprintfn "NAMEDARG-INFER off=%d names=[%s] supplied=%d funTy=%s"
+                                off (String.concat "," names) (List.length suppliedNodes)
+                                (typeString (prune funTy)))
                         match prune funTy with
                         | TFun (pt, rt) ->
                             (match prune pt with
@@ -4900,8 +4904,17 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                          else ok <- false)
                                  if ok then
                                      unifyArg off pt (TTuple (vecToList built))
+                                     // KEYED AT THE ARGUMENTS, not at `off`.
+                                     // `off` is the head's FIRST TOKEN, and in
+                                     // `C().H(x, t = 8)` the inner `C()` is an
+                                     // application whose head starts at that
+                                     // same token — so both nodes found this
+                                     // marker, and the inner one then indexed
+                                     // slot 1 of its own (empty) argument list
+                                     // and CRASHED the compiler. The argument
+                                     // node belongs to exactly one call.
                                      vecAdd fieldOwnersRaw
-                                         (off, "$call:" + String.concat "," (vecToList spec))
+                                         (argOff, "$call:" + String.concat "," (vecToList spec))
                                      funTy <- rt
                                      handled <- true
                              | _ -> ())

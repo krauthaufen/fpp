@@ -1891,6 +1891,16 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          // the call left optional parameters off; inference
                          // counted them, and each one is None
                          let optMarker =
+                             // `$call:` is keyed at the ARGUMENT node (see
+                             // Infer): the node offset is the head's first
+                             // token, which a nested application shares
+                             let argKeyOff =
+                                 match args |> List.filter (fun a -> isExprish a.NodeKind) |> List.tryHead with
+                                 | Some a -> offsetOf a
+                                 | None -> offsetOf n
+                             match dictTryFind fieldOwners argKeyOff with
+                             | Some m when m.StartsWith "$call:" -> Some m
+                             | _ ->
                              match dictTryFind fieldOwners (offsetOf n) with
                              | Some m when m.StartsWith "$call:" || m.StartsWith "$optargs:" -> Some m
                              | _ ->
@@ -1921,6 +1931,12 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                            | xs -> xs)
                                       | xs -> xs)
                                  | [] -> []
+                             (if System.Environment.GetEnvironmentVariable "FPP_NAMEDARG" = "1" then
+                                 eprintfn "NAMEDARG marker=%s written=%d kinds=[%s] nodeKinds=[%s]"
+                                     m (List.length written)
+                                     (written |> List.map (fun x -> string x.NodeKind) |> String.concat ",")
+                                     (nodesOf n |> List.filter (fun x -> isExprish x.NodeKind)
+                                      |> List.map (fun x -> string x.NodeKind) |> String.concat ","))
                              let rhsOf (a : GreenNode) =
                                  match nodesOf a |> List.filter (fun x -> isExprish x.NodeKind) with
                                  | [ _; r ] -> r
