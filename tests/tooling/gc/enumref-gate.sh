@@ -24,7 +24,7 @@ for reactor in fpprt_reactor.wasm fpprt_reactor_mmc.wasm; do
           --env FPPRT_ROOTCHECK=2 --env FPP_GC_LOG=1 \
           --preload fpprt="$here/$reactor" "$out/e.wasm" 2>"$out/err-$reactor") || {
         echo "ENUMREF TRAPPED ($reactor)"; tail -5 "$out/err-$reactor"; exit 1; }
-    if [ "$(echo "$got" | tail -1)" != "DONE tests=8 failures=0" ]; then
+    if [ "$(echo "$got" | tail -1)" != "DONE tests=10 failures=0" ]; then
         echo "ENUMREF FAILED ($reactor)"; echo "$got"; exit 1
     fi
     # a raw scalar followed as an edge — the whole reason this file exists
@@ -38,5 +38,5 @@ for reactor in fpprt_reactor.wasm fpprt_reactor_mmc.wasm; do
     if [ "$cols" = "0" ]; then
         echo "ENUMREF: no collection under $reactor — the tracer was never run"; exit 1
     fi
-    echo "ENUMREF OK ($reactor: 8 cases, $cols collections, 0 invalid edges)"
+    echo "ENUMREF OK ($reactor: 10 cases, $cols collections, 0 invalid edges)"
 done

@@ -22,6 +22,12 @@
 // once the value was dereferenced, `EXTERNVISIT ref=0x00000004 hdr=0x00000000`
 // — the collector handed an edge that is in no space at all.
 //
+// A THIRD site: a CALL whose stamped result is an enum. `List.head` over a
+// list of enums returns the integer, and the shape analysis has no case for a
+// call, so it fell to the same RKRef catch-all. Its answer comes from the
+// call's INSTANTIATION. Correcting every RKRef answer that way instead was
+// measured and rejected — see the note in `refKindOfExprC`.
+//
 // A gate rather than a conformance suite: the answers are ordinary F# ones,
 // but what is under test is that the heap survives tracing them, which needs a
 // small heap and a moving collector — neither of which `dotnet fsi` has.
@@ -77,12 +83,12 @@ for i in 0 .. 60000 do
         keep <- h.Stage :: keep
         opts <- wrap h :: opts
         last <- h.Stage
-    // reset rather than `keep <- [ List.head keep ]`: a list literal whose
-    // element is a GENERIC CALL returning an enum is a still-open variant of
-    // this same bug (see KNOWN-ISSUES), and a gate must test what is fixed
+    // truncate THROUGH A GENERIC CALL: `List.head` returns the enum's
+    // integer, and a list literal wrapping that call is the third site that
+    // declared its head slot a pointer over it
     if List.length keep > 24 then
-        keep <- []
-        opts <- []
+        keep <- [ List.head keep ]
+        opts <- [ List.head opts ]
 
 check "list literal head survives" (stageInt (List.head pair)) 2
 check "list literal second" (stageInt (List.head (List.tail pair))) 4
@@ -94,6 +100,9 @@ check "enum field through Option, odd" (match wrap (mkHolder 1) with Some s -> s
 // lists since, `last` holds it
 check "last retained stage" (stageInt last) 2
 check "lists agree in length" (if List.length keep = List.length opts then 1 else 0) 1
+// the truncation keeps the most recent push, which is `last`
+check "head survives truncation through a call" (stageInt (List.head keep)) 2
+check "option survives truncation" (match List.head opts with Some s -> stageInt s | None -> -1) 2
 // the accumulator is only there to keep the loop's values live and used
 check "accumulated" (if acc > 0 then 1 else 0) 1
 

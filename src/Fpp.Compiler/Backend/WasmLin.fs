@@ -6376,6 +6376,25 @@ let rec private refKindOfExprC (st : St) (e : Expr) : RefKind =
              if ty <> "" && not (ty.StartsWith "#") && not (ty.StartsWith "'") && not (ty.StartsWith "?") then RKRef
              else refKindOfExpr e
          | None -> refKindOfExpr e)
+    // A CALL WHOSE STAMPED RESULT IS A RAW REPRESENTATION yields a raw word.
+    // `List.head` over a list of enums returns the enum's integer, but the
+    // shape analysis has no case for a call and falls to the RKRef catch-all,
+    // so `[ List.head enums ]` built a cons whose head slot was declared a
+    // POINTER over that integer and the collector followed it.
+    //
+    // The answer comes from the call's INSTANTIATION, which `printConOf`
+    // already resolves (`EVarI`'s inst names the type its quantified result
+    // variable was stamped at) — not from guessing at the expression.
+    //
+    // ONLY A CALL. Applying the same correction to every RKRef answer was
+    // measured and REJECTED: it fixes this case and introduces 68 invalid
+    // edges in fpp.shader's otherwise-clean authoring build, because
+    // `printConOf` says what an expression DENOTES, and a boxed value denotes
+    // its scalar while the slot really does hold a pointer. A call's stamped
+    // result is the representation it returns.
+    | EApp _ when (match refKindOfExpr e with
+                   | RKRef -> rawReprName (printConOf st e)
+                   | _ -> false) -> RKRaw
     | _ -> refKindOfExpr e
 
 // element ref-kind for a GENERIC AGGREGATE slot, ctx-aware: a variable recorded
