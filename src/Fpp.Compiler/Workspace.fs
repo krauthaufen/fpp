@@ -1027,27 +1027,63 @@ type Workspace() =
                             ("generator '" + gname + "' failed: "
                              + err.Substring (0, min 300 err.Length))
                     else
-                        let path = Workspace.GeneratedPrefix + gname + ".fpp"
-                        dictSet generatedBy path gname
-                        db.SetInput "text" path (box out)
-                        let files = this.ProjectFiles
-                        if not (List.contains path files) then
-                            // the same default anchor an F++ generator gets:
-                            // directly after the LAST file declaring a type,
-                            // so the output can name every type it derives
-                            // from and later files can name IT
-                            let anchor =
-                                let idxs =
-                                    files
-                                    |> List.mapi (fun i p -> i, p)
-                                    |> List.filter (fun (_, p) ->
-                                        not (p.StartsWith Workspace.GeneratedPrefix)
-                                        && not (List.isEmpty (Fpp.Core.Plugins.typeDeclsOf p (this.ParseFile p).Root)))
-                                    |> List.map fst
-                                if List.isEmpty idxs then 0 else List.max idxs
-                            let before = files |> List.truncate (anchor + 1)
-                            let after = files |> List.skip (min (List.length files) (anchor + 1))
-                            db.SetInput "project" "" (box (before @ [ path ] @ after))
+                        // Plain source remains the legacy protocol. The versioned
+                        // response lets external generators use the same in-memory
+                        // replacement semantics as native generators.
+                        let prefix = "#!fpp-generator-v1\n"
+                        let outputs =
+                            if out.StartsWith prefix then
+                                use document = System.Text.Json.JsonDocument.Parse(out.Substring prefix.Length)
+                                document.RootElement.GetProperty("files").EnumerateArray()
+                                |> Seq.map (fun item ->
+                                    let name = item.GetProperty("path").GetString()
+                                    let source = item.GetProperty("source").GetString()
+                                    let mutable anchor = Unchecked.defaultof<System.Text.Json.JsonElement>
+                                    let after = if item.TryGetProperty("after", &anchor) then Some(anchor.GetString()) else None
+                                    name, source, after)
+                                |> Seq.toList
+                            else [gname + ".fpp", out, None]
+                        let names = outputs |> List.map (fun (name,_,_) -> name)
+                        if List.distinct names |> List.length <> names.Length then
+                            failwith "duplicate paths in generator response"
+                        // Validate the complete response before changing the workspace.
+                        for name, _, after in outputs do
+                            if System.String.IsNullOrWhiteSpace name then failwith "empty generator output path"
+                            if System.IO.Path.IsPathRooted name && not(List.contains name srcs) then
+                                failwith ("generator cannot replace a file outside the project: " + name)
+                            match after with
+                            | Some anchor when not(List.contains anchor this.ProjectFiles) ->
+                                failwith ("generator anchor is not a project file: " + anchor)
+                            | _ -> ()
+                            let path = if List.contains name srcs then name else Workspace.GeneratedPrefix + name
+                            match dictTryFind generatedBy path with
+                            | Some other when other <> gname -> failwith ("generators '" + other + "' and '" + gname + "' both write " + path)
+                            | _ -> ()
+                        for name, source, after in outputs do
+                            let files = this.ProjectFiles
+                            let replacement = List.contains name srcs
+                            let path = if replacement then name else Workspace.GeneratedPrefix + name
+                            if replacement && not (dictTryFind originalText path).IsSome then
+                                dictSet originalText path (this.FileText path)
+                            dictSet generatedBy path gname
+                            let source, _ = Fpp.Project.preprocess this.Defines source
+                            db.SetInput "text" path (box source)
+                            if not (List.contains path files) then
+                                let anchor =
+                                    match after with
+                                    | Some wanted -> files |> List.findIndex ((=) wanted)
+                                    | None ->
+                                        let idxs =
+                                            files
+                                            |> List.mapi (fun i p -> i, p)
+                                            |> List.filter (fun (_, p) ->
+                                                not (p.StartsWith Workspace.GeneratedPrefix)
+                                                && not (List.isEmpty (Fpp.Core.Plugins.typeDeclsOf p (this.ParseFile p).Root)))
+                                            |> List.map fst
+                                        if List.isEmpty idxs then 0 else List.max idxs
+                                let before = files |> List.truncate (anchor + 1)
+                                let after = files |> List.skip (min (List.length files) (anchor + 1))
+                                db.SetInput "project" "" (box (before @ [ path ] @ after))
                 with ex ->
                     vecAdd pluginErrors ("generator '" + gname + "' could not run: " + ex.Message)
 
@@ -1055,7 +1091,6 @@ type Workspace() =
         // guarded at the CALL, like RunFppGenerators below: the member spawns
         // processes, so the self-hosted compiler stubs it WHOLE — an
         // unconditional call trapped stage-1 at the first build
-        if vecLen cmdGenerators > 0 then this.RunCommandGenerators ()
         if vecLen generators > 0 || vecLen fppGenerators > 0 then
             for path in this.ProjectFiles do
                 if not (path.StartsWith Workspace.GeneratedPrefix)
@@ -1226,6 +1261,10 @@ type Workspace() =
                                 let after = files |> List.skip (min (List.length files) (anchorIndex + 1))
                                 db.SetInput "project" "" (box (before @ [ path ] @ after))
                 with e -> vecAdd pluginErrors ("generator " + g.GName + " failed: " + e.Message)
+
+        // Run after native generators have restored/inspected the original
+        // source, so their reset cannot erase external source replacements.
+        if vecLen cmdGenerators > 0 then this.RunCommandGenerators ()
 
     /// The files the generators produced this run: path, generator, source.
     /// A generated file is compiled like any other, so it is worth being able

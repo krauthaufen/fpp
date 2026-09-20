@@ -72,6 +72,8 @@ gates+=("typewitness-gate|$here/tooling/typewitness-gate.sh")
 # arrays compare by REFERENCE through the generic route too — no fsi oracle
 # for this one, F# compares arrays structurally (DIVERGENCES.md)
 gates+=("arrayeq-gate|$here/tooling/arrayeq-gate.sh")
+# an enum case IS its integer: no kind decision may call it a pointer
+gates+=("enumref-gate|$here/tooling/gc/enumref-gate.sh")
 gates+=("fnidentity-gate|$here/tooling/fnidentity-gate.sh")
 gates+=("builtin-extension-gate|$here/tooling/builtin-extension-gate.sh")
 gates+=("crossfile-gate|$here/tooling/crossfile-gate.sh")

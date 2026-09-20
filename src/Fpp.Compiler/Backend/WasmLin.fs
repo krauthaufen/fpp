@@ -6311,6 +6311,19 @@ let private gcPopInto (addr : LExpr) (off : int) : LStmt list =
 // recorded when it was created (CellKind).
 let rec private refKindOfExprC (st : St) (e : Expr) : RefKind =
     match e with
+    // AN ENUM CASE IS ITS RAW INTEGER — no heap object is built for it, the
+    // constructor lowers to a `LConstW`. `refKindOfExpr` has no `St` and sends
+    // every `ECtor` to its RKRef catch-all, so a list literal of enum cases
+    // (`[CVecComponent.Z; CVecComponent.W]`) built a cons cell whose head slot
+    // was declared a POINTER and then held the raw value 2. The collector
+    // followed it — `BADFIELD … kind=struct refslot=0 val=0x00000002` — and
+    // the next collection handed out an edge in no space at all,
+    // `EXTERNVISIT ref=0x00000004 hdr=0x00000000`.
+    //
+    // Only `St` knows which constructors are enum constants, which is why the
+    // St-free predicate could not answer this. Narrow direction only
+    // (RKRef -> RKRaw for a proven scalar), never the reverse.
+    | ECtor (case, _, _) when (dictTryFind st.EnumConst case).IsSome -> RKRaw
     | EApp (EUnknown "$cellget", [ c ]) ->
         let rec cellKey (ce : Expr) : string option =
             match ce with
@@ -6328,7 +6341,10 @@ let rec private refKindOfExprC (st : St) (e : Expr) : RefKind =
                 match recFieldTy st owner f with
                 | Some ty ->
                     let inner = if ty.StartsWith "&" then ty.Substring 1 else ty
-                    if rawScalarName inner then Some RKRaw else None
+                    // same rule as the plain field read below: the kind
+                    // follows the representation, so an enum or a collapsed
+                    // struct counts as raw
+                    if rawReprName inner then Some RKRaw else None
                 | None -> None
             | _ -> None
         match cellKey c |> Option.bind (fun k -> dictTryFind st.CellKind k) with
@@ -6340,8 +6356,15 @@ let rec private refKindOfExprC (st : St) (e : Expr) : RefKind =
         // it from the scan map; a ref/generic field falls back (RKGen ⇒ the uniform
         // tagged form still traces an even pointer correctly). Fixes a raw int
         // field mis-traced as a pointer in a tuple/record's tagged slot.
+        // `rawReprName`, not `rawScalarName`: an ENUM field IS its integer and a
+        // COLLAPSED one-field struct IS its scalar, and neither is a primitive
+        // by name. Asking the narrower predicate sent both to the RKRef arm
+        // below, so `Some someEnumField` built an Option whose payload slot was
+        // declared a POINTER over a raw enum value — the collector followed it.
+        // That is what this predicate exists for: a kind follows the
+        // REPRESENTATION.
         (match recFieldTy st owner f with
-         | Some ty when rawScalarName (if ty.StartsWith "&" then ty.Substring 1 else ty) -> RKRaw
+         | Some ty when rawReprName (if ty.StartsWith "&" then ty.Substring 1 else ty) -> RKRaw
          | Some ty0 ->
              // a CONCRETE non-scalar field is a ref (or an odd-tagged word,
              // which the shadow-stack scanner skips) — classifying it RKGen
@@ -12362,6 +12385,12 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
                 let pat = optGet refKinds |> List.map (fun k -> if k = RKRef then "r" else "s") |> String.concat ""
                 "s:" + string cid + ":" + string n + ":" + string raw + ":" + pat
             else "s:" + string cid + ":" + string n + ":" + string raw
+        // FPP_SHAPEDBG=1 also splits the CONCRETE shapes per creating function,
+        // not only the tagged ones. A BADFIELD on a shape whose map says
+        // POINTER and whose slot holds a raw scalar is a question about the
+        // BUILDER — which of the many sites that build a cons cell built THIS
+        // one — and the shared key is exactly what hides that.
+        let sk = if System.Environment.GetEnvironmentVariable "FPP_SHAPEDBG" = "1" then sk + "@" + curFnDbg else sk
         // record the tid->cid mapping the first time a shape is allocated, so
         // `:?`/dispatch recover the class-id (covers classes, which the eager
         // record/union pass does not enumerate)
