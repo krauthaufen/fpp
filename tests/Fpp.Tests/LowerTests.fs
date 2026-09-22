@@ -17,6 +17,14 @@ let private lintSrc (src : string) : LowerResult * string list =
 [<Tests>]
 let lowerTests =
     testList "core lowering" [
+        test "record constructors emit selected function bodies" {
+            let src = "module Probe\n[<Struct>]\ntype V =\n    { X : int; Y : int }\n    new(x : int, y : int) = { X=x; Y=y }\n    new(x : int) = V(x, x)\nlet first = V(1, 2)\nlet second = V(3)\n"
+            let r, errs = lintSrc src
+            Expect.isEmpty r.Notes "both overloads lower"
+            Expect.isEmpty errs ("constructors are bound: " + String.concat "; " errs)
+            let constructors = r.Decls |> List.choose (function DLet(_,v,_,_) when v.Name="V" || v.Name="new" -> Some v | _ -> None)
+            Expect.isGreaterThanOrEqual constructors.Length 2 "record constructor functions were emitted"
+        }
         test "factorial lowers completely and lint-clean" {
             let src = "let rec fact n =\n    if n <= 1 then 1\n    else n * fact (n - 1)\nlet answer = fact 5\n"
             let r, errs = lintSrc src

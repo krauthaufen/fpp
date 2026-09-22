@@ -5685,6 +5685,9 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         elif not (List.isEmpty recordFields) then
             if pendingStruct then vecAdd structNames name
             vecAdd decls (DRecord (name, tyParams, recordFields, pendingStruct))
+            // Record constructors are ordinary functions returning record values.
+            // They need the same selected-constructor definitions as classes.
+            emitExplicitCtors ()
         // Abstract members declare dispatch slots whether the type is a pure
         // interface or a base class with overridable methods.
         if isInterface || (memberNodes |> List.exists isAbstract) then
