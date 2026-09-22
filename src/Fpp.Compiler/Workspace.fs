@@ -1510,6 +1510,18 @@ type Workspace() =
             if not (List.isEmpty monoErrs) then [], monoErrs
             else linked, []
 
+    /// The LowIR the wasm-linear backend lowers this program to — the input
+    /// the C backend consumes (PLAN-CBACK.md). Runs a REACTOR emission with
+    /// capture on and throws the bytes away: what is wanted is the lowered
+    /// tree, and taking it from the gated path is what keeps one lowering.
+    member this.CaptureProgramLowIR () : Fpp.Core.LowIR.LFunc list * string list =
+        withLock WasmLinGate.gate (fun () ->
+            Fpp.Backend.WasmLin.gc <- true
+            Fpp.Backend.WasmLin.intStamped <- Fpp.Core.Link.intStampNarrow
+            Fpp.Backend.WasmLin.gcExportMem <- true
+            Fpp.Backend.WasmLin.captureProgramLowIR (fun () ->
+                this.EmitProgramWasmLinearWith true))
+
     /// The program as ONE C translation unit against the fpprt runtime
     /// (runtime/): gcc for native, emcc for wasm-linear. PLAN-CBACK.md.
     /// The program as a wasm-LINEAR module emitted DIRECTLY — no C

@@ -41,6 +41,22 @@ same way.
 
 ## Native, and where wasm-linear fits
 
+**Update 2026-09-22.** The goal has sharpened: the reason to want native is
+not to shed wasmtime, it is to LINK C DEPENDENCIES — to mix C and F++ freely
+and reuse the C package ecosystem by writing wrappers. That makes LowIR→C the
+answer rather than a direct machine-code backend: cc and the platform linker
+already produce executables and shared libraries, every C library links
+naturally, and every platform with a cc is a target. A direct LowIR→x64/arm64
+selector would have to bring its own object writers and linker before it could
+link a single C library, which is the opposite of the goal. See PLAN-CBACK.md.
+
+The wasm path stays a DIRECT emitter (not C through emscripten): the self-host
+fixpoint requires byte-exact reproduction, which stops being ours to guarantee
+once a third-party toolchain sits in the middle, and direct emission keeps the
+web target free of a multi-gigabyte SDK. emscripten remains the route for a
+program that has real C dependencies AND targets the browser — which is how
+the threads and interop gates already use it.
+
 "Compile wasm-linear to native" is already true via wasmtime AOT (`fpp exe`
 embeds it and Cranelift compiles the module to machine code). So wasm-linear
 is both an execution/distribution target AND, through wasmtime, the pragmatic
@@ -281,16 +297,20 @@ linear backend reproducing stage-0.
 2. **A liveness register allocator** over `LReg` → wasm local slots, replacing
    one-local-per-register. This is the wasm backend's only real allocation
    work; C needs none.
-3. **LowIR→C** in `CEmit`. CEmit uses the SAME tag model (`TAGI`/`UNTAGI`/
-   `fpp_box_*` = the low-bit scheme, native-width), so LowIR ports there in
-   principle. BUT CEmit's value model is RICHER than LowIR currently
-   represents: copy-semantics POD structs (`fpp_rec_clone`/`fpp_pod_clone`),
-   mutable cells for captured mutables (`$cellof`/`$cellget`), packed arrays,
-   pinning. A naive LowIR→C would give a struct record REFERENCE semantics
-   where C copies — wrong, not just slow. So this needs LowIR to grow struct /
-   copy / cell representation first; then LowIR→C, validated against CEmit's
-   native/ABI suite, retires the second copy of the lowering. Bigger than the
-   wasm leg was.
+3. **LowIR→C** in a new emitter. **The blocker recorded here is STALE as of
+   2026-09-22 — see PLAN-CBACK.md, which is now the plan of record.** This
+   item used to warn that LowIR could not represent CEmit's richer value model
+   (copy-semantics POD structs, cells for captured mutables, packed arrays,
+   pinning) and that a naive LowIR→C would give a struct record REFERENCE
+   semantics where C copies. Every one of those is carried through LowIR today
+   and gated: `gstruct-`, `mstruct-`, `structcorners-`, `podarr-`, `pinnable-`,
+   `byref-` and `lowir-cell-gate`, plus `recordrefsemantics.fpp` for the
+   copy-versus-alias distinction itself. What remains is transliteration plus
+   module scaffolding (globals, constants, a function table for `LCallIdx`,
+   type registration, the shadow stack, an entry point) — not a value-model
+   project. The old Core→C backend is REPLACED rather than extended: it was a
+   second lowering of the language, and its 520 `fpp_not_emitted` traps on the
+   adaptive port are constructs LowIR already lowers.
 4. **Optimisation passes** on LowIR: box elimination, POD-struct avoidance,
    alloc sinking — the representation-aware set.
 5. **Native**: rely on wasmtime AOT now; a direct LowIR→x64/arm64 selector is

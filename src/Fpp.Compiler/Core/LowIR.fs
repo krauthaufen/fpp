@@ -154,4 +154,10 @@ type LFunc =
     { LName : string
       LParams : LReg list
       LResult : LTy
+      /// EVERY register the body names, by dense index — parameters first.
+      /// The wasm backend colours these into local slots; C declares them.
+      /// Carried on the function because a body is not self-contained
+      /// without it: the emitter cannot declare a local whose type it does
+      /// not know, and inferring one back out of the tree is guesswork.
+      LRegs : LTy list
       LBody : LStmt list }

@@ -498,6 +498,13 @@ let mutable private gcArrIterTid = 0
 // refMask: RAW head (scan tail only) vs REF head (scan head+tail). Both map to
 // CID_LIST so $isBuiltinSeq still recognises them.
 let mutable private curFnDbg = "?"
+/// LowIR CAPTURE (PLAN-CBACK.md): when set, `emitFuncLow` records each
+/// function's lowered body as an `LFunc` as it goes. The wasm emission is
+/// unaffected — this only observes — so the C backend consumes exactly the
+/// tree the gated wasm path emits, and the two cannot diverge in the
+/// lowering. Off by default; the C driver turns it on for one emission.
+let mutable private captureLowIR = false
+let private capturedFuncs = vecNew<LFunc> ()
 /// FPP_MATCHDBG site counter: each match fallthrough gets an id the runtime
 /// prints, so a trap names the match rather than an address.
 let mutable private matchDbgSite = 0
@@ -15535,6 +15542,18 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
     if System.Environment.GetEnvironmentVariable "FPP_TREE_DUMP" = dbgName then
         eprintfn "TREE %s %s" dbgName (dumpLowE bodyLow)
     st.GapSink <- None
+    // THE LowIR SEAM (PLAN-CBACK.md). Everything the C backend needs has been
+    // computed by this point: the fully lowered body, the register types, and
+    // the parameter registers. Recording it here rather than re-lowering is
+    // the whole design — the wasm backend stays the producer of record, so a
+    // second emitter cannot drift from it by construction.
+    (if captureLowIR then
+        vecAdd capturedFuncs
+            { LName = dbgName
+              LParams = [ for i in 0 .. List.length pnames - 1 -> wReg i ]
+              LResult = (match sig_ with Some (_, r) -> r | None -> W)
+              LRegs = [ for i in 0 .. ctx.NReg - 1 -> vecGet ctx.RegTys i ]
+              LBody = [ LReturn bodyLow ] })
     let f = beginFn m pnames
     if vecLen sink > 0 then
         // a gap in this body: emit an unreachable STUB (mirrors the wasm-GC
@@ -19223,6 +19242,17 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
 /// field-site traps, untagged union cases. Quiet by default (FPP_LINWARN=1
 /// prints them); `fpp check --strict` and the tests read them from here.
 let lastWarnings () : string list = linWarnings
+
+/// Emit once with LowIR capture on, and hand back what was lowered. The
+/// bytes are discarded by the C driver; what it wants is the `LFunc` list.
+let captureProgramLowIR (emit : unit -> byte[] * string list) : LFunc list * string list =
+    captureLowIR <- true
+    vecClear capturedFuncs
+    try
+        let _, errs = emit ()
+        vecToList capturedFuncs, errs
+    finally
+        captureLowIR <- false
 let private withStats (r : byte[] * string list) : byte[] * string list =
     if System.Environment.GetEnvironmentVariable "FPP_BOUNDS_STATS" = "1" then
         eprintfn "BOUNDS: %d emitted, %d elided (%d%% elided)"
