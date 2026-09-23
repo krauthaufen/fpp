@@ -197,7 +197,44 @@ let rec private expr (b : CBuf) (e : LExpr) : string =
         for s in ss do stmt b s
         expr b v
 
-and private cname (f : string) : string = "f_" + f.Replace ("$", "")
+/// THE RUNTIME NAME MAP. LowIR names the helpers the way the wasm module does
+/// (`$str_cat`); the C runtime already implements them under its own names
+/// (`fpp_str_concat`), because `runtime/fpprt-lang.h` is the language support
+/// layer the previous C backend used and it outlives that backend. So most of
+/// this is a RENAME, not new runtime code — 149 functions are already there.
+///
+/// A name with no entry is emitted as `fpp_UNMAPPED_<name>`, which is an
+/// undefined symbol: the link fails and names the helper. That is deliberate.
+/// The alternative — guessing a plausible `fpp_` name — would link against
+/// whatever happened to match and be wrong at runtime, which is exactly the
+/// failure mode this backend exists to stop.
+and private runtimeName (f : string) : string option =
+    match f with
+    | "$cmpv" -> Some "fpp_cmpv"
+    | "$eqv" -> Some "fpp_eqv"
+    | "$hashv" -> Some "fpp_hashv"
+    | "$prints" -> Some "fpp_prints"
+    | "$eprints" -> Some "fpp_eprints"
+    | "$str_cat" -> Some "fpp_str_concat"
+    | "$str_cmp" -> Some "fpp_str_cmp"
+    | "$str_of_int" -> Some "fpp_to_string"
+    | "$str_of_char" -> Some "fpp_char_to_string"
+    | "$lappend" -> Some "fpp_append"
+    | "$fpalloc" -> Some "fpprt_alloc"
+    | "$fpallocn" -> Some "fpprt_alloc_array"
+    | "$fpcollect" -> Some "fpprt_collect"
+    | "$fpallocated" -> Some "fpprt_allocated_bytes"
+    | _ -> None
+
+/// The C name of a called function: a user function keeps its mangled
+/// identity, a runtime helper goes through the map above.
+and private cname (f : string) : string =
+    if f.StartsWith "$" && not (f.StartsWith "$f") && not (f.StartsWith "$g")
+       && not (f.StartsWith "$blam") then
+        match runtimeName f with
+        | Some n -> n
+        | None -> "fpp_UNMAPPED_" + f.Replace ("$", "")
+    else "f_" + f.Replace ("$", "")
 
 and private fnPtrTy (tys : LTy list) : string =
     "uintptr_t (*)(" + (if List.isEmpty tys then "void"

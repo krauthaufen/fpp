@@ -118,6 +118,39 @@ inside, so it emits as a statement sequence assigning a temporary, which means
 the emitter must be statement-oriented with an expression-result register —
 the same structure `emitLowE` already has.
 
+## The runtime surface, measured
+
+A real program (a recursive `fact` plus `printfn`) calls **29** runtime
+helpers by name; everything else it calls is a user or prelude function, which
+the capture already carries as an `LFunc`. So the helper surface is small and
+enumerable, not open-ended.
+
+LowIR names them the way the wasm module does (`$str_cat`); the C runtime
+already implements them under its own names (`fpp_str_concat`), because
+`runtime/fpprt-lang.h` is the language support layer the previous C backend
+used and it OUTLIVES that backend — 149 functions, including strings, boxes,
+closures, arrays and the structural trio. So most of this is a rename.
+
+Mapped so far: `$cmpv $eqv $hashv $prints $eprints $str_cat $str_cmp
+$str_of_int $str_of_char $lappend $fpalloc $fpallocn $fpcollect $fpallocated`.
+
+Still unmapped, and they fall into three groups:
+
+* **shadow stack** — `$spush`, `$spop`, `$rootswipe`. Not renames: with the
+  flat root array these are inline slot operations (`roots[sp++] = v`), which
+  is the point of taking that design.
+* **string methods** — `$str_find`, `$strsub`, `$str_split_char`,
+  `$str_trim_start_chars`, `$str_trim_end_chars`. The layer has a dispatcher
+  (`fpp_str_method`) plus direct entries; these need checking one by one
+  rather than guessing.
+* **runtime services** — `$cbreg`, `$fpwatch`, `$gcdrain`, `$fpenvget`,
+  `$isBuiltinSeq`, `$literNew`, `$literCur`, `$literNext` (the list iterator).
+
+An unmapped name is emitted as `fpp_UNMAPPED_<name>`, an undefined symbol: the
+LINK fails and names the helper. Deliberate — guessing a plausible `fpp_` name
+would link against whatever matched and be wrong at runtime, which is the
+failure mode this backend exists to remove.
+
 ## Validation, in order
 
 Each step is a gate that already exists, so the backend is checked from the
