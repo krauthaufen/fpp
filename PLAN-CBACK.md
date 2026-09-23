@@ -369,6 +369,40 @@ Two details inside the trio that cost a debugging round each:
   plus the large-object space, and falls back to `gc_heap_contains` for
   collectors with no such split.
 
+### The helper surface, closed
+
+Every `$`-named helper the conformance corpus reaches now has a C answer, and
+`fpp_UNMAPPED_` appears in none of the 120 suites' emitted code. Three groups,
+and the reason each had to be WRITTEN rather than mapped is the same:
+
+* **the structural trio** (`$eqv`/`$cmpv`/`$hashv`, plus the per-record
+  specialisations) — the runtime's `fpp_eqv` belongs to the old C backend,
+  whose scalars are TAGGED and whose tables nothing here fills;
+* **the string layer** (`$str_cat`, `$streq`, `$str_find`, `$strsub`,
+  `$str_trim`, `$str_replace`, `$str_split_char`, `$str_upper`/`lower`,
+  `$str_chars`, `$str_pad`, the two `$str_trim_*_chars`, `$str_insert`,
+  `$str_remove2`, `$str_of_int`/`_of_char`, `$atoi`/`$atol`, `$ltoa_s`,
+  `$ultoa_s`, `$ftoa_s`) — every string object carries the COMPILER's string
+  tid, not the runtime's reserved `FPP_TID_STR`, so a string built by a
+  runtime routine is a different SHAPE and the walkers stop recognising it;
+* **the lists and iterators** (`$lappend`, `$literNew`/`Cur`/`Next`,
+  `$isBuiltinSeq`) — a cons cell's tid is chosen per ELEMENT KIND, so append
+  rebuilds with the source cell's own tid rather than a uniform one.
+
+Three traps inside that work, each a different shape of the same lesson:
+
+* **seq-ness is a CLASS ID question.** There is no list TID to compare
+  against — a raw-headed list carries a tid whose refoffs exclude the head —
+  so `$isBuiltinSeq` asks the descriptor for the cid. Comparing the three tids
+  the module happens to name missed every concrete one, and a `String.concat`
+  over a list fell through to a vtable row that does not exist.
+* **the empty list is NULL, and wasm can dereference it.** `$literNew` reads a
+  header at address 0, gets a cid of 0, and builds a list iterator over
+  nothing — the right answer by accident. Natively the same read faults.
+* **a zero in a descriptor POINTER slot means ABSENT**, not "the descriptor at
+  pool index 0": `runOf` answers 0 for an empty field run. Writing those slots
+  as addresses broke every program.
+
 ### Still open
 
 * `$showv`, `$isa` and the remaining string methods still route to the old

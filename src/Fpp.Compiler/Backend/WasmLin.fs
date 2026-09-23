@@ -419,6 +419,10 @@ let private CID_ARRITER = 8
 /// word at HDR. One shared id made `box true :? int` true and — worse — made
 /// `1 :> obj` compare EQUAL to `true :> obj`.
 let private CID_BOX_BASE = 9
+/// a BARE object — `obj ()`, a value with identity and no fields. It takes the
+/// unused base of the box range: the box kinds run 1..9, so `CID_BOX_BASE + 0`
+/// is claimed by nothing.
+let private CID_OBJECT = 9
 let private CID_FIRST_USER = 19
 
 let private CLO_KIND = 2
@@ -10230,6 +10234,21 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         LPrim (LToW, [ lowUnboxI (coreToLowE ctx a) ])
     | EApp (EUnknown n, [ a ]) when n.StartsWith "nativeint#t" -> LCall ("$atoi", [ coreToLowE ctx a ])
     | EApp (EUnknown n, [ a ]) when n.StartsWith "nativeint#" -> coreToLowE ctx a
+    // `obj ()` IS AN ALLOCATION. It reached the backend as an unresolved
+    // identifier and the application then lowered to a CALL THROUGH the unit
+    // value — a null closure. On wasm that reads a "code index" out of low
+    // memory and happens not to trap, so `obj ()` answered 0 and every two of
+    // them were reference-EQUAL; natively the same read faults. What the
+    // construct means is a bare object with identity and no fields, which is
+    // exactly what a lock token needs (this compiler's own `WasmLinGate.gate`
+    // is one), so give it one.
+    | EApp (EUnknown "obj", [ _ ]) ->
+        let b = freshTmp ctx
+        let alloc =
+            if gc then lowAllocSized ctx (gcTid ctx.LSt "obj0" HDR FK_STRUCT 0) HDR
+            else LAlloc (LConstW HDR)
+        let hdr = if gc then [] else [ LStore (W, LGet (wReg b), 0, LConstW CID_OBJECT) ]
+        LDo (LSet (wReg b, alloc) :: hdr, LGet (wReg b))
     // uint64 rides the boxed i64: from float truncates, from ints widens
     | EApp (EUnknown n, [ a ]) when n.StartsWith "uint64#f" || n.StartsWith "uint64#s" ->
         lowBoxI ctx (LPrim (FToL, [ lowUnboxF (coreToLowE ctx a) ]))

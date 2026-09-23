@@ -287,6 +287,9 @@ and private runtimeName (f : string) : string option =
     | "$eqv" -> Some "fpp_weqv"
     | "$hashv" -> Some "fpp_whashv"
     | "$prints" -> Some "fpp_prints"
+    | "$printraw" -> Some "fpp_wprintraw"
+    | "$readfile" -> Some "fpp_wreadfile"
+    | "$fexists" -> Some "fpp_wfexists"
     | "$eprints" -> Some "fpp_eprints"
     // the EMITTED string layer: every string carries the COMPILER's string
     // tid, which the runtime's own routines do not use. See `emitTrio`.
@@ -332,6 +335,9 @@ and private runtimeName (f : string) : string option =
     | "$strv" -> Some "fpp_wstrv"
     | "$novt" -> Some "fpp_novt"
     | "$novt3" -> Some "fpp_novt3"
+    | "$h2f" -> Some "fpp_wh2f"
+    | "$f2h" -> Some "fpp_wf2h"
+    | "$f2h64" -> Some "fpp_wf2h64"
     | "$novt4" -> Some "fpp_novt4"
     | "$clseq" -> Some "fpp_clseq"
     | "$clshash" -> Some "fpp_clshash"
@@ -370,9 +376,16 @@ and private cname (f : string) : string =
     // symbols that do not exist.
     if (dictTryFind emittedNames f).IsSome then "f_" + cident f
     else
+    // A MANGLED name is `$f`/`$g` followed by ALL DIGITS. Testing only the
+    // FIRST character claimed `$f2h64` — a half-precision runtime helper whose
+    // name happens to continue with a digit — as a user function, and emitted
+    // a call to a symbol nothing defines.
     let isMangled (pfx : string) =
         f.StartsWith pfx && f.Length > pfx.Length
-        && f.[pfx.Length] >= '0' && f.[pfx.Length] <= '9'
+        && (let mutable ok = true
+            for i in pfx.Length .. f.Length - 1 do
+                if f.[i] < '0' || f.[i] > '9' then ok <- false
+            ok)
     if f.StartsWith "$" && not (isMangled "$f") && not (isMangled "$g")
        && not (f.StartsWith "$blam") then
         match runtimeName f with
@@ -795,6 +808,64 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "        do { d[j++] = (uint16_t)('0' + (int)(t % 10)); t /= 10; } while (t);"
     L "        while (j) buf[w++] = d[--j]; }"
     L "    return fpp_wstr_of_units(buf, (uintptr_t)w); }"
+    // THE HOST SURFACE the self-host driver needs. A string IS its bytes here:
+    // `$printraw` writes each UTF-16 unit's low byte (the Latin-1 inverse) and
+    // `$readfile` widens each byte back to a unit, so a file round-trips
+    // through a string without an encoding in the middle.
+    L "static void fpp_wprintraw(uintptr_t s){"
+    L "    uintptr_t n = fpp_slen_(s), i;"
+    L "    for (i = 0; i < n; i++) fputc((int)(fpp_sun_(s)[i] & 0xFF), stdout); }"
+    L "static void fpp_wpathbuf_(uintptr_t s, char *buf, size_t cap){"
+    L "    uintptr_t n = fpp_slen_(s), i;"
+    L "    if (n >= cap) n = cap - 1;"
+    L "    for (i = 0; i < n; i++) buf[i] = (char)(fpp_sun_(s)[i] & 0xFF);"
+    L "    buf[n] = 0; }"
+    // <stdio.h> is already in the prologue — declaring these again clashes
+    L "static uintptr_t fpp_wreadfile(uintptr_t path){"
+    L "    char buf[4096]; FILE *f; long sz; uintptr_t r, i; unsigned char *raw;"
+    L "    if (!path) return 0;"
+    L "    fpp_wpathbuf_(path, buf, sizeof buf);"
+    L "    f = fopen(buf, \"rb\");"
+    L "    if (!f) return 0;"
+    L "    fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);"
+    L "    if (sz < 0) { fclose(f); return 0; }"
+    L "    r = fpp_snew_((uintptr_t)sz);"
+    L "    raw = (unsigned char *)fpp_sun_(r);"
+    L "    if (sz && fread(raw, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return 0; }"
+    L "    fclose(f);"
+    L "    /* widen back to front: unit i's two bytes never land on a byte still to be read */"
+    L "    for (i = (uintptr_t)sz; i > 0; i--) fpp_sun_(r)[i - 1] = raw[i - 1];"
+    L "    return r; }"
+    L "static uintptr_t fpp_wfexists(uintptr_t path){"
+    L "    char buf[4096]; FILE *f;"
+    L "    if (!path) return 0;"
+    L "    fpp_wpathbuf_(path, buf, sizeof buf);"
+    L "    f = fopen(buf, \"rb\");"
+    L "    if (!f) return 0;"
+    L "    fclose(f); return 1; }"
+    // HALF PRECISION, transcribed from the binary emitter's runtime core so the
+    // two answer the same bits: `$h2f` is exact, `$f2h64` rounds to nearest
+    // with ties to even (the magic-constant trick in the subnormal range).
+    L "static float fpp_wh2f(uintptr_t h){"
+    L "    uint32_t e = (uint32_t)((h >> 10) & 0x1F), man = (uint32_t)(h & 0x3FF);"
+    L "    uint32_t sgn = (uint32_t)((h >> 15) & 1);"
+    L "    if (e == 0) { float s = sgn ? -1.0f : 1.0f;"
+    L "                  return s * ((float)man * fpp_bits2f(0x33800000u)); }"
+    L "    if (e == 0x1F) return fpp_bits2f((sgn << 31) | 0x7f800000u | (man << 13));"
+    L "    return fpp_bits2f((sgn << 31) | ((e + 112u) << 23) | (man << 13)); }"
+    L "static uintptr_t fpp_wf2h64(double v){"
+    L "    uint64_t u = (uint64_t)fpp_d2bits(v), mag = u & 0x7fffffffffffffffULL;"
+    L "    uint32_t sign = (uint32_t)((u >> 48) & 0x8000u), o;"
+    L "    if (mag >= 0x40f0000000000000ULL)"
+    L "        o = (mag > 0x7ff0000000000000ULL) ? 0x7e00u : 0x7c00u;"
+    L "    else if (mag < 0x3f10000000000000ULL) {"
+    L "        double d = fpp_bits2d((int64_t)mag) + fpp_bits2d(0x41B0000000000000LL);"
+    L "        o = (uint32_t)((uint64_t)fpp_d2bits(d) - 0x41b0000000000000ULL);"
+    L "    } else {"
+    L "        uint64_t m2 = mag + 0x1ffffffffffULL + ((mag >> 42) & 1ULL);"
+    L "        o = (uint32_t)((m2 >> 42) - 1032192ULL); }"
+    L "    return sign | o; }"
+    L "static uintptr_t fpp_wf2h(float v){ return fpp_wf2h64((double)v); }"
     L "static uintptr_t fpp_wltoa_signed(uintptr_t x){ return fpp_wltoa_s(x, 1); }"
     L "static uintptr_t fpp_wltoa_unsigned(uintptr_t x){ return fpp_wltoa_s(x, 0); }"
     // `$str_of_int` / `$str_of_char` take a RAW machine value and must build
@@ -807,11 +878,10 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "      while (k) buf[w++] = d[--k]; }"
     L "    return fpp_wstr_of_units(buf, (uintptr_t)w); }"
     L "static uintptr_t fpp_wstr_of_char(uintptr_t c){ uint16_t u = (uint16_t)c; return fpp_wstr_of_units(&u, 1); }"
-    L "static uintptr_t fpp_novt3(uintptr_t a, uintptr_t b, uintptr_t c){ (void)a;(void)b;(void)c; abort(); }"
     L "static uintptr_t fpp_cidof_(uintptr_t);"
     L "static uintptr_t fpp_vtslot_(uintptr_t, int);"
     L "static uintptr_t fpp_vcall2_(uintptr_t, uintptr_t, uintptr_t);"
-    L "static uintptr_t fpp_realrow_(uintptr_t, void *);"
+    L "static uintptr_t fpp_realrow_(uintptr_t);"
     L ("#define FPP_ARRITERTID " + string md.MArrIterTid)
     // THE BUILT-IN SEQ TEST IS BY CLASS ID. A cons cell's tid is chosen per
     // ELEMENT KIND at construction — a raw-headed list carries a tid whose
@@ -933,7 +1003,7 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "          return fpp_wstr_cat(r, qs); } }"
     L "    r = fpp_boxstr_(v, tid);"
     L "    if (r) return r;"
-    L "    { uintptr_t row = fpp_realrow_(fpp_vtslot_(fpp_ld_(v, 0), 3), 0);"
+    L "    { uintptr_t row = fpp_realrow_(fpp_vtslot_(fpp_ld_(v, 0), 3));"
     L "      if (row && (intptr_t)fpp_cidof_(fpp_ld_(v, 0)) >= FPP_FIRSTUSER)"
     L "          return fpp_vcall2_(row, v, 0); }"
     L "    { uint16_t q = 63; return fpp_wstr_of_units(&q, 1); } }"
@@ -974,12 +1044,26 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
         // with the specialisations switched off — that is what says so). Left
         // dispatched, the row calls straight back into the walker and the
         // first record comparison recurses until the stack ends.
-        L ("static uintptr_t fpp_realrow_(uintptr_t idx, void *self){"
+        //
+        // Tested by CODE-TABLE INDEX rather than by comparing the entry
+        // against the walker's own address: the helpers are `static` and the
+        // module may be split across translation units, where each unit has
+        // its own copy and no two addresses agree.
+        let synth =
+            md.MFnTable
+            |> List.mapi (fun i n -> i, n)
+            |> List.filter (fun (_, n) ->
+                n.StartsWith "$reqv" || n.StartsWith "$rcmp" || n.StartsWith "$rhash")
+            |> List.map fst
+        L ("static int fpp_synthrow_(uintptr_t i){ switch (i) { "
+           + (synth |> List.map (fun i -> "case " + string i + ": ") |> String.concat "")
+           + "return 1; default: return 0; } }")
+        L ("static uintptr_t fpp_realrow_(uintptr_t idx){"
            + " return (idx && idx < " + string (List.length md.MFnTable)
-           + " && FPP_FNTAB[idx] != self) ? idx : 0; }")
+           + " && !fpp_synthrow_(idx)) ? idx : 0; }")
     else
         L "static uintptr_t fpp_vcall2_(uintptr_t idx, uintptr_t a, uintptr_t b){ (void)idx;(void)a;(void)b; return 0; }"
-        L "static uintptr_t fpp_realrow_(uintptr_t idx, void *self){ (void)idx;(void)self; return 0; }"
+        L "static uintptr_t fpp_realrow_(uintptr_t idx){ (void)idx; return 0; }"
     L "static double fpp_ldf_(uintptr_t p, uintptr_t off, int k){"
     L "    if (k == 6) { float f; memcpy(&f, (void *)(p + off), 4); return (double)f; }"
     L "    { double d; memcpy(&d, (void *)(p + off), 8); return d; } }"
@@ -1062,9 +1146,9 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "    ca = fpp_ld_(a, 0); cb = fpp_ld_(b, 0);"
     if md.MVtSlots > 0 then
         L "    if (ca == cb && (intptr_t)fpp_cidof_(ca) >= FPP_FIRSTUSER) {"
-        L "        uintptr_t x = fpp_realrow_(fpp_vtslot_(ca, 2), (void *)fpp_wcmpv);"
+        L "        uintptr_t x = fpp_realrow_(fpp_vtslot_(ca, 2));"
         L "        if (x) return (intptr_t)fpp_vcall2_(x, a, b);"
-        L "        x = fpp_realrow_(fpp_vtslot_(ca, 0), (void *)fpp_weqv);"
+        L "        x = fpp_realrow_(fpp_vtslot_(ca, 0));"
         L "        if (x) { if (fpp_vcall2_(x, a, b)) return 0;"
         L "                 return (a > b) - (a < b); } }"
     L "    if (ca == (((uintptr_t)FPP_STRTID << 1) | 1) && cb == ca) return (intptr_t)fpp_str_cmp(a, b);"
@@ -1095,7 +1179,7 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "    ca = fpp_ld_(a, 0); cb = fpp_ld_(b, 0);"
     if md.MVtSlots > 0 then
         L "    if (ca == cb && (intptr_t)fpp_cidof_(ca) >= FPP_FIRSTUSER) {"
-        L "        uintptr_t x = fpp_realrow_(fpp_vtslot_(ca, 0), (void *)fpp_weqv);"
+        L "        uintptr_t x = fpp_realrow_(fpp_vtslot_(ca, 0));"
         L "        if (x) return (intptr_t)fpp_vcall2_(x, a, b); }"
     L "    if (ca == (((uintptr_t)FPP_STRTID << 1) | 1) && cb == ca) return fpp_str_cmp(a, b) == 0;"
     L "    if (ca == (((uintptr_t)FPP_FLTTID << 1) | 1) && cb == ca)"
@@ -1120,7 +1204,7 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "    if (!fpp_obj_(v)) return (intptr_t)v;"
     L "    cid = fpp_ld_(v, 0);"
     if md.MVtSlots > 0 then
-        L "    { uintptr_t x = fpp_realrow_(fpp_vtslot_(cid, 1), (void *)fpp_wrhash_);"
+        L "    { uintptr_t x = fpp_realrow_(fpp_vtslot_(cid, 1));"
         L "      if (x) return (intptr_t)fpp_vcall2_(x, v, 0); }"
     L "    if (cid == (((uintptr_t)FPP_STRTID << 1) | 1)) {"
     L "        uintptr_t n = fpp_ld_(v, FPPW); uintptr_t i;"
@@ -1146,7 +1230,15 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "static uintptr_t fpp_wrhash_(uintptr_t a, uintptr_t b){ (void)b; return (uintptr_t)fpp_whashv(a); }"
     L ""
 
-let emitModule (md : LModule) : string list =
+/// The module as FOUR pieces: a HEADER every unit includes (macros, extern
+/// declarations, the static helper layer, the function prototypes), the
+/// DEFINITIONS of the shared state, the STARTUP (type registration, the
+/// constants, `main`), and the function BODIES.
+///
+/// One 113 MB translation unit is what the compiler compiling ITSELF comes
+/// to, and a single unit is both slow and un-parallelisable — so the pieces
+/// are kept apart here and `emitModule` simply concatenates them.
+let emitModuleParts (md : LModule) : string list * string list * string list * (LFunc * string list) list =
     cword <- md.MWord
     globalTys <- dictNew ()
     emittedNames <- dictNew ()
@@ -1154,6 +1246,7 @@ let emitModule (md : LModule) : string list =
     globalSlots <- dictNew ()
     for (g, sl) in md.MGlobalSlots do dictSet globalSlots g sl
     let b = { Out = vecNew (); Indent = 0; Tmp = 0; Labels = []; LabelSeq = 0 }
+    let d = { Out = vecNew (); Indent = 0; Tmp = 0; Labels = []; LabelSeq = 0 }
     line b "/* generated by F++ — LowIR -> C. PLAN-CBACK.md */"
     line b "#include <stdint.h>"
     line b "#include <string.h>"
@@ -1169,9 +1262,16 @@ let emitModule (md : LModule) : string list =
     line b "#define W_(x) ((uintptr_t)(x))"
     line b ("#define FPP_ROOT_SLOTS_FIXED " + string md.MRootSlots)
     line b ("#define FPP_ROOT_SLOTS " + string slots)
-    line b "static fpprt_ref FPP_ROOTS[FPP_ROOT_SLOTS];"
-    line b "static uintptr_t g_roots;"
-    line b "static uintptr_t g_sp;"
+    // SHARED STATE goes in the header as `extern` and is DEFINED once, in the
+    // first unit. Everything else here is `static`, so a split module simply
+    // gives each translation unit its own copy — which is why the synthetic-row
+    // test above is an index test rather than a comparison of addresses.
+    line b "extern fpprt_ref FPP_ROOTS[FPP_ROOT_SLOTS];"
+    line b "extern uintptr_t g_roots;"
+    line b "extern uintptr_t g_sp;"
+    line d "fpprt_ref FPP_ROOTS[FPP_ROOT_SLOTS];"
+    line d "uintptr_t g_roots;"
+    line d "uintptr_t g_sp;"
     line b ""
     // the shadow-stack helpers, which are the one group that is NOT a rename:
     // with a flat array they are two slot operations. `spop` clears the slot
@@ -1202,6 +1302,7 @@ let emitModule (md : LModule) : string list =
     // A vtable trap row. Slot 0 of a class with no override points here, and
     // reaching it means a dispatch found no implementation.
     line b "static uintptr_t fpp_novt(uintptr_t a, uintptr_t b){ (void)a;(void)b; abort(); }"
+    line b "static uintptr_t fpp_novt3(uintptr_t a, uintptr_t b, uintptr_t c){ (void)a;(void)b;(void)c; abort(); }"
     line b "static uintptr_t fpp_novt4(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d){ (void)a;(void)b;(void)c;(void)d; abort(); }"
     // the DEFAULT identity members: a class that declares neither gets
     // reference equality and an identity hash. The address is not stable
@@ -1255,7 +1356,8 @@ let emitModule (md : LModule) : string list =
     line b "static uintptr_t fpp_str_of_int(uintptr_t n){ char b[24]; int k = snprintf(b, sizeof b, \"%lld\", (long long)(intptr_t)n); return (uintptr_t)fpp_str_c(b, (size_t)k); }"
     line b "static uintptr_t fpp_str_of_char(uintptr_t c){ char b[8]; int k = snprintf(b, sizeof b, \"%c\", (int)c); return (uintptr_t)fpp_str_c(b, (size_t)k); }"
     line b "extern char *getenv(const char *);"
-    line b "static char fpp_envbuf_[256]; static const char *fpp_envval_;"
+    line b "extern char fpp_envbuf_[256]; extern const char *fpp_envval_;"
+    line d "char fpp_envbuf_[256]; const char *fpp_envval_;"
     line b "static uintptr_t fpp_fpenvget(uintptr_t p, uintptr_t n){"
     line b "    uintptr_t i; const uint16_t *src = (const uint16_t *)p;"
     line b "    if (n >= sizeof fpp_envbuf_) return (uintptr_t)-1;"
@@ -1329,7 +1431,8 @@ let emitModule (md : LModule) : string list =
     for g, _ in dictPairs globals do
         if g <> "$roots" && g <> "$sp" && (dictTryFind globalSlots g).IsNone then
             let t = match dictTryFind gTy g with Some t -> t | None -> W
-            line b ("static " + cTy t + " g_" + cident g + ";")
+            line b ("extern " + cTy t + " g_" + cident g + ";")
+            line d (cTy t + " g_" + cident g + ";")
     line b ("#define g_" + cident "$roots" + " g_roots")
     line b ("#define g_" + cident "$sp" + " g_sp")
     line b ""
@@ -1348,12 +1451,14 @@ let emitModule (md : LModule) : string list =
     line b ""
     // the closure code table — what `LCallIdx` indexes
     if not (List.isEmpty md.MFnTable) then
-        line b ("static void *FPP_FNTAB[" + string (List.length md.MFnTable) + "] = {")
-        b.Indent <- 1
-        for n in md.MFnTable do line b ("(void *)" + cname n + ",")
-        b.Indent <- 0
-        line b "};"
+        line b ("extern void *FPP_FNTAB[" + string (List.length md.MFnTable) + "];")
         line b ""
+        line d ("void *FPP_FNTAB[" + string (List.length md.MFnTable) + "] = {")
+        d.Indent <- 1
+        for n in md.MFnTable do line d ("(void *)" + cname n + ",")
+        d.Indent <- 0
+        line d "};"
+        line d ""
     // THE STRUCTURAL TRIO. `$eqv`/`$cmpv`/`$hashv` are HAND-EMITTED by the wasm
     // backend, not runtime routines, so this emitter owes its own — and the
     // runtime's `fpp_eqv` beside it is NOT a substitute: it belongs to the old
@@ -1368,6 +1473,9 @@ let emitModule (md : LModule) : string list =
     emitTrio b md
     // startup: types first (nothing may allocate before its shape exists),
     // then the string constants, then the module initialisers
+    let hdrBuf = b
+    let s2 = { Out = vecNew (); Indent = 0; Tmp = 0; Labels = []; LabelSeq = 0 }
+    let b = s2
     line b "static void fpp_register_types(void) {"
     b.Indent <- 1
     for (tid, size, kind, start, offs) in md.MTids do
@@ -1486,7 +1594,29 @@ let emitModule (md : LModule) : string list =
     b.Indent <- 0
     line b "}"
     line b ""
-    for f in md.MFuncs do
-        for l in emitFunc f do vecAdd b.Out l
-        vecAdd b.Out ""
-    vecToList b.Out
+    vecToList hdrBuf.Out, vecToList d.Out, vecToList s2.Out,
+    [ for f in md.MFuncs -> f, emitFunc f ]
+
+/// One translation unit, for the gate and for small programs.
+let emitModule (md : LModule) : string list =
+    let hdr, defs, startup, bodies = emitModuleParts md
+    hdr @ defs @ startup @ (bodies |> List.collect (fun (_, ls) -> ls @ [ "" ]))
+
+/// The module SPLIT across `n` body units, as (file name, lines) pairs. The
+/// header comes first; every `.c` includes it.
+let emitModuleFiles (md : LModule) (n : int) : (string * string list) list =
+    let hdr, defs, startup, bodies = emitModuleParts md
+    let n = if n < 1 then 1 else n
+    let total = List.length bodies
+    let per = (total + n - 1) / n
+    let inc = [ "#include \"fppmod.h\"" ; "" ]
+    ("fppmod.h", [ "#ifndef FPPMOD_H"; "#define FPPMOD_H" ] @ hdr @ [ "#endif" ])
+    :: ("fppmod_rt.c", inc @ defs @ startup)
+    :: [ for k in 0 .. n - 1 do
+           let slice =
+               bodies |> List.mapi (fun i x -> i, x)
+               |> List.filter (fun (i, _) -> i / per = k)
+               |> List.map snd
+           if not (List.isEmpty slice) then
+               yield ("fppmod_" + string k + ".c",
+                      inc @ (slice |> List.collect (fun (_, ls) -> ls @ [ "" ]))) ]
