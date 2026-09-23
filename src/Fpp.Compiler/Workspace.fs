@@ -1519,8 +1519,17 @@ type Workspace() =
             Fpp.Backend.WasmLin.gc <- true
             Fpp.Backend.WasmLin.intStamped <- Fpp.Core.Link.intStampNarrow
             Fpp.Backend.WasmLin.gcExportMem <- true
-            Fpp.Backend.WasmLin.captureProgramLowIR (fun () ->
-                this.EmitProgramWasmLinearWith true))
+            // lower at the NATIVE word. wasm32 pointers are 32-bit so the wasm
+            // path always uses 4; C on a 64-bit host needs real 8-byte
+            // pointers, which is the whole point of the word being a target
+            // property. Same lowering code, different target — a parameter
+            // cannot disagree with itself the way two lowerings did.
+            Fpp.Backend.WasmLin.setTargetWord 8
+            try
+                Fpp.Backend.WasmLin.captureProgramLowIR (fun () ->
+                    this.EmitProgramWasmLinearWith true)
+            finally
+                Fpp.Backend.WasmLin.setTargetWord 4)
 
     /// The program as ONE C translation unit against the fpprt runtime
     /// (runtime/): gcc for native, emcc for wasm-linear. PLAN-CBACK.md.

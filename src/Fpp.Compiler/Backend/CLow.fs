@@ -248,8 +248,12 @@ and private runtimeName (f : string) : string option =
     | "$eprints" -> Some "fpp_eprints"
     | "$str_cat" -> Some "fpp_str_concat"
     | "$str_cmp" -> Some "fpp_str_cmp"
-    | "$str_of_int" -> Some "fpp_to_string"
-    | "$str_of_char" -> Some "fpp_char_to_string"
+    // these take a RAW machine value, not a tagged one: `$str_of_int` is
+    // declared i32->i32 in the module and is handed the untagged integer.
+    // Routing it to `fpp_to_string`, which expects a tagged V, made it read
+    // the raw 2 as a POINTER and dereference address 2.
+    | "$str_of_int" -> Some "fpp_str_of_int"
+    | "$str_of_char" -> Some "fpp_str_of_char"
     | "$lappend" -> Some "fpp_append"
     | "$fpalloc" -> Some "fpprt_alloc"
     | "$fpallocn" -> Some "fpprt_alloc_array"
@@ -512,7 +516,7 @@ let emitModule (md : LModule) : string list =
     // rather than silently plausible.
     line b "#include <stdio.h>"
     line b "#include <stdlib.h>"
-    line b "extern uint32_t fpprt_inline_hp_addr(void); extern uint32_t fpprt_inline_limit_addr(void);"
+    line b "extern uintptr_t fpprt_inline_hp_addr(void); extern uintptr_t fpprt_inline_limit_addr(void);"
     line b "#define FPP_TODO(n) do { fputs(\"fpp: unimplemented in the C backend: \" n \"\\n\", stderr); abort(); } while (0)"
     line b "static uintptr_t fpp_literNew(uintptr_t a){ (void)a; FPP_TODO(\"literNew\"); }"
     line b "static uintptr_t fpp_literCur(uintptr_t a){ (void)a; FPP_TODO(\"literCur\"); }"
@@ -541,6 +545,8 @@ let emitModule (md : LModule) : string list =
     line b "    if (t->kind == 1) return off >= 8;"
     line b "    return 0;"
     line b "}"
+    line b "static uintptr_t fpp_str_of_int(uintptr_t n){ char b[24]; int k = snprintf(b, sizeof b, \"%lld\", (long long)(intptr_t)n); return (uintptr_t)fpp_str_c(b, (size_t)k); }"
+    line b "static uintptr_t fpp_str_of_char(uintptr_t c){ char b[8]; int k = snprintf(b, sizeof b, \"%c\", (int)c); return (uintptr_t)fpp_str_c(b, (size_t)k); }"
     line b "extern char *getenv(const char *);"
     line b "static char fpp_envbuf_[256]; static const char *fpp_envval_;"
     line b "static uintptr_t fpp_fpenvget(uintptr_t p, uintptr_t n){"
@@ -641,7 +647,9 @@ let emitModule (md : LModule) : string list =
         line b ("t = (uintptr_t)fpprt_alloc_array(" + string md.MStrTid + ", " + string nunits + ");")
         for j in 0 .. nunits - 1 do
             let u = (int bytes.[2 * j]) ||| ((int bytes.[2 * j + 1]) <<< 8)
-            line b ("*(uint16_t *)(t + " + string (8 + 2 * j) + ") = " + string u + ";")
+            // the payload starts after the header AND the length — two WORDS,
+            // which is 16 bytes at word 8, not the 8 a 32-bit target sees
+            line b ("*(uint16_t *)(t + " + string (2 * md.MWord + 2 * j) + ") = " + string u + ";")
         line b ("FPP_ROOTS[" + string slot + "] = (fpprt_ref)t;")
     b.Indent <- 0
     line b "}"
@@ -686,7 +694,7 @@ let emitModule (md : LModule) : string list =
     line b ("{ uintptr_t sb = (uintptr_t)fpprt_alloc_array(" + string md.MByteTid + ", "
             + string md.MScratchBytes + ");")
     line b "  FPP_ROOTS[0] = (fpprt_ref)sb;"
-    line b ("  g_" + cident "$sbuf" + " = sb + 8; }")
+    line b ("  g_" + cident "$sbuf" + " = sb + " + string (2 * md.MWord) + "; }")
     line b "fpp_build_consts();"
     for i in md.MInits do line b (cname i + "();")
     line b "return 0;"

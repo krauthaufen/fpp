@@ -201,4 +201,8 @@ type LModule =
       /// generic code runs.
       MTiData : (bool * int) list
       /// tid -> descriptor index, the table `$tiidx` holds
-      MTiIdx : (int * int) list }
+      MTiIdx : (int * int) list
+      /// the TARGET WORD this module was lowered for, in bytes. An emitter
+      /// needs it for the layouts it builds itself — an array's payload
+      /// starts two words in, not eight bytes in.
+      MWord : int }

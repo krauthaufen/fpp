@@ -357,14 +357,17 @@ static int fpprt_inline_ok_(void) {
       && sizeof(uintptr_t) == 4;
 }
 
-uint32_t fpprt_inline_hp_addr(void) {
-  if (!fpprt_inline_ok_()) return (uint32_t)(uintptr_t)&fpprt_no_inline_[0];
-  return (uint32_t)((uintptr_t)mut_ + gc_allocator_allocation_pointer_offset());
+/* POINTER-WIDTH, not uint32_t. On wasm32 these are the same thing, and that
+ * is why it went unnoticed; on a 64-bit native target the cast TRUNCATED the
+ * address and compiled code then dereferenced the low half of a pointer. */
+uintptr_t fpprt_inline_hp_addr(void) {
+  if (!fpprt_inline_ok_()) return (uintptr_t)&fpprt_no_inline_[0];
+  return (uintptr_t)mut_ + gc_allocator_allocation_pointer_offset();
 }
 
-uint32_t fpprt_inline_limit_addr(void) {
-  if (!fpprt_inline_ok_()) return (uint32_t)(uintptr_t)&fpprt_no_inline_[1];
-  return (uint32_t)((uintptr_t)mut_ + gc_allocator_allocation_limit_offset());
+uintptr_t fpprt_inline_limit_addr(void) {
+  if (!fpprt_inline_ok_()) return (uintptr_t)&fpprt_no_inline_[1];
+  return (uintptr_t)mut_ + gc_allocator_allocation_limit_offset();
 }
 
 /* ---- writes ------------------------------------------------------------ */

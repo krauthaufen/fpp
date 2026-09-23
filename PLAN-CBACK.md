@@ -192,7 +192,74 @@ One emitter bug is also open: a `LBreak` to a label that is not an enclosing
 `LBlock` (the try/done shape) falls back to an undefined label instead of
 being diagnosed.
 
-## THE WORD IS 32 BITS — the finding that shapes native support
+## DECIDED: the word is a TARGET PROPERTY (2026-09-23)
+
+Real pointers on every platform, `nativeint` 4 bytes or 8 as the target says —
+the way every other native compiler does it. So option 2 below: `HDR`, the
+slot stride and the tag scaling stop being constants and become properties of
+the target being lowered for.
+
+Design consequences worth stating before the work:
+
+* **wasm stays at 4.** wasm32 pointers ARE 32-bit, so the wasm backend always
+  lowers at word 4. Only the C backend asks for 8, and only on a 64-bit host.
+  (If wasm64 ever matters, it is the same switch.)
+* **The capture therefore runs its OWN lowering** at the native word, rather
+  than reusing the bytes the wasm emission produced. This does not give up the
+  "one lowering" property that motivated this backend — it is the same CODE,
+  run twice with different target settings. What must never happen is two
+  lowerings that can DISAGREE, and a parameter cannot disagree with itself.
+* **The safety net is the fixpoint.** At word 4 the output must stay BYTE
+  IDENTICAL. That turns a 350-site refactor from a leap into a checked one:
+  if `fixpoint-linself` still reproduces stage-0, the parameterisation is
+  behaviour-preserving by construction.
+
+The scope, measured: `HDR` 242 uses and `ARRHDR` 31 — already named, so they
+change in one place each. The real work is **110 raw `4 *` sites**, and they
+are NOT all the word: some are genuinely 4-byte (an `int32` field, an `f32`
+slot, a UTF-16 pair). Each has to be read and classified; turning a real 4
+into a word would be a silent layout bug of exactly the kind this project
+keeps finding the hard way. Four `ShlW 2` slot scalings go the same way.
+
+## DONE: a native 64-bit executable, output identical to wasm
+
+`tests/tooling/cback/m1-fib.fpp` compiled through LowIR -> C, built with gcc
+against fpprt, is an **ELF 64-bit x86-64 executable** whose stdout is byte
+identical to the wasm oracle:
+
+    0 1 1 2 3 5 8 13 21 34 55 89 144 233 377 610 987 1597 2584 4181 6765 fib ok
+
+Real 8-byte pointers, not a 32-bit build. `nativeint` is 8 here and 4 on
+wasm32, which is the point.
+
+What the word refactor touched, all verified byte-exact at word 4 after every
+batch (the fixpoint is what makes a ~160-site change safe rather than brave):
+field offsets, the descriptor pool and its tid table, root-table slots, the
+shadow stack's own stepping, reference-array strides, object sizes and the
+ref-mask word indices, and `layRefWord`. `nativeint` and `unativeint` moved
+out of the `int32` group — they are pointer-sized by definition, and grouping
+them with `int32` is exactly what pinned them at 4.
+
+Three things outside the compiler needed widening too:
+
+* `fpprt_inline_hp_addr` and `fpprt_inline_limit_addr` returned `uint32_t`.
+  On wasm32 that is the same as a pointer, which is why it went unnoticed; on
+  a 64-bit target the address TRUNCATED and generated code dereferenced the
+  low half.
+* `$str_of_int`/`$str_of_char` take a RAW machine value, not a tagged one.
+  Routing them to `fpp_to_string` made it read the raw `2` as a pointer.
+* A string constant's payload starts two WORDS in — 16 bytes at word 8, not
+  the 8 a 32-bit layout sees.
+
+### Where it stands
+
+`m1-fib` passes end to end. `m2-data` and `m3-classes` still fault: they
+exercise records, unions and classes, so they reach layout paths and the
+helper stubs that `m1-fib` never touches. The next step is those two gates,
+then the rest of `cback/run.sh`, which diffs against the wasm oracle
+automatically.
+
+## THE WORD IS 32 BITS — the finding that shaped native support
 
 The module compiles clean (0 errors, ~27800 lines), links against fpprt on
 x86-64, and runs into the first initialiser. It faults there, and the reason
