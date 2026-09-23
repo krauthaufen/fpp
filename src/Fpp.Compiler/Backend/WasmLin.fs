@@ -15609,7 +15609,12 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
         (if isInit then vecAdd capturedInits dbgName)
         vecAdd capturedFuncs
             { LName = dbgName
-              LParams = [ for i in 0 .. List.length pnames - 1 -> wReg i ]
+              // TYPED from RegTys, not `wReg`. `wReg` stamps every register
+              // `W`, which is fine for the wasm emitter (it reads the types
+              // from the locals table) and silently wrong here: a `float`
+              // parameter came out `uintptr_t` in C, so the float printer was
+              // handed an integer and walked off its own bignum.
+              LParams = [ for i in 0 .. List.length pnames - 1 -> { Id = i; RTy = vecGet ctx.RegTys i } ]
               LResult = (match sig_ with Some (_, r) -> r | None -> W)
               LRegs = [ for i in 0 .. ctx.NReg - 1 -> vecGet ctx.RegTys i ]
               LBody = [ LReturn bodyLow ] })
@@ -15949,7 +15954,8 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     (if captureLowIR then
         vecAdd capturedFuncs
             { LName = lamName
-              LParams = [ wReg envId; wReg argId ]
+              LParams = [ { Id = envId; RTy = vecGet ctx.RegTys envId }
+                          { Id = argId; RTy = vecGet ctx.RegTys argId } ]
               LResult = W
               LRegs = [ for i in 0 .. ctx.NReg - 1 -> vecGet ctx.RegTys i ]
               LBody = [ LReturn bodyLow ] })

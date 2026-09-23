@@ -292,7 +292,29 @@ This is the same shape as every other finding in this arc, and worth stating
 as the general lesson: **wasm32 makes two different things look identical**,
 so a 64-bit target is what actually type-checks the value model.
 
-### Still open: the larger gate programs
+### FIXED: a captured parameter kept its real type
+
+`wReg i` stamps every register `W`. That is harmless for the wasm emitter,
+which reads parameter types from the locals table, and silently wrong for a
+capture: a `float` parameter came out `uintptr_t` in C, so the exact-float
+printer was handed an integer and walked off its own bignum. Parameters now
+take their types from `RegTys`, and the float printer receives 3.5.
+
+### Still open: records with a REFERENCE field
+
+A record of scalars round-trips (`{X:int;Y:int}` prints 7). A record with a
+reference field — `{S:string;N:int}`, `{A:int[];N:int}`, either order —
+faults, and so do `m2-data` and `m3-classes`, which contain them. The read
+comes back garbage from the field offset, so construction and access are
+disagreeing about where a reference sits once ints are four bytes and
+references are eight.
+
+Note while looking: a global is named TWO ways — `st.Globals` keys it
+"path:offset" while the IR's `LGetGlobal` uses `gl v` (`$g<hash>`). Both end
+up declared, one of them unused. Worth collapsing before it causes a bug of
+its own.
+
+### The larger gate programs
 
 `m1-fib` passes because it allocates only strings. Anything that builds a
 record, union or box still faults, and the cause is one distinction the 32-bit
