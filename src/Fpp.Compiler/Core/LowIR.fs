@@ -25,6 +25,12 @@ type LTy =
     | F32
     | I8
     | I16
+    /// a 4-byte INTEGER slot. Distinct from `W` on purpose: on wasm32 a value
+    /// word and an `int` are both i32, so one type served both — and at word
+    /// 8 that overload writes eight bytes into a four-byte field and clobbers
+    /// its neighbour. `W` is the POINTER word; `I32` is an int that is four
+    /// bytes on every target.
+    | I32
 
 /// A local in a lowered function: a dense index plus its machine type. On
 /// wasm these become local slots after liveness colouring; in C they are

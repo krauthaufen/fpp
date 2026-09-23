@@ -274,7 +274,25 @@ against, an assumption against a natively built collector. `fpprt_alloc` is
 correct by construction; re-enable the fast path only once the native layout
 is verified.
 
-### Next: a plain record's fields are VALUE WORDS, not packed scalars
+### FIXED: `W` was two things — a pointer word AND a 4-byte int
+
+`storLTy "int"` answered `(W, 4)`: machine type `W`, width four. On wasm32 a
+value word and an `int` are both `i32`, so ONE type served both and nothing
+ever had to tell them apart. At word 8 that overload writes eight bytes into a
+four-byte field and clobbers its neighbour — `{X:int;Y:int}` laid out at
+offsets 8 and 12 read back `0x4_0000_0007` for `3 + 4`, the two halves in one
+word.
+
+LowIR has `I32` now: `W` is the POINTER word, `I32` is an integer that is four
+bytes on every target. The wasm emitter treats `I32` exactly as it treated `W`
+(same instructions, unchanged bytes — the fixpoint confirms); C maps it to
+`uint32_t`. A record with scalar fields now round-trips natively.
+
+This is the same shape as every other finding in this arc, and worth stating
+as the general lesson: **wasm32 makes two different things look identical**,
+so a 64-bit target is what actually type-checks the value model.
+
+### Still open: the larger gate programs
 
 `m1-fib` passes because it allocates only strings. Anything that builds a
 record, union or box still faults, and the cause is one distinction the 32-bit
@@ -287,12 +305,9 @@ record's layout uses each field's NATURAL scalar size — `int` is `layScalar 4`
 — and at word 4 a value slot and an int happen to be the same width, so the
 two never had to be told apart.
 
-Now isolated to a WRONG VALUE rather than a crash: the program runs and prints
-`17179869191` for `p.X + p.Y` where 7 is right. That is `0x4_0000_0007` — two
-32-bit halves read as one 64-bit word, which says exactly what is happening:
-the record is CONSTRUCTED with packed 4-byte fields and READ at word offsets.
-Construction and access have to agree, and for a plain record both should be
-uniform words.
+`m2-data` (unions, tuples, a float, structural equality) and `m3-classes`
+still fault. `m1-fib` and a scalar-record probe both match the wasm oracle
+exactly.
 
 They are different things. A `[<Struct>]` POD record genuinely packs at
 natural sizes and must keep doing so; a PLAIN record is a reference type whose

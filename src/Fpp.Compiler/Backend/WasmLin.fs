@@ -5329,6 +5329,7 @@ let private storLTy (k : string) : (LTy * int) option =
             elif s.Bytes = 8 then I64
             elif s.Bytes = 2 then I16
             elif s.Bytes = 1 then I8
+            elif s.Bytes = 4 then I32
             else W
         Some (lt, s.Bytes)
     | Some _ -> None

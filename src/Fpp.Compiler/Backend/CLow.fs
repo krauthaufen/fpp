@@ -36,6 +36,8 @@ let cTy (t : LTy) : string =
     // the access width.
     | I8 -> "uint8_t"
     | I16 -> "uint16_t"
+    // four bytes on every target — an `int` field, never a pointer
+    | I32 -> "uint32_t"
 
 /// the signed view of the value word, for the signed word operations
 let private sTy = "intptr_t"
