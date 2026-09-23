@@ -225,4 +225,12 @@ type LModule =
       /// and update it. `LGetGlobal`/`LSetGlobal` name them the same way
       /// either way; the indirection is the EMITTER's job, which is why it is
       /// not visible in the IR.
-      MGlobalSlots : (string * int) list }
+      MGlobalSlots : (string * int) list
+      /// (root slot, tid, code index) — the CAPTURE-FREE CLOSURE SINGLETONS.
+      /// A closure over nothing is one object per function, built at startup
+      /// and read from its slot at every reification, which is what gives such
+      /// a value stable identity (CLAUDE.md). Startup data like the string
+      /// constants, and invisible in the IR for the same reason: the body just
+      /// reads the slot, so a backend that builds no singletons reads a NULL
+      /// and calls through it.
+      MCloData : (int * int * int) list }

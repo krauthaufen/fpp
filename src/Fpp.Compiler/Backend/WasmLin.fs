@@ -5324,6 +5324,12 @@ let private storLTy (k : string) : (LTy * int) option =
     // rides an int.
     match TypeInfo.primitiveOf k with
     | Some s when s.Stored ->
+        // `nativeint` is POINTER-SIZED BY DEFINITION and TypeInfo's table is
+        // target-independent, so it answers 4 — right on wasm32 and a silent
+        // truncation at word 8, where an I32 slot keeps half a pointer. It
+        // rides the uniform word, exactly as an enum does below.
+        if k = "nativeint" || k = "unativeint" then Some (W, wordBytes)
+        else
         let lt =
             if s.Float then (if s.Bytes = 8 then F64 else F32)
             elif s.Bytes = 8 then I64
@@ -5578,7 +5584,11 @@ let setTargetWord (n : int) : unit =
 
 /// A POINTER is one `nativeint` — the single place the target's pointer width
 /// is spelled, so a 64-bit target changes here rather than in every layout.
-let private PTRW = 4
+/// A FUNCTION, not a value, for the reason `layRefWord` is one: bound at module
+/// load it freezes at whatever the word was then, and a reference field in a
+/// record laid out at word 8 would take 4 bytes — so the field AFTER it starts
+/// inside it, and storing that field overwrites the pointer's high half.
+let private PTRW () = wordBytes
 
 /// A resolver from a type name to a [<Struct>] record's declared fields, or
 /// None for anything that is NOT a struct: the presence of an entry IS the
@@ -5619,7 +5629,7 @@ let rec private laySizeAlign (resolve : LayRes) (depth : int) (ty : string) : in
                 off <- ((off + fal - 1) / fal) * fal + fsz
                 if fal > al then al <- fal
             (((off + al - 1) / al) * al, al)
-        | None -> (PTRW, PTRW)
+        | None -> (PTRW (), PTRW ())
 
 /// every scalar-or-pointer LEAF of a field list, at absolute offsets starting
 /// from `baseOff`, with inline struct fields expanded in place. The GC tracer
@@ -7551,7 +7561,7 @@ let rec private structCmpW (ctx : LowCtx) (sh : CmpShape) (wa : LExpr) (wb : LEx
         let body =
             [ LSet (wReg r, structCmpW ctx esh (LLoad (W, LGet (wReg pa), HDR)) (LLoad (W, LGet (wReg pb), HDR)) None)
               LIf (LPrim (EqW, [ LGet (wReg r); LConstW 0 ]),
-                   [ LSet (wReg pa, LLoad (W, LGet (wReg pa), HDR + 4)); LSet (wReg pb, LLoad (W, LGet (wReg pb), HDR + 4)) ], []) ]
+                   [ LSet (wReg pa, LLoad (W, LGet (wReg pa), HDR + wordBytes)); LSet (wReg pb, LLoad (W, LGet (wReg pb), HDR + wordBytes)) ], []) ]
         LDo ([ LSet (wReg pa, wa); LSet (wReg pb, wb); LSet (wReg r, LConstW 0)
                LWhile (cond, body)
                LIf (LPrim (EqW, [ LGet (wReg r); LConstW 0 ]),
@@ -7602,7 +7612,7 @@ let rec private structEqW (ctx : LowCtx) (sh : CmpShape) (wa : LExpr) (wb : LExp
         let body =
             [ LSet (wReg r, structEqW ctx esh (LLoad (W, LGet (wReg pa), HDR)) (LLoad (W, LGet (wReg pb), HDR)) None)
               LIf (LGet (wReg r),
-                   [ LSet (wReg pa, LLoad (W, LGet (wReg pa), HDR + 4)); LSet (wReg pb, LLoad (W, LGet (wReg pb), HDR + 4)) ], []) ]
+                   [ LSet (wReg pa, LLoad (W, LGet (wReg pa), HDR + wordBytes)); LSet (wReg pb, LLoad (W, LGet (wReg pb), HDR + wordBytes)) ], []) ]
         LDo ([ LSet (wReg pa, wa); LSet (wReg pb, wb); LSet (wReg r, LConstW 1)
                LWhile (cond, body)
                LIf (LGet (wReg r),
@@ -7974,7 +7984,7 @@ let private patCondBinders (ctx : LowCtx) (pat : Pat) : (VarId * int) list =
         | PVar (v, sch) when dropped v sch -> Some (v, off)
         | _ -> None
     match pat with
-    | PCons (h, t) -> List.choose id [ pick HDR h; pick (HDR + 4) t ]
+    | PCons (h, t) -> List.choose id [ pick HDR h; pick (HDR + wordBytes) t ]
     | PTuple subs -> subs |> List.mapi (fun i p -> pick (HDR + wordBytes * i) p) |> List.choose id
     | PCtor (case, _, subs) ->
         // an INLINE case's slots are not four bytes apart: read each binder's
@@ -9825,9 +9835,9 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let evals = List.map2 (fun vr x -> LSet ({ Id = vr; RTy = vty }, storUnbox k (coreToLowE ctx x))) vregs xs
         let alloc =
             if gc then LCall ("$fpallocn", [ LConstW (gcArrTidReg ctx.LSt (storShape k) w FK_SCALAR_ARRAY); LConstW n ])
-            else LAlloc (LConstW (HDR + 4 + n * w))
+            else LAlloc (LConstW (HDR + wordBytes + n * w))
         let hdr = if gc then [] else [ LStore (W, LGet (wReg bs), 0, LConstW CID_ARRAY); LStore (W, LGet (wReg bs), HDR, LConstW n) ]
-        let stores = vregs |> List.mapi (fun i vr -> LStore (sty, LGet (wReg bs), HDR + 4 + i * w, LGet { Id = vr; RTy = vty }))
+        let stores = vregs |> List.mapi (fun i vr -> LStore (sty, LGet (wReg bs), HDR + wordBytes + i * w, LGet { Id = vr; RTy = vty }))
         LDo (evals @ [ LSet (wReg bs, alloc) ] @ hdr @ stores, LGet (wReg bs))
     | EIndex (k, arr, i) when (storLTy (storKindRes ctx.LSt k)).IsSome ->
         let k = storKindRes ctx.LSt k
@@ -9841,14 +9851,14 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         // check is there to pay for it
         if List.isEmpty (boundsGuardPeek ctx e) then
             LDo ([ LSet (wReg ir, (coreToLowE ctx i))
-                   LSet ({ Id = fv; RTy = vty }, LLoad (sty, LPrim (AddW, [ coreToLowE ctx arr; LPrim (MulW, [ LGet (wReg ir); LConstW w ]) ]), HDR + 4)) ],
+                   LSet ({ Id = fv; RTy = vty }, LLoad (sty, LPrim (AddW, [ coreToLowE ctx arr; LPrim (MulW, [ LGet (wReg ir); LConstW w ]) ]), HDR + wordBytes)) ],
                  storBox ctx k (LGet { Id = fv; RTy = vty }))
         else
         let ar = freshTmp ctx
         LDo ([ LSet (wReg ar, coreToLowE ctx arr)
                LSet (wReg ir, (coreToLowE ctx i)) ]
              @ boundsGuard ctx e ar ir
-             @ [ LSet ({ Id = fv; RTy = vty }, LLoad (sty, LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW w ]) ]), HDR + 4)) ],
+             @ [ LSet ({ Id = fv; RTy = vty }, LLoad (sty, LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW w ]) ]), HDR + wordBytes)) ],
              storBox ctx k (LGet { Id = fv; RTy = vty }))
     | EIndexSet (k, arr, i, v) when (storLTy (storKindRes ctx.LSt k)).IsSome ->
         let k = storKindRes ctx.LSt k
@@ -9859,7 +9869,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         if List.isEmpty (boundsGuardPeek ctx e) then
             LDo ([ LSet ({ Id = fv; RTy = vty }, storUnbox k (coreToLowE ctx v))
                    LSet (wReg ir, (coreToLowE ctx i))
-                   LStore (sty, LPrim (AddW, [ coreToLowE ctx arr; LPrim (MulW, [ LGet (wReg ir); LConstW w ]) ]), HDR + 4, LGet { Id = fv; RTy = vty }) ],
+                   LStore (sty, LPrim (AddW, [ coreToLowE ctx arr; LPrim (MulW, [ LGet (wReg ir); LConstW w ]) ]), HDR + wordBytes, LGet { Id = fv; RTy = vty }) ],
                  lowInt 0)
         else
         let ar = freshTmp ctx
@@ -9867,7 +9877,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                LSet (wReg ar, coreToLowE ctx arr)
                LSet (wReg ir, (coreToLowE ctx i)) ]
              @ boundsGuard ctx e ar ir
-             @ [ LStore (sty, LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW w ]) ]), HDR + 4, LGet { Id = fv; RTy = vty }) ],
+             @ [ LStore (sty, LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW w ]) ]), HDR + wordBytes, LGet { Id = fv; RTy = vty }) ],
              lowInt 0)
     // AN ARRAY LITERAL'S ELEMENT KINDS, which this used to drop. Without them
     // `lowObjR` falls to "every slot is a reference" and pushes each element
@@ -9892,13 +9902,13 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let ir = freshTmp ctx
         if List.isEmpty (boundsGuardPeek ctx e) then
             LDo ([ LSet (wReg ir, (coreToLowE ctx i)) ],
-                 (LLoad (I16, LPrim (AddW, [ coreToLowE ctx arr; LPrim (MulW, [ LGet (wReg ir); LConstW 2 ]) ]), HDR + 4)))
+                 (LLoad (I16, LPrim (AddW, [ coreToLowE ctx arr; LPrim (MulW, [ LGet (wReg ir); LConstW 2 ]) ]), HDR + wordBytes)))
         else
         let ar = freshTmp ctx
         LDo ([ LSet (wReg ar, coreToLowE ctx arr)
                LSet (wReg ir, (coreToLowE ctx i)) ]
              @ boundsGuard ctx e ar ir,
-             (LLoad (I16, LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW 2 ]) ]), HDR + 4)))
+             (LLoad (I16, LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW 2 ]) ]), HDR + wordBytes)))
     | EIndex (_, arr, i) ->
         if List.isEmpty (boundsGuardPeek ctx e) then
             LLoad (W, LPrim (AddW, [ coreToLowE ctx arr; LPrim (MulW, [ LPrim (AddW, [ (coreToLowE ctx i); LConstW 1 ]); LConstW wordBytes ]) ]), HDR)
@@ -9948,8 +9958,8 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         if gc then
             let r = freshTmp ctx
             LDo ([ LSet (wReg r, coreToLowE ctx arr); LCallVoidS ("$fppin", [ LGet (wReg r) ]) ],
-                 LPrim (AddW, [ LGet (wReg r); LConstW (HDR + 4) ]))
-        else LPrim (AddW, [ coreToLowE ctx arr; LConstW (HDR + 4) ])
+                 LPrim (AddW, [ LGet (wReg r); LConstW (HDR + wordBytes) ]))
+        else LPrim (AddW, [ coreToLowE ctx arr; LConstW (HDR + wordBytes) ])
     // Array.unpin clears the pin so the object may move again at the next
     // collection (temporary per-object pinning under mmc). No-op standalone.
     | EArrayUnpin (_, arr) ->
@@ -9975,7 +9985,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let it = freshTmp ctx
         let alloc =
             if gc then LCall ("$fpallocn", [ LConstW (gcArrTidReg ctx.LSt (storShape k) w FK_SCALAR_ARRAY); LGet (wReg cnt) ])
-            else LAlloc (LPrim (AddW, [ LConstW (HDR + 4); LPrim (MulW, [ LGet (wReg cnt); LConstW w ]) ]))
+            else LAlloc (LPrim (AddW, [ LConstW (HDR + wordBytes); LPrim (MulW, [ LGet (wReg cnt); LConstW w ]) ]))
         // `Array.zeroCreate` keeps a `$zero` marker whose zero is per-storage —
         // fill the raw scalar zero, NOT a mis-unboxed tagged 0 (which would read
         // a bogus address as if the slot were boxed).
@@ -9989,13 +9999,13 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         // an all-zero fill is a byte pattern, whatever the element width
         let stmts =
             if isZero then
-                header @ [ LMemFill (LPrim (AddW, [ LGet (wReg bs); LConstW (HDR + 4) ]), LConstW 0,
+                header @ [ LMemFill (LPrim (AddW, [ LGet (wReg bs); LConstW (HDR + wordBytes) ]), LConstW 0,
                                      LPrim (MulW, [ LGet (wReg cnt); LConstW w ])) ]
             else
                 header
                 @ [ LSet (wReg it, LConstW 0)
                     LWhile (LPrim (LtUW, [ LGet (wReg it); LGet (wReg cnt) ]),
-                            [ LStore (sty, LPrim (AddW, [ LGet (wReg bs); LPrim (MulW, [ LGet (wReg it); LConstW w ]) ]), HDR + 4, LGet { Id = fv; RTy = vty })
+                            [ LStore (sty, LPrim (AddW, [ LGet (wReg bs); LPrim (MulW, [ LGet (wReg it); LConstW w ]) ]), HDR + wordBytes, LGet { Id = fv; RTy = vty })
                               LSet (wReg it, LPrim (AddW, [ LGet (wReg it); LConstW 1 ])) ]) ]
         LDo (stmts, LGet (wReg bs))
     | EArrayCreate (_, n, init) ->
@@ -10009,7 +10019,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             // GC: the fill value may be a heap pointer live across the array
             // allocation — push it over the safepoint and read it back
             @ (if gc then spushCheckedAt "iv" (LGet (wReg iv)) else [])
-            @ [ LSet (wReg bs, (if gc then LCall ("$fpallocn", [ LConstW (gcTid ctx.LSt "arr" 4 FK_REF_ARRAY 2); LGet (wReg cnt) ]) else LAlloc (LPrim (AddW, [ LConstW (HDR + 4); LPrim (MulW, [ LGet (wReg cnt); LConstW 4 ]) ])))) ]
+            @ [ LSet (wReg bs, (if gc then LCall ("$fpallocn", [ LConstW (gcTid ctx.LSt "arr" 4 FK_REF_ARRAY 2); LGet (wReg cnt) ]) else LAlloc (LPrim (AddW, [ LConstW (HDR + wordBytes); LPrim (MulW, [ LGet (wReg cnt); LConstW 4 ]) ])))) ]
             @ (if gc then [ LSet (wReg iv, LCall ("$spop", [])) ] else [])
             @ (if gc then [] else [ LStore (W, LGet (wReg bs), 0, LConstW CID_ARRAY); LStore (W, LGet (wReg bs), HDR, LGet (wReg cnt)) ])
             @ [ LSet (wReg it, LConstW 0)
@@ -10520,7 +10530,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                LSet (wReg n, LConstW 0)
                LWhile (LPrim (NeW, [ LGet (wReg p); LConstW 0 ]),
                        [ LSet (wReg n, LPrim (AddW, [ LGet (wReg n); LConstW 1 ]))
-                         LSet (wReg p, LLoad (W, LGet (wReg p), HDR + 4)) ]) ],
+                         LSet (wReg p, LLoad (W, LGet (wReg p), HDR + wordBytes)) ]) ],
              (LGet (wReg n)))
     | EApp (EUnknown "failwith", [ msg ]) ->
         LDo ([ LThrow (lowFailure ctx (coreToLowE ctx msg)) ], lowInt 0)
@@ -12112,7 +12122,7 @@ and private coreToLowS (ctx : LowCtx) (e : Expr) : LStmt list =
     | _ -> [ LEval (coreToLowE ctx e) ]
 
 // allocate an object: the class-id descriptor at offset 0, then each slot at
-// HDR + 4*i. A fresh register holds the base, so nesting is safe with no
+// HDR + wordBytes*i. A fresh register holds the base, so nesting is safe with no
 // scratch pool — the IR gives every allocation its own register.
 // allocate a heap object of `n = List.length slots` words, `raw` of which are
 // leading non-pointer metadata (the union tag, a closure's kind+code-index)
@@ -12146,14 +12156,14 @@ and private lowGenericCons (ctx : LowCtx) (refMask : LExpr option) (hExpr : LExp
     let r = freshTmp ctx
     let rawBuild =
         gcPushAt "cons-t" (LGet (wReg tt))
-        @ [ LSet (wReg b, lowAllocSized ctx gcConsRawTid (HDR + 8)) ]
-        @ gcPopInto (LGet (wReg b)) (HDR + 4)
+        @ [ LSet (wReg b, lowAllocSized ctx gcConsRawTid (HDR + wordBytes + wordBytes)) ]
+        @ gcPopInto (LGet (wReg b)) (HDR + wordBytes)
         @ [ LStore (W, LGet (wReg b), HDR, LGet (wReg ht)); LSet (wReg r, LGet (wReg b)) ]
     let refBuild =
         gcPushAt "cons-h" (LGet (wReg ht))
         @ gcPushAt "cons-t2" (LGet (wReg tt))
-        @ [ LSet (wReg b, lowAllocSized ctx gcConsRefTid (HDR + 8)) ]
-        @ gcPopInto (LGet (wReg b)) (HDR + 4)
+        @ [ LSet (wReg b, lowAllocSized ctx gcConsRefTid (HDR + wordBytes + wordBytes)) ]
+        @ gcPopInto (LGet (wReg b)) (HDR + wordBytes)
         @ gcPopInto (LGet (wReg b)) HDR
         @ [ LSet (wReg r, LGet (wReg b)) ]
     // Evaluate the head, then the tail. The tail's evaluation may allocate and
@@ -12687,8 +12697,8 @@ and private lowBoxW (ctx : LowCtx) (kind : int) (wv : LExpr) : LExpr =
     let b = freshTmp ctx
     let k = if kind >= 1 && kind <= 9 then kind else 1
     let alloc =
-        if gc then lowAllocSized ctx (gcTid ctx.LSt ("w32k" + string k) (HDR + 4) FK_STRUCT 0) (HDR + 4)
-        else LAlloc (LConstW (HDR + 4))
+        if gc then lowAllocSized ctx (gcTid ctx.LSt ("w32k" + string k) (HDR + wordBytes) FK_STRUCT 0) (HDR + wordBytes)
+        else LAlloc (LConstW (HDR + wordBytes))
     let hdr = if gc then [] else [ LStore (W, LGet (wReg b), 0, LConstW (CID_BOX_BASE + k)) ]
     LDo (LSet (wReg b, alloc) :: hdr @ [ LStore (W, LGet (wReg b), HDR, wv) ], LGet (wReg b))
 
@@ -12990,7 +13000,7 @@ and private lowPatTest (ctx : LowCtx) (scrutReg : int) (fail : string) (pat : Pa
         let tt = freshTmp ctx
         LBreakIf (fail, LPrim (EqW, [ sc; LConstW 0 ]))
         :: (LSet (wReg th, LLoad (W, sc, HDR)) :: lowPatTest ctx th fail h)
-        @ (LSet (wReg tt, LLoad (W, sc, HDR + 4)) :: lowPatTest ctx tt fail tl)
+        @ (LSet (wReg tt, LLoad (W, sc, HDR + wordBytes)) :: lowPatTest ctx tt fail tl)
     // `[| p; q |]`: an array of exactly that LENGTH whose elements match. The
     // element kind (recorded by inference, carried like EIndex's) says how
     // wide a slot is and how to read it — a packed float array holds raw f64s,
@@ -13630,14 +13640,14 @@ and private lowMkCellW (ctx : LowCtx) (witExpr : LExpr) (v : LExpr) : LExpr =
     let tidS =
         gcTidRef ctx.LSt
             (if System.Environment.GetEnvironmentVariable "FPP_CELLDBG" = "1" then "cellWs@" + curFnDbg else "cell$s")
-            (HDR + 4) []
+            (HDR + wordBytes) []
     // FPP_CELLDBG=1: name the tid after the creating function, as lowMkCell
     // does — without it every witness-selected cell shares one tid and a
     // mis-kinded one cannot be traced back to its builder.
     let tidT =
         gcTid ctx.LSt
             (if System.Environment.GetEnvironmentVariable "FPP_CELLDBG" = "1" then "cellW@" + curFnDbg else "cell")
-            (HDR + 4) FK_TAGGED 1
+            (HDR + wordBytes) FK_TAGGED 1
     // FPP_CELLCHK2=1: the witness said RAW, so this cell's payload will never
     // be traced. If the value is a live heap object, the witness is wrong and
     // the pointer is about to become invisible to the collector.
@@ -13648,7 +13658,7 @@ and private lowMkCellW (ctx : LowCtx) (witExpr : LExpr) (v : LExpr) : LExpr =
             [ LCallVoidS ("$fpchkrawcell", [ LGet (wReg t); LConstW matchDbgSite ]) ]
         else []
     let rawBuild =
-        [ LSet (wReg b, lowAllocSized ctx tidS (HDR + 4))
+        [ LSet (wReg b, lowAllocSized ctx tidS (HDR + wordBytes))
           LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ] @ rawChk
     let refBuild =
         // FPP_CONSCHECK: print the witness's refMask beside the bad value. A
@@ -13669,7 +13679,7 @@ and private lowMkCellW (ctx : LowCtx) (witExpr : LExpr) (v : LExpr) : LExpr =
         // backtrace.
         chkStoreStmts t
         @ gcPushAt "cellW" (LGet (wReg t))
-        @ [ LSet (wReg b, lowAllocSized ctx tidT (HDR + 4)) ]
+        @ [ LSet (wReg b, lowAllocSized ctx tidT (HDR + wordBytes)) ]
         @ gcPopInto (LGet (wReg b)) HDR
     rootGenAround ctx
         (LDo ([ LSet (wReg t, v); LSet (wReg wr, witExpr)
@@ -13701,7 +13711,7 @@ and private lowMkCell (ctx : LowCtx) (kind : RefKind) (v : LExpr) : LExpr =
             let tid =
                 gcTidRef ctx.LSt
                     (if System.Environment.GetEnvironmentVariable "FPP_CELLDBG" = "1" then "cells@" + curFnDbg else "cell$s")
-                    (HDR + 4) []
+                    (HDR + wordBytes) []
             let t = freshTmp ctx
             // FPP_CELLCHK2=1: same check as the witness-selected path — a cell
             // built RAW never traces its payload, so a live object in it is a
@@ -13715,14 +13725,14 @@ and private lowMkCell (ctx : LowCtx) (kind : RefKind) (v : LExpr) : LExpr =
                     [ LCallVoidS ("$fpchkrawcell", [ LGet (wReg t); LConstW matchDbgSite ]) ]
                 else []
             rootGenAround ctx
-                (LDo ([ LSet (wReg t, v); LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ] @ rawChk, LGet (wReg b)))
+                (LDo ([ LSet (wReg t, v); LSet (wReg b, lowAllocSized ctx tid (HDR + wordBytes)); LStore (W, LGet (wReg b), HDR, LGet (wReg t)) ] @ rawChk, LGet (wReg b)))
         else
             // FPP_CELLDBG=1: one tid per (creating fn) so a runtime trace of a
             // mis-kinded cell names its creator via FPP_TIDDUMP
             let key = if System.Environment.GetEnvironmentVariable "FPP_CELLDBG" = "1" then "cell@" + curFnDbg else "cell"
-            let tid = gcTid ctx.LSt key (HDR + 4) FK_TAGGED 1
+            let tid = gcTid ctx.LSt key (HDR + wordBytes) FK_TAGGED 1
             rootGenAround ctx
-                (LDo (spushCheckedAt "cell" v @ [ LSet (wReg b, lowAllocSized ctx tid (HDR + 4)); LStore (W, LGet (wReg b), HDR, LCall ("$spop", [])) ], LGet (wReg b)))
+                (LDo (spushCheckedAt "cell" v @ [ LSet (wReg b, lowAllocSized ctx tid (HDR + wordBytes)); LStore (W, LGet (wReg b), HDR, LCall ("$spop", [])) ], LGet (wReg b)))
     else
         LDo ([ LSet (wReg b, LAlloc (LConstW 4)); LStore (W, LGet (wReg b), 0, v) ], LGet (wReg b))
 
@@ -13843,7 +13853,7 @@ and private lowClosure (ctx : LowCtx) (name : string) : LExpr =
                 // the SAME tid lowObjR interns for a 2-slot all-raw object
                 // (cid=3 CLO, n=2, raw=2, no ref offsets) — no captures, so
                 // nothing is scanned
-                let tid = gcTidRef st "s:3:2:2:ss" (HDR + 8) []
+                let tid = gcTidRef st "s:3:2:2:ss" (HDR + wordBytes + wordBytes) []
                 vecAdd st.GcCloData (sl, tid, tblIdx st.M name)
                 sl
         LLoad (W, LPrim (AddW, [ LGetGlobal "$roots"; LConstW (wordBytes * slot) ]), 0)
@@ -14539,14 +14549,14 @@ let rec private emitLowE (f : Fn) (e : LExpr) : unit =
         retCall f sym
     | LCallIndirect (_, fp, args) ->
         // (env, arg) -> result through table 0: the closure IS the env, and
-        // the code index is the word at closure + HDR + 4 (after the class-id
+        // the code index is the word at closure + HDR + wordBytes (after the class-id
         // header and the kind word). `fp` must be a pure LGet (Core->LowIR
         // binds the closure into a register first), so emitting it twice — once
         // as env, once for the index load — is side-effect free. Stack: env,
         // arg, table-index, then call_indirect.
         emitLowE f fp
         for a in args do emitLowE f a
-        emitLowE f (LLoad (W, fp, HDR + 4))
+        emitLowE f (LLoad (W, fp, HDR + wordBytes))
         callIndirect f "$lclo"
     | LCallIdx (nparams, fnidx, args) ->
         // interface dispatch: the args (receiver first), then the table index,
@@ -16979,7 +16989,13 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                && (cs |> List.exists (fun (_, tys) -> worth tys)) then
                 let flat = vecNew<string * int> ()
                 for cn, tys in cs do
-                    let fs2 = ("$tag", "int") :: (tys |> List.mapi (fun i t -> "Item" + string (i + 1), t))
+                    // the tag is stored and read as ONE UNIFORM WORD (`LStore
+                    // (W, …)` at `tagOff`), so it must be LAID OUT as one. As
+                    // `int` it took four bytes, which is the same thing on
+                    // wasm32 and at word 8 puts Item1 inside the tag's high
+                    // half — the payload store then wrecked the tag and the
+                    // tag store wrecked the payload.
+                    let fs2 = ("$tag", "nativeint") :: (tys |> List.mapi (fun i t -> "Item" + string (i + 1), t))
                     dictSet st.CasePod cn (layoutDeclWith (layResOf st) fs2)
                     vecAdd flat (cn, (match dictTryFind st.UnionTag cn with Some t -> t | None -> 0))
                 dictSet st.UnionFlat uname (vecToList flat)
@@ -17993,10 +18009,10 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         // $isBuiltinSeq at runtime and routed to the built-in array iterator
         // rather than an (absent) IEnumerable vtable row.
         vecAdd st.TidCid (gcArrTid, CID_ARRAY)
-        gcFloatTid <- gcTid st "f64" (HDR + 8) FK_STRUCT 0
-        gcInt64Tid <- gcTid st "i64" (HDR + 8) FK_STRUCT 0
+        gcFloatTid <- gcTid st "f64" (HDR + wordBytes + wordBytes) FK_STRUCT 0
+        gcInt64Tid <- gcTid st "i64" (HDR + wordBytes + wordBytes) FK_STRUCT 0
         for k in 1 .. 9 do
-            gcBoxwTids.[k] <- gcTid st ("w32k" + string k) (HDR + 4) FK_STRUCT 0
+            gcBoxwTids.[k] <- gcTid st ("w32k" + string k) (HDR + wordBytes) FK_STRUCT 0
         // map the scalar-box tids so `:? float` / `:? int64` / `:? string`
         // read their class-ids through $t2c under the reactor — unmapped
         // tids read cid 0 and every scalar type test answered false
@@ -18004,25 +18020,25 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         vecAdd st.TidCid (gcFloatTid, CID_FLOAT)
         vecAdd st.TidCid (gcInt64Tid, CID_INT64)
         for k in 1 .. 9 do vecAdd st.TidCid (gcBoxwTids.[k], CID_BOX_BASE + k)
-        gcListTid <- gcTid st "s:2:2:0" (HDR + 8) FK_TAGGED 1
+        gcListTid <- gcTid st "s:2:2:0" (HDR + wordBytes + wordBytes) FK_TAGGED 1
         // map the uniform cons tid to CID_LIST so $isBuiltinSeq recognises it
         // (the FK_STRUCT per-refmap cons variants register their own mapping)
         vecAdd st.TidCid (gcListTid, CID_LIST)
         // the two witness-selected cons shapes ([head@HDR][tail@HDR+4])
-        gcConsRawTid <- gcTidRef st "cons$raw" (HDR + 8) [ HDR + 4 ]
+        gcConsRawTid <- gcTidRef st "cons$raw" (HDR + wordBytes + wordBytes) [ HDR + wordBytes ]
         vecAdd st.TidCid (gcConsRawTid, CID_LIST)
-        gcConsRefTid <- gcTidRef st "cons$ref" (HDR + 8) [ HDR; HDR + 4 ]
+        gcConsRefTid <- gcTidRef st "cons$ref" (HDR + wordBytes + wordBytes) [ HDR; HDR + wordBytes ]
         vecAdd st.TidCid (gcConsRefTid, CID_LIST)
         // the built-in list iterator: [remaining][current], both scanned as
         // tagged words (start=1) so a ref element is rooted and a tagged int skipped
         // both words are CONS-CELL pointers (remaining tail, current cons) —
         // never a raw scalar — so trace both and never scan a head value
-        gcIterTid <- gcTidRef st "iter" (HDR + 8) [ HDR; HDR + 4 ]
+        gcIterTid <- gcTidRef st "iter" (HDR + wordBytes + wordBytes) [ HDR; HDR + wordBytes ]
         // the built-in ARRAY iterator: [array][index]. The array (HDR) is a real
         // pointer the collector must trace+update; the index (HDR+4) is a raw int
         // (NEVER scanned), so an FK_STRUCT with refoffs = [HDR] only. Distinct tid
         // from the list iterator so MoveNext/Current pick the index-based path.
-        gcArrIterTid <- gcTidRef st "arriter" (HDR + 8) [ HDR ]
+        gcArrIterTid <- gcTidRef st "arriter" (HDR + wordBytes + wordBytes) [ HDR ]
         // a root slot for the vtable array pointer (filled at startup)
         st.VtSlot <- st.RootNext
         st.RootNext <- st.RootNext + 1
@@ -19310,7 +19326,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                      vecToList capturedInits
                      |> List.filter (fun nm -> (dictTryFind st.StmtInits nm).IsNone)
                      |> List.map (fun nm -> nm, dictTryFind gcGlobalSlots nm)
-                   MGlobalSlots = dictPairs gcGlobalSlots })
+                   MGlobalSlots = dictPairs gcGlobalSlots
+                   MCloData = vecToList st.GcCloData })
     let bytes = assembleWith m pages st.UsesExn ""
     if not (isNull (System.Environment.GetEnvironmentVariable "FPP_LINWARN")) then
         for w in vecToList st.Warnings do eprintfn "LINWARN %s" w
@@ -19364,7 +19381,8 @@ let captureProgramLowIR (emit : unit -> byte[] * string list) : LModule * string
                 { MFuncs = vecToList capturedFuncs; MGlobals = []; MStrConsts = []
                   MTids = []; MInits = []; MRootSlots = 0; MFnTable = []
                   MStrTid = 0; MByteTid = 0; MScratchBytes = 0
-                  MTiData = []; MTiIdx = []; MWord = wordBytes; MInitStore = []; MGlobalSlots = [] }
+                  MTiData = []; MTiIdx = []; MWord = wordBytes; MInitStore = []; MGlobalSlots = []
+                  MCloData = [] }
         m, errs
     finally
         captureLowIR <- false

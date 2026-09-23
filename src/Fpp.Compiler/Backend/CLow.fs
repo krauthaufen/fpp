@@ -198,6 +198,11 @@ let private wordLit (v : int) : string =
     if v >= 0 then string v + "u"
     else "(uintptr_t)" + string v
 
+/// The target's pointer width, set once by `emitModule` from `MWord`. A
+/// closure's code index sits one word past its header, so the emitter needs
+/// the same number the lowering used.
+let mutable private cword = 4
+
 let rec private expr (b : CBuf) (e : LExpr) : string =
     match e with
     | LConstW v -> wordLit v
@@ -228,9 +233,21 @@ let rec private expr (b : CBuf) (e : LExpr) : string =
         // a plain call. C compilers turn a self tail call into a loop at -O2,
         // and correctness never depended on the transfer — only stack depth.
         cname f + "(" + String.concat ", " (List.map (expr b) xs) + ")"
-    | LCallIndirect (tys, f, xs) ->
-        "((" + fnPtrTy tys + ")(" + expr b f + "))("
-        + String.concat ", " (List.map (expr b) xs) + ")"
+    | LCallIndirect (_, f, xs) ->
+        // A CLOSURE CALL, not a call through a function pointer. `f` is the
+        // closure OBJECT: it is passed as the first (env) argument, and the
+        // code index is the word at `f + HDR + word` — an index into the code
+        // table, which is why this goes through FPP_FNTAB exactly as LCallIdx
+        // does. Casting `f` itself to a function pointer (what this used to
+        // do) called the heap object as if it were code, and dropped the env.
+        //
+        // `f` is a pure LGet by construction (Core->LowIR binds the closure to
+        // a register first), so emitting it twice is side-effect free — the
+        // same property the wasm emitter relies on.
+        let fe = expr b f
+        let idx = "(*(uintptr_t *)((char *)(" + fe + ") + " + string (cword + cword) + "))"
+        "((" + fnPtrTy (List.replicate (1 + List.length xs) W) + ")FPP_FNTAB[" + idx + "])("
+        + String.concat ", " (fe :: List.map (expr b) xs) + ")"
     | LCallIdx (n, i, xs) ->
         "((" + fnPtrTy (List.replicate n W) + ")FPP_FNTAB[" + expr b i + "])("
         + String.concat ", " (List.map (expr b) xs) + ")"
@@ -459,6 +476,7 @@ let emitFunc (f : LFunc) : string list =
 /// (a collected heap has no data segment to point into), then run the module
 /// initialisers in order.
 let emitModule (md : LModule) : string list =
+    cword <- md.MWord
     emittedNames <- dictNew ()
     for f in md.MFuncs do dictSet emittedNames f.LName true
     globalSlots <- dictNew ()
@@ -665,6 +683,15 @@ let emitModule (md : LModule) : string list =
             // the payload starts after the header AND the length — two WORDS,
             // which is 16 bytes at word 8, not the 8 a 32-bit target sees
             line b ("*(uint16_t *)(t + " + string (2 * md.MWord + 2 * j) + ") = " + string u + ";")
+        line b ("FPP_ROOTS[" + string slot + "] = (fpprt_ref)t;")
+    // CAPTURE-FREE CLOSURE SINGLETONS, startup data exactly as the constants
+    // are: `[kind=2][code index]` after the header, into the closure's own
+    // root slot. Nothing in a function BODY builds these — the body only reads
+    // the slot — so leaving them out is a null closure that is called through.
+    for (slot, tid, codeIdx) in md.MCloData do
+        line b ("t = (uintptr_t)fpprt_alloc(" + string tid + ");")
+        line b ("*(uintptr_t *)(t + " + string md.MWord + ") = 2u;")
+        line b ("*(uintptr_t *)(t + " + string (2 * md.MWord) + ") = " + string codeIdx + "u;")
         line b ("FPP_ROOTS[" + string slot + "] = (fpprt_ref)t;")
     b.Indent <- 0
     line b "}"
