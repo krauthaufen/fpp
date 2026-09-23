@@ -556,6 +556,9 @@ let mutable private capturedTiIdx : (int * int) list = []
 /// empty is a witness recovered at offset 0.
 let private capturedIntArrays = vecNew<int * int list> ()
 let private capturedCmpInfo = vecNew<int * int> ()
+/// a struct global's LEAF TARGETS, keyed by its initialiser: (global, root
+/// slot if it holds a reference, byte offset in the materialised object, width)
+let private capturedInitLeaves = dictNew<string, (string * int option * int * LTy) list> ()
 /// FPP_MATCHDBG site counter: each match fallthrough gets an id the runtime
 /// prints, so a trap names the match rather than an address.
 let mutable private matchDbgSite = 0
@@ -17644,8 +17647,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
              | None -> ())
             // a BY-VALUE struct global: one typed global per field
             (match structTyName st s.Body with
-             | Some tn when structGlobalLeaves -> dictSet globalStructTy (gl v) tn
-             | _ -> ())
+             | Some tn -> dictSet globalStructTy (gl v) tn
+             | None -> ())
             // a RAW-scalar top-level binding (int/bool/char) stays in its
             // unscanned wasm global — an even int in the SCANNED root table
             // reads as a bogus pointer. Only ref/generic globals take a root
@@ -18947,7 +18950,38 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
             if v.Name = "_it" then dictSet st.StmtInits (gl v) true
             (if System.Environment.GetEnvironmentVariable "FPP_GINIT" = "1" then
                 eprintfn "GINIT %s = %s at %s:%d" (gl v) v.Name v.Path v.Offset)
+            // A CAPTURE lowers the init as an ORDINARY value — a materialised
+            // struct object — and records where each leaf goes. The wasm form
+            // leaves the leaves on the value stack for the callback below, and
+            // LowIR has no multi-value return to carry that, so a second
+            // emitter saw one leaf stored and the rest left zero.
+            (if captureLowIR then
+                match structG with
+                | Some tn ->
+                    // `structAbiOf` ALREADY carries each leaf's absolute offset
+                    // and width, nested structs spliced in place — asking the
+                    // declared-field map instead missed every dotted leaf
+                    // ("STurn.X") and read them all at the header.
+                    (match structAbiOf st tn with
+                     | Some abi ->
+                         // the ABI's LTy is the REGISTER type — a four-byte
+                         // int rides a `W` register — and this read is out of
+                         // MEMORY, so the width comes from the leaf's own
+                         // storage: read as a word, `VA` swallowed `VB`.
+                         let leaves =
+                             abi |> List.map (fun (fn2, off, lty, k) ->
+                                 let slotTy = match storLTy k with Some (t, _) -> t | None -> lty
+                                 (gl v + "$" + fn2, dictTryFind gcGlobalSlots (gl v + "$" + fn2), off, slotTy))
+                         dictSet capturedInitLeaves (gl v) leaves
+                     | None -> ())
+                | None -> ())
+            let structG0 = structG
+            let structG = if captureLowIR then None else structG
             emitFuncLow st m (gl v) (dictNew ()) true initSig [] [] structG [] [] valConstWits [] [] rhs (fun f ->
+                // a CAPTURE run's wasm bytes are thrown away — only the LowIR
+                // is kept — so the object this init now returns is simply
+                // dropped here, and the C emitter unpacks it into the leaves
+                if captureLowIR && structG0.IsSome then ins f "drop" else
                 // GC: the init's result is on the stack — stash it via the
                 // dedicated $gstash global, then store into the root slot
                 match structG, (if gc then dictTryFind st.GlobalSlot (key v) else None) with
@@ -19440,7 +19474,10 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                    MInitStore =
                      vecToList capturedInits
                      |> List.filter (fun nm -> (dictTryFind st.StmtInits nm).IsNone)
-                     |> List.map (fun nm -> nm, dictTryFind gcGlobalSlots nm)
+                     |> List.map (fun nm ->
+                         match dictTryFind capturedInitLeaves nm with
+                         | Some ls -> nm, MSLeaves ls
+                         | None -> nm, MSSlot (dictTryFind gcGlobalSlots nm))
                    MGlobalSlots = dictPairs gcGlobalSlots
                    MCloData = vecToList st.GcCloData
                    MIntArrays = vecToList capturedIntArrays
@@ -19507,6 +19544,7 @@ let captureProgramLowIR (emit : unit -> byte[] * string list) : LModule * string
     vecClear capturedInits
     vecClear capturedIntArrays
     vecClear capturedCmpInfo
+    for k, _ in dictPairs capturedInitLeaves do dictRemove capturedInitLeaves k
     capturedModule <- None
     try
         let _, errs = emit ()

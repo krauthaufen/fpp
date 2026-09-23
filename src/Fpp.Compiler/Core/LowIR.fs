@@ -194,6 +194,13 @@ type LFunc =
 /// bodies. The wasm emitter builds each of these into its module directly;
 /// captured here so a second emitter (the C backend) can build the same
 /// things its own way without re-deriving any of them.
+/// Where an initialiser's result goes. See `MInitStore`.
+type MStore =
+    | MSSlot of int option
+    /// (target global, its root slot if it holds a reference, byte offset in
+    /// the materialised object, slot width)
+    | MSLeaves of (string * int option * int * LTy) list
+
 type LModule =
     { MFuncs : LFunc list
       /// module-level mutable slots, by name
@@ -238,10 +245,14 @@ type LModule =
       /// a callback outside the body, so a backend reading only the body sees
       /// a value computed and dropped — which is exactly what left a record
       /// global read but never assigned.
-      ///   `Some slot` — into that root-table slot (it holds a reference)
-      ///   `None`      — into the plain global of the same name
+      ///   `MSSlot (Some s)` — into that root-table slot (it holds a reference)
+      ///   `MSSlot None`      — into the plain global of the same name
+      ///   `MSLeaves …`       — a BY-VALUE STRUCT global, which is one global
+      ///                        per leaf: the initialiser hands back a
+      ///                        materialised object and each leaf is read out
+      ///                        of it at its own offset and width.
       /// An initialiser that is a STATEMENT stores nothing and is absent.
-      MInitStore : (string * int option) list
+      MInitStore : (string * MStore) list
       /// globals that live in the TRACED ROOT TABLE rather than in a plain
       /// module slot — anything holding a reference, so a collection can find
       /// and update it. `LGetGlobal`/`LSetGlobal` name them the same way

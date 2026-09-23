@@ -901,6 +901,7 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "    return fpp_wstr_of_units(buf, (uintptr_t)w); }"
     L "static uintptr_t fpp_wstr_of_char(uintptr_t c){ uint16_t u = (uint16_t)c; return fpp_wstr_of_units(&u, 1); }"
     L "static uintptr_t fpp_cidof_(uintptr_t);"
+    L "static uintptr_t fpp_info_(uintptr_t);"
     L "static uintptr_t fpp_vtslot_(uintptr_t, int);"
     L "static uintptr_t fpp_vcall2_(uintptr_t, uintptr_t, uintptr_t);"
     L "static uintptr_t fpp_realrow_(uintptr_t);"
@@ -977,15 +978,23 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "    *(uintptr_t *)(it + 2*FPPW) = rem;"
     L "    *(uintptr_t *)(it + FPPW) = fpp_ld_(rem, 2*FPPW);"
     L "    return 1; }"
+    // THE ELEMENT'S SIGNEDNESS COMES FROM ITS SHAPE INFO. A four-byte slot read
+    // as `uint32_t` hands a negative `int` back as 2147483648 — free on wasm32,
+    // where the element IS the word and there is no extension to choose. The
+    // scalar CODE the info word already carries is exactly the element kind
+    // (4 = int, 5 = uint32, 6/7 = int16/uint16, 8/9 = byte/sbyte).
     L "static uintptr_t fpp_wliter_cur(uintptr_t it){"
     L "    if (fpp_isarriter_(it)) {"
     L "        uintptr_t arr = fpp_ld_(it, FPPW), idx = fpp_ld_(it, 2*FPPW);"
     L "        uintptr_t st = fpp_arrstride_(arr), a = arr + 2*FPPW + st * idx;"
-    L "        if (st == FPPW) return fpp_ld_(a, 0);"
+    L "        int code = (int)(fpp_info_((uint32_t)(fpp_ld_(arr, 0) >> 1)) >> 10);"
+    L "        if (st == FPPW && code != 5) return fpp_ld_(a, 0);"
     L "        if (st == 8) { int64_t v; memcpy(&v, (void *)a, 8); return (uintptr_t)v; }"
-    L "        if (st == 2) { uint16_t v; memcpy(&v, (void *)a, 2); return v; }"
-    L "        if (st == 1) return *(uint8_t *)a;"
-    L "        { uint32_t v; memcpy(&v, (void *)a, 4); return v; } }"
+    L "        if (st == 2) { if (code == 6) { int16_t v; memcpy(&v, (void *)a, 2); return (uintptr_t)(intptr_t)v; }"
+    L "                       { uint16_t v; memcpy(&v, (void *)a, 2); return v; } }"
+    L "        if (st == 1) { if (code == 9) return (uintptr_t)(intptr_t)*(int8_t *)a; return *(uint8_t *)a; }"
+    L "        if (code == 5) { uint32_t v; memcpy(&v, (void *)a, 4); return v; }"
+    L "        { int32_t v; memcpy(&v, (void *)a, 4); return (uintptr_t)(intptr_t)v; } }"
     L "    return fpp_ld_(fpp_ld_(it, 2*FPPW), FPPW); }"
     L "static uintptr_t fpp_wisbuiltinseq(uintptr_t v){"
     L "    uintptr_t c;"
@@ -1407,7 +1416,13 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // ("t.fpp:192"). The two lists are the same globals under two spellings,
     // so the site-named ones are dead here — harmless — but a target missing
     // from both is an undeclared identifier and the module does not compile.
-    for (nm, _) in md.MInitStore do dictSet globals nm true
+    for (nm, st2) in md.MInitStore do
+        dictSet globals nm true
+        // a struct global's LEAVES are globals too, and one the program only
+        // ever writes is named by no expression the IR walk can see
+        match st2 with
+        | MSLeaves ls -> for (g2, sl, _, _) in ls do (if sl.IsNone then dictSet globals g2 true)
+        | MSSlot _ -> ()
     // the backend's OWN globals. Walking the IR finds the ones lowered code
     // names, but these are set up by the startup and read by hand-written
     // helpers, so nothing in the captured tree mentions them.
@@ -1446,10 +1461,12 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     for f in md.MFuncs do dictSet initRes f.LName f.LResult
     for (nm, store) in md.MInitStore do
         match store with
-        | None -> (match dictTryFind initRes nm with
-                   | Some t when t <> W -> dictSet gTy nm t
-                   | _ -> ())
-        | Some _ -> ()
+        | MSSlot None -> (match dictTryFind initRes nm with
+                          | Some t when t <> W -> dictSet gTy nm t
+                          | _ -> ())
+        | MSSlot (Some _) -> ()
+        // a struct global's leaves carry their own widths
+        | MSLeaves ls -> for (g2, sl, _, t) in ls do (if sl.IsNone && t <> W then dictSet gTy g2 t)
     for g, _ in dictPairs globals do
         if g <> "$roots" && g <> "$sp" && (dictTryFind globalSlots g).IsNone then
             let t = match dictTryFind gTy g with Some t -> t | None -> W
@@ -1606,11 +1623,22 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // but never assigned, and every program that built one faulted on a null.
     for i in md.MInits do
         match md.MInitStore |> List.tryPick (fun (n, sl) -> if n = i then Some sl else None) with
-        | Some (Some slot) ->
+        | Some (MSSlot (Some slot)) ->
             // the global holds a REFERENCE, so it lives in the traced root
             // table rather than in a C global
             line b ("FPP_ROOTS[" + string slot + "] = (fpprt_ref)" + cname i + "();")
-        | Some None -> line b ("g_" + cident i + " = " + cname i + "();")
+        | Some (MSSlot None) -> line b ("g_" + cident i + " = " + cname i + "();")
+        // A BY-VALUE STRUCT GLOBAL IS ONE GLOBAL PER LEAF. The capture lowers
+        // its initialiser as a plain object — LowIR has no multi-value return
+        // — so unpack that object into the leaves here, at their own widths.
+        | Some (MSLeaves ls) ->
+            line b ("{ uintptr_t o = " + cname i + "();")
+            for (g2, sl, off, t) in ls do
+                let rd = "(*(" + cTy t + " *)((char *)o + " + string off + "))"
+                match sl with
+                | Some slot -> line b ("  FPP_ROOTS[" + string slot + "] = (fpprt_ref)" + rd + ";")
+                | None -> line b ("  g_" + cident g2 + " = " + rd + ";")
+            line b "}"
         | None -> line b (cname i + "();")
     line b "return 0;"
     b.Indent <- 0
