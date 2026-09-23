@@ -247,6 +247,10 @@ type LModule =
       MInt64Tid : int
       /// the REF-array tid, which `String.Split` hands back
       MArrTid : int
+      /// the tid of a CHAR array. Its element is a uniform WORD — `char` has
+      /// no inline storage form, so every reader indexes one by the word —
+      /// which on wasm32 makes it the int array and at word 8 does not.
+      MCharArrTid : int
       /// the two built-in iterator shapes: `[array][index]` and
       /// `[remaining][current]`. A list has no IEnumerable vtable row, so the
       /// enumerator protocol over one lands on these.

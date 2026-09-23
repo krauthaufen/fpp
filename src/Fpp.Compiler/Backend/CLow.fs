@@ -606,6 +606,7 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "    return neg ? -acc : acc; }"
     L ("#define FPP_STRTID " + string md.MStrTid)
     L ("#define FPP_INTTID " + string md.MIntTid)
+    L ("#define FPP_CHARARRTID " + string md.MCharArrTid)
     L ("#define FPP_ARRTID " + string md.MArrTid)
     L "extern double floor(double);"
     L "static double fpp_floor(double x){ return floor(x); }"
@@ -694,9 +695,9 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L " * scalar element tid also keeps the collector off them */"
     L "static uintptr_t fpp_wstr_chars(uintptr_t s){"
     L "    uintptr_t n = fpp_slen_(s), i, r;"
-    L "    fpp_spush(s); r = (uintptr_t)fpprt_alloc_array(FPP_INTTID, n); s = fpp_spop();"
+    L "    fpp_spush(s); r = (uintptr_t)fpprt_alloc_array(FPP_CHARARRTID, n); s = fpp_spop();"
     L "    for (i = 0; i < n; i++)"
-    L "        ((uint32_t *)(r + 2*FPPW))[i] = fpp_sun_(s)[i];"
+    L "        ((uintptr_t *)(r + 2*FPPW))[i] = fpp_sun_(s)[i];"
     L "    return r; }"
     L "static uintptr_t fpp_wstr_pad(uintptr_t s, uintptr_t w, uintptr_t pc, uintptr_t right){"
     L "    uintptr_t n = fpp_slen_(s), out = n > w ? n : w, pad = out - n, i, r;"
@@ -741,7 +742,7 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "    uintptr_t n, j;"
     L "    if (cs & 1) return (uintptr_t)(((intptr_t)cs) >> 1) == (uintptr_t)c;"
     L "    n = fpp_ld_(cs, FPPW);"
-    L "    for (j = 0; j < n; j++) if (((uint32_t *)(cs + 2*FPPW))[j] == c) return 1;"
+    L "    for (j = 0; j < n; j++) if (((uintptr_t *)(cs + 2*FPPW))[j] == (uintptr_t)c) return 1;"
     L "    return 0; }"
     L "static uintptr_t fpp_wstr_trim_start_chars(uintptr_t s, uintptr_t cs){"
     L "    uintptr_t n = fpp_slen_(s), a = 0;"

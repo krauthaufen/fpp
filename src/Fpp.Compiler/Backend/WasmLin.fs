@@ -512,6 +512,7 @@ let mutable private nameOf : Dict<string, string> = dictNew ()
 let mutable private gcStrTid = 0
 let mutable private gcByteTid = 0
 let mutable private gcIntTid = 0
+let mutable private gcCharArrTid = 0
 // a ref-array tid baked for the hand-emitted $str_split_char helper (which has
 // no LowCtx to call gcTid); registered eagerly beside the string/byte tids
 let mutable private gcArrTid = 0
@@ -10549,7 +10550,10 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         let ts = freshTmp ctx
         let ti = freshTmp ctx
         LDo ([ LSet (wReg ts, coreToLowE ctx s); LSet (wReg ti, (coreToLowE ctx start)) ],
-             LCall ("$strsub", [ LGet (wReg ts); LGet (wReg ti); LPrim (SubW, [ LLoad (W, LGet (wReg ts), 4); LGet (wReg ti) ]) ]))
+             // the length word sits ONE WORD past the header, which is 4 only
+             // while the word is — read at a fixed 4 it straddles the header
+             // at word 8 and the length came back with the tid in its high half
+             LCall ("$strsub", [ LGet (wReg ts); LGet (wReg ti); LPrim (SubW, [ LLoad (W, LGet (wReg ts), HDR); LGet (wReg ti) ]) ]))
     | EApp (EUnknown "$listLength", [ l ]) ->
         // walk the cons cells ([cid][head][tail], null = 0) counting nodes
         let p = freshTmp ctx
@@ -18037,6 +18041,14 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         gcStrTid <- gcTid st "str" 2 FK_SCALAR_ARRAY 0
         gcByteTid <- gcTid st "byte" 1 FK_SCALAR_ARRAY 0
         gcIntTid <- gcTid st "int" 4 FK_SCALAR_ARRAY 0
+        // A CHAR ARRAY'S ELEMENT IS A UNIFORM WORD, not four bytes: `char` has
+        // no inline storage form (TypeInfo), so every reader indexes one by the
+        // word. On wasm32 that IS the int array, which is why `$str_chars`
+        // builds one; at word 8 the two part company and the reader would take
+        // two chars for one. Registered only when it differs, so the wasm
+        // module is byte-for-byte what it was.
+        gcCharArrTid <- (if wordBytes = 4 then gcIntTid
+                         else gcTid st "chars" wordBytes FK_SCALAR_ARRAY 0)
         gcArrTid <- gcTid st "arr" wordBytes FK_REF_ARRAY 2
         // map the ref-array tid to CID_ARRAY so a dynamically seq-typed array
         // (e.g. `(x.ToArray() :> seq).GetEnumerator()`) is recognised by
@@ -19383,6 +19395,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                    MFloatTid = gcFloatTid
                    MInt64Tid = gcInt64Tid
                    MArrTid = gcArrTid
+                   MCharArrTid = gcCharArrTid
                    MArrIterTid = gcArrIterTid
                    MIterTid = gcIterTid
                    MListTids = [ gcConsRawTid; gcConsRefTid; gcListTid ]
@@ -19454,7 +19467,8 @@ let captureProgramLowIR (emit : unit -> byte[] * string list) : LModule * string
                   MStrTid = 0; MByteTid = 0; MScratchBytes = 0
                   MTiData = []; MTiIdx = []; MWord = wordBytes; MInitStore = []; MGlobalSlots = []
                   MCloData = []; MIntArrays = []; MIntTid = 0; MFloatTid = 0
-                  MInt64Tid = 0; MArrTid = 0; MArrIterTid = 0; MIterTid = 0; MListTids = []; MBoxwTids = []
+                  MInt64Tid = 0; MArrTid = 0; MCharArrTid = 0; MArrIterTid = 0
+                  MIterTid = 0; MListTids = []; MBoxwTids = []
                   MCmpTblSlot = 0; MCidEqSlot = 0
                   MFirstUserCid = 0; MVtSlots = 0; MTiCid = 0; MTiVtable = 0
                   MTiInline = 0; MTiNFields = 0; MTiFields = 0; MTiLoadKind = 0 }
