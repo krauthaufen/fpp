@@ -48,6 +48,16 @@ open Fpp.Backend.EmitBin
 /// for 8 on a 64-bit host. The fixpoint is the guard: at 4 the emitted bytes
 /// must not change at all.
 let mutable wordBytes = 4
+/// Emit the INLINE ALLOCATION fast path? It bumps the collector's own pointer
+/// and writes its mark-byte metadata directly — a replication of Whippet's
+/// internals (4 MiB block, 16-byte granule, metadata at block base + offset
+/// >> 4) that is only correct if the collector is laid out exactly that way.
+/// It is, for the wasm reactor this was written against. The C backend links
+/// a NATIVELY built collector, where that is an assumption rather than a
+/// fact, so it takes the slow path — `fpprt_alloc` is correct by
+/// construction. Turn it on there only once the layout is verified, not
+/// before: getting it wrong corrupts the heap silently.
+let mutable inlineAlloc = true
 /// bytes: the descriptor-pointer header. It HOLDS a header word, so it is one
 /// word wide — 4 on wasm32, 8 native.
 let mutable private HDR = 4
@@ -12594,7 +12604,7 @@ and private lowAllocSized (ctx : LowCtx) (tid : int) (size : int) : LExpr =
                         [ LCallVoidS ("$eprints", [ LCall ("$str_of_int", [ LConstW (9000000 + site) ]) ])
                           LTrap ], []) ],
                  LGet (wReg rr))
-    if not gc || size <= 0 || size > 8192 then slow
+    if not gc || not inlineAlloc || size <= 0 || size > 8192 then slow
     else
         let granules = (size + 15) / 16
         let rounded = granules * 16
@@ -15216,7 +15226,7 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                 // honest answer is the UNKNOWN witness rather than a wild
                 // pointer.
                 let untagged = LPrim (SubW, [ LGet (wReg r); LConstW 1 ])
-                [ LSet (wReg r, LLoad (W, LPrim (AddW, [ LGet (wReg selfReg); LPrim (AddW, [ LGet (wReg wbReg); LConstW (4 * j) ]) ]), 0))
+                [ LSet (wReg r, LLoad (W, LPrim (AddW, [ LGet (wReg selfReg); LPrim (AddW, [ LGet (wReg wbReg); LConstW (wordBytes * j) ]) ]), 0))
                   LIf (LPrim (AndW,
                               [ LPrim (AndW, [ LPrim (AndW, [ LGet (wReg r); LConstW 1 ])
                                                LPrim (GeUW, [ untagged; LGetGlobal "$ti" ]) ])
@@ -15486,7 +15496,7 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                 [ LSet (wReg slotReg, LPrim (AddW, [ LGetGlobal "$roots"; LGetGlobal "$sp" ]))
                   LStore (W, LGet (wReg slotReg), 0, LGet (wReg pvReg))
                   LSetGlobal ("$sp", LPrim (AddW, [ LGetGlobal "$sp"; LConstW wordBytes ])) ]))
-            let pop = LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW (4 * List.length rootParams) ]))
+            let pop = LSetGlobal ("$sp", LPrim (SubW, [ LGetGlobal "$sp"; LConstW (wordBytes * List.length rootParams) ]))
             let inner = if scalarRet then flatUnbox retTy bodyLow0 else bodyLow0
             retUnboxed <- scalarRet
             wrapPre <- preamble @ pushes
@@ -15592,6 +15602,9 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
     // the whole design — the wasm backend stays the producer of record, so a
     // second emitter cannot drift from it by construction.
     (if captureLowIR then
+        (if System.Environment.GetEnvironmentVariable "FPP_CAPDBG" = dbgName then
+            eprintfn "CAPDBG %s pnames=%d nreg=%d wnames-included=%b" dbgName
+                (List.length pnames) ctx.NReg (List.length pnames > List.length ps))
         (if isInit then vecAdd capturedInits dbgName)
         vecAdd capturedFuncs
             { LName = dbgName

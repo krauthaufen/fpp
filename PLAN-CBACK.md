@@ -251,6 +251,32 @@ Three things outside the compiler needed widening too:
 * A string constant's payload starts two WORDS in — 16 bytes at word 8, not
   the 8 a 32-bit layout sees.
 
+### Next: a plain record's fields are VALUE WORDS, not packed scalars
+
+`m1-fib` passes because it allocates only strings. Anything that builds a
+record, union or box still faults, and the cause is one distinction the 32-bit
+model hid:
+
+    type P = { X : int; Y : int }        /* read at +8 and +12 */
+
+At word 8 those fields are at 8 and 16. They come out 8 and 12 because a plain
+record's layout uses each field's NATURAL scalar size — `int` is `layScalar 4`
+— and at word 4 a value slot and an int happen to be the same width, so the
+two never had to be told apart.
+
+They are different things. A `[<Struct>]` POD record genuinely packs at
+natural sizes and must keep doing so; a PLAIN record is a reference type whose
+fields are uniform value words. The layout code has to distinguish them, and
+that is the next piece of work.
+
+Also done here: the inline allocation fast path is now optional
+(`inlineAlloc`) and OFF for C. It bumps the collector's pointer and writes its
+mark-byte metadata directly — 4 MiB block, 16-byte granule, metadata at block
+base plus offset >> 4 — which is a replication of Whippet's internals, true of
+the wasm reactor it was written against and an assumption against a natively
+built collector. `fpprt_alloc` is correct by construction; the fast path is an
+optimisation to re-enable once the native layout is verified, not before.
+
 ### Where it stands
 
 `m1-fib` passes end to end. `m2-data` and `m3-classes` still fault: they
