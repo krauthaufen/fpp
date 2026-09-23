@@ -42,6 +42,31 @@ let private sTy = "intptr_t"
 
 let private regName (r : LReg) : string = "r" + string r.Id
 
+/// The names this module actually EMITS. `cname` consults it first: a `$`
+/// name that was captured is a function of ours (`$linit0` is an initialiser,
+/// not a runtime helper), and only a name we did not emit can be a runtime
+/// import. Guessing from the prefix instead mistook the initialisers for
+/// helpers and emitted calls to symbols nothing defines.
+let mutable private emittedNames : Dict<string, bool> = dictNew ()
+
+/// A C IDENTIFIER from an F++ name. Function names are already mangled
+/// (`$f1234`), but a GLOBAL is its definition site — "(builtin):36402",
+/// "t.fpp:192" — which is not an identifier in any C dialect. Sanitising
+/// alone can collide (`a.fpp:1` and `a_fpp:1` both become `a_fpp_1`), so a
+/// name that needed changing carries a hash of the ORIGINAL. Names that were
+/// already identifiers are left exactly as they are, so the output stays
+/// readable and diffable.
+let private cident (s : string) : string =
+    let mutable clean = true
+    let mutable out = ""
+    for ch in s do
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+           || (ch >= '0' && ch <= '9') || ch = '_' then out <- out + string ch
+        else
+            clean <- false
+            out <- out + "_"
+    if clean then out else out + "_" + string (abs (strHash s))
+
 /// A binary operator's C form, or None when the op needs a call or a cast.
 /// Each LowIR op names its operand type, so there is no inference here — the
 /// only decision is whether the operands need a signed or unsigned view.
@@ -129,7 +154,13 @@ type CBuf =
     { Out : Vec<string>
       mutable Indent : int
       /// a dense counter for the temporaries `LDo` regions need
-      mutable Tmp : int }
+      mutable Tmp : int
+      /// LowIR block name -> the C label currently standing for it, innermost
+      /// first. The same block name NESTS inside itself in a lowered match, so
+      /// one C label per name would be a duplicate-label error and, worse, the
+      /// inner `goto` would leave the wrong block.
+      mutable Labels : (string * string) list
+      mutable LabelSeq : int }
 
 let private line (b : CBuf) (s : string) : unit =
     let mutable pad = ""
@@ -160,7 +191,7 @@ let rec private expr (b : CBuf) (e : LExpr) : string =
     | LConstL v -> string v + "LL"
     | LConstF v -> floatLit v
     | LGet r -> regName r
-    | LGetGlobal g -> "g_" + g.Replace ("$", "")
+    | LGetGlobal g -> "g_" + cident g
     | LLoad (t, a, off) ->
         // a load is a typed read at a byte offset: cast the base to the right
         // pointer once, index in BYTES. The address is always a value word.
@@ -224,17 +255,32 @@ and private runtimeName (f : string) : string option =
     | "$fpallocn" -> Some "fpprt_alloc_array"
     | "$fpcollect" -> Some "fpprt_collect"
     | "$fpallocated" -> Some "fpprt_allocated_bytes"
+    // the shadow stack: defined in the emitted prologue, since with a flat
+    // root array these are slot operations rather than runtime calls
+    | "$spush" -> Some "fpp_spush"
+    | "$spop" -> Some "fpp_spop"
+    | "$isa" -> Some "fpp_isa"
+    | "$showv" -> Some "fpp_showv"
     | _ -> None
 
 /// The C name of a called function: a user function keeps its mangled
 /// identity, a runtime helper goes through the map above.
 and private cname (f : string) : string =
-    if f.StartsWith "$" && not (f.StartsWith "$f") && not (f.StartsWith "$g")
+    // a USER function is `$f`/`$g` followed by a DIGIT (the mangled hash), or
+    // `$blam<n>` for a lifted lambda. Testing the prefix alone captured
+    // `$fpalloc` and `$fpcollect` as user functions and emitted calls to
+    // symbols that do not exist.
+    if (dictTryFind emittedNames f).IsSome then "f_" + cident f
+    else
+    let isMangled (pfx : string) =
+        f.StartsWith pfx && f.Length > pfx.Length
+        && f.[pfx.Length] >= '0' && f.[pfx.Length] <= '9'
+    if f.StartsWith "$" && not (isMangled "$f") && not (isMangled "$g")
        && not (f.StartsWith "$blam") then
         match runtimeName f with
         | Some n -> n
-        | None -> "fpp_UNMAPPED_" + f.Replace ("$", "")
-    else "f_" + f.Replace ("$", "")
+        | None -> "fpp_UNMAPPED_" + cident f
+    else "f_" + cident f
 
 and private fnPtrTy (tys : LTy list) : string =
     "uintptr_t (*)(" + (if List.isEmpty tys then "void"
@@ -252,7 +298,7 @@ and private emitInto (b : CBuf) (dst : string) (e : LExpr) : unit =
 and private stmt (b : CBuf) (s : LStmt) : unit =
     match s with
     | LSet (r, e) -> emitInto b (regName r) e
-    | LSetGlobal (g, e) -> emitInto b ("g_" + g.Replace ("$", "")) e
+    | LSetGlobal (g, e) -> emitInto b ("g_" + cident g) e
     | LStore (t, a, off, v) ->
         line b ("*(" + cTy t + " *)((char *)(" + expr b a + ") + " + string off + ") = "
                 + expr b v + ";")
@@ -291,33 +337,54 @@ and private stmt (b : CBuf) (s : LStmt) : unit =
     | LBlock (lbl, body) ->
         // LowIR's own note specifies this: wasm emits block/br, C emits a
         // label after the block and a goto to it
+        b.LabelSeq <- b.LabelSeq + 1
+        let cl = labelOf lbl + "_" + string b.LabelSeq
+        b.Labels <- (lbl, cl) :: b.Labels
         for x in body do stmt b x
-        line b (labelOf lbl + ": ;")
-    | LBreakIf (lbl, c) -> line b ("if (" + expr b c + ") goto " + labelOf lbl + ";")
-    | LBreak lbl -> line b ("goto " + labelOf lbl + ";")
+        b.Labels <- List.tail b.Labels
+        line b (cl + ": ;")
+    | LBreakIf (lbl, c) -> line b ("if (" + expr b c + ") goto " + curLabel b lbl + ";")
+    | LBreak lbl -> line b ("goto " + curLabel b lbl + ";")
     | LTrap -> line b "fpp_trap();"
     | LReturn e -> line b ("return " + expr b e + ";")
-    | LThrow e -> line b ("fpp_throw(" + expr b e + ");")
+    | LThrow e -> line b ("fpp_raise(" + expr b e + ");")
     | LTryStmt (body, res, exn, handler) ->
-        line b ("if (fpp_try_begin()) {")
+        // the runtime's handler protocol, verbatim: `setjmp` may only appear
+        // as (nearly) the whole controlling expression, so the generated code
+        // writes the `if (!setjmp(H.jb))` itself — the header says so.
+        b.LabelSeq <- b.LabelSeq + 1
+        let h = "H" + string b.LabelSeq
+        line b "{"
+        b.Indent <- b.Indent + 1
+        line b ("struct fpp_handler " + h + ";")
+        line b ("fpp_handler_push_(&" + h + ", \"try\");")
+        line b ("if (!setjmp(" + h + ".jb)) {")
         b.Indent <- b.Indent + 1
         emitInto b (regName res) body
-        line b "fpp_try_end();"
+        line b "fpp_try_pop();"
         b.Indent <- b.Indent - 1
         line b "} else {"
         b.Indent <- b.Indent + 1
-        line b (regName exn + " = fpp_caught();")
+        line b (regName exn + " = fpp_exn_;")
         for x in handler do stmt b x
         b.Indent <- b.Indent - 1
         line b "}"
+        b.Indent <- b.Indent - 1
+        line b "}"
 
-and private labelOf (lbl : string) : string = "L_" + lbl.Replace ("$", "")
+and private labelOf (lbl : string) : string = "L_" + cident lbl
+
+/// the innermost C label standing for a LowIR block name
+and private curLabel (b : CBuf) (lbl : string) : string =
+    match b.Labels |> List.tryPick (fun (n, c) -> if n = lbl then Some c else None) with
+    | Some c -> c
+    | None -> labelOf lbl
 
 /// One function, as C. Registers are declared up front from their types —
 /// LowIR's `LReg` is already a dense typed index, so there is no allocation
 /// to do here (the wasm backend needs one, C does not).
 let emitFunc (f : LFunc) : string list =
-    let b = { Out = vecNew (); Indent = 0; Tmp = 0 }
+    let b = { Out = vecNew (); Indent = 0; Tmp = 0; Labels = []; LabelSeq = 0 }
     let ps =
         f.LParams
         |> List.map (fun r -> cTy r.RTy + " " + regName r)
@@ -330,4 +397,159 @@ let emitFunc (f : LFunc) : string list =
     for s in f.LBody do stmt b s
     b.Indent <- 0
     line b "}"
+    vecToList b.Out
+
+
+/// The whole module as one C translation unit.
+///
+/// The shape mirrors the wasm startup exactly, because the runtime is the
+/// same: register every type, build the string constants as real heap objects
+/// (a collected heap has no data segment to point into), then run the module
+/// initialisers in order.
+let emitModule (md : LModule) : string list =
+    emittedNames <- dictNew ()
+    for f in md.MFuncs do dictSet emittedNames f.LName true
+    let b = { Out = vecNew (); Indent = 0; Tmp = 0; Labels = []; LabelSeq = 0 }
+    line b "/* generated by F++ — LowIR -> C. PLAN-CBACK.md */"
+    line b "#include <stdint.h>"
+    line b "#include <string.h>"
+    line b "#include \"fpprt.h\""
+    line b "#include \"fpprt-lang.h\""
+    line b ""
+    // THE SHADOW STACK. One flat array registered once, exactly as the wasm
+    // shim does — `$roots` is its ADDRESS and `$sp` a BYTE offset into it, so
+    // the lowered code needs no adjustment at all. See PLAN-CBACK.md for why
+    // this rather than fpprt's per-frame scheme.
+    let slots = md.MRootSlots + 262144
+    line b ("#define FPP_ROOT_SLOTS_FIXED " + string md.MRootSlots)
+    line b ("#define FPP_ROOT_SLOTS " + string slots)
+    line b "static fpprt_ref FPP_ROOTS[FPP_ROOT_SLOTS];"
+    line b "static uintptr_t g_roots;"
+    line b "static uintptr_t g_sp;"
+    line b ""
+    // the shadow-stack helpers, which are the one group that is NOT a rename:
+    // with a flat array they are two slot operations. `spop` clears the slot
+    // so a later collection cannot scan a stale reference out of it.
+    line b "static void fpp_spush(uintptr_t v) {"
+    line b "    *(uintptr_t *)(g_roots + g_sp) = v; g_sp += sizeof(uintptr_t);"
+    line b "}"
+    // bit reinterpretation through memcpy, never a pointer cast: type-punning
+    // through a cast is undefined and gcc at -O2 may assume it never happens
+    line b "static double fpp_bits2d(int64_t b){ double d; memcpy(&d,&b,8); return d; }"
+    line b "static int64_t fpp_d2bits(double d){ int64_t b; memcpy(&b,&d,8); return b; }"
+    line b "static float fpp_bits2f(uint32_t b){ float f; memcpy(&f,&b,4); return f; }"
+    line b "static uint32_t fpp_f2bits(float f){ uint32_t b; memcpy(&b,&f,4); return b; }"
+    line b "static double fpp_fabs(double x){ return x < 0 ? -x : x; }"
+    line b "static float fpp_fabsf(float x){ return x < 0 ? -x : x; }"
+    line b "extern double sqrt(double); extern double trunc(double); extern float sqrtf(float);"
+    line b "static double fpp_sqrt(double x){ return sqrt(x); }"
+    line b "static float fpp_sqrtf(float x){ return sqrtf(x); }"
+    line b "static double fpp_trunc(double x){ return trunc(x); }"
+    line b "extern void abort(void);"
+    line b "static void fpp_trap(void){ abort(); }"
+    line b "static uintptr_t fpp_spop(void) {"
+    line b "    g_sp -= sizeof(uintptr_t);"
+    line b "    uintptr_t *a = (uintptr_t *)(g_roots + g_sp);"
+    line b "    uintptr_t r = *a; *a = 0; return r;"
+    line b "}"
+    line b ""
+    // EVERY global the lowered code names, not just the user-level ones.
+    // `MGlobals` holds the module's own bindings; the backend also uses
+    // internal globals the wasm module declares separately ($roots, $sp, the
+    // descriptor pool, the allocation cache). Walking the IR finds both, and
+    // cannot fall behind a new one.
+    let globals = dictNew<string, bool> ()
+    for g in md.MGlobals do dictSet globals g true
+    let rec ge (e : LExpr) : unit =
+        match e with
+        | LGetGlobal g -> dictSet globals g true
+        | LLoad (_, a, _) | LAlloc a -> ge a
+        | LPrim (_, xs) | LCall (_, xs) | LTailCall (_, xs) -> List.iter ge xs
+        | LCallIndirect (_, f, xs) | LCallIdx (_, f, xs) -> ge f; List.iter ge xs
+        | LDo (ss, v) -> List.iter gs ss; ge v
+        | _ -> ()
+    and gs (st : LStmt) : unit =
+        match st with
+        | LSetGlobal (g, e) -> dictSet globals g true; ge e
+        | LStore (_, a, _, v) -> ge a; ge v
+        | LSet (_, e) | LSetMany (_, e) | LEval e | LBreakIf (_, e) | LThrow e | LReturn e -> ge e
+        | LCallVoidS (_, xs) -> List.iter ge xs
+        | LMemFill (a, v, n) -> ge a; ge v; ge n
+        | LIf (c, t, f) -> ge c; List.iter gs t; List.iter gs f
+        | LWhile (c, bd) -> ge c; List.iter gs bd
+        | LBlock (_, bd) -> List.iter gs bd
+        | LTryStmt (bd, _, _, h) -> ge bd; List.iter gs h
+        | _ -> ()
+    for f in md.MFuncs do List.iter gs f.LBody
+    // `$roots` and `$sp` are the shadow stack declared above, under their own
+    // names so the helpers can use them; the rest start zeroed and are set at
+    // startup where they mean something.
+    for g, _ in dictPairs globals do
+        if g <> "$roots" && g <> "$sp" then
+            line b ("static uintptr_t g_" + cident g + ";")
+    line b ("#define g_" + cident "$roots" + " g_roots")
+    line b ("#define g_" + cident "$sp" + " g_sp")
+    line b ""
+    // forward declarations: C needs every callee visible before its use, and
+    // the module is mutually recursive
+    for f in md.MFuncs do
+        let ps = f.LParams |> List.map (fun r -> cTy r.RTy)
+        line b (cTy f.LResult + " " + cname f.LName + "("
+                + (if List.isEmpty ps then "void" else String.concat ", " ps) + ");")
+    line b ""
+    // the closure code table — what `LCallIdx` indexes
+    if not (List.isEmpty md.MFnTable) then
+        line b ("static void *FPP_FNTAB[" + string (List.length md.MFnTable) + "] = {")
+        b.Indent <- 1
+        for n in md.MFnTable do line b ("(void *)" + cname n + ",")
+        b.Indent <- 0
+        line b "};"
+        line b ""
+    // startup: types first (nothing may allocate before its shape exists),
+    // then the string constants, then the module initialisers
+    line b "static void fpp_register_types(void) {"
+    b.Indent <- 1
+    for (tid, size, kind, start, offs) in md.MTids do
+        if List.isEmpty offs then
+            line b ("fpprt_register_type(" + string tid + ", (struct fpprt_type){ "
+                    + string size + ", " + string kind + ", " + string start + ", 0, 0 });")
+        else
+            let nm = "ro_" + string tid
+            line b ("static const uint32_t " + nm + "[] = { "
+                    + String.concat ", " (List.map (fun o -> string o) offs) + " };")
+            line b ("fpprt_register_type(" + string tid + ", (struct fpprt_type){ "
+                    + string size + ", " + string kind + ", " + string start + ", "
+                    + nm + ", 0 });")
+    b.Indent <- 0
+    line b "}"
+    line b ""
+    line b "static void fpp_build_consts(void) {"
+    b.Indent <- 1
+    line b "uintptr_t t;"
+    for (slot, bytes) in md.MStrConsts do
+        let nunits = bytes.Length / 2
+        line b ("t = (uintptr_t)fpprt_alloc_array(FPP_TID_STR, " + string nunits + ");")
+        for j in 0 .. nunits - 1 do
+            let u = (int bytes.[2 * j]) ||| ((int bytes.[2 * j + 1]) <<< 8)
+            line b ("*(uint16_t *)(t + " + string (8 + 2 * j) + ") = " + string u + ";")
+        line b ("FPP_ROOTS[" + string slot + "] = (fpprt_ref)t;")
+    b.Indent <- 0
+    line b "}"
+    line b ""
+    line b "int main(void) {"
+    b.Indent <- 1
+    line b "fpprt_init(0);"
+    line b "g_roots = (uintptr_t)FPP_ROOTS;"
+    line b "g_sp = (uintptr_t)(FPP_ROOT_SLOTS_FIXED * sizeof(uintptr_t));"
+    line b "fpprt_add_static_roots(FPP_ROOTS, FPP_ROOT_SLOTS);"
+    line b "fpp_register_types();"
+    line b "fpp_build_consts();"
+    for i in md.MInits do line b (cname i + "();")
+    line b "return 0;"
+    b.Indent <- 0
+    line b "}"
+    line b ""
+    for f in md.MFuncs do
+        for l in emitFunc f do vecAdd b.Out l
+        vecAdd b.Out ""
     vecToList b.Out

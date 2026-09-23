@@ -1514,7 +1514,7 @@ type Workspace() =
     /// the C backend consumes (PLAN-CBACK.md). Runs a REACTOR emission with
     /// capture on and throws the bytes away: what is wanted is the lowered
     /// tree, and taking it from the gated path is what keeps one lowering.
-    member this.CaptureProgramLowIR () : Fpp.Core.LowIR.LFunc list * string list =
+    member this.CaptureProgramLowIR () : Fpp.Core.LowIR.LModule * string list =
         withLock WasmLinGate.gate (fun () ->
             Fpp.Backend.WasmLin.gc <- true
             Fpp.Backend.WasmLin.intStamped <- Fpp.Core.Link.intStampNarrow

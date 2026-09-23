@@ -151,6 +151,47 @@ LINK fails and names the helper. Deliberate — guessing a plausible `fpp_` name
 would link against whatever matched and be wrong at runtime, which is the
 failure mode this backend exists to remove.
 
+## Where the module emitter stands
+
+`CLow.emitModule` produces one translation unit for a real program. On
+`m1-fib` that is 211 functions, 5 globals, 163 string constants, 216 type
+registrations, a 115-entry code table — about 25000 lines and 1 MB of C. gcc
+takes it from 1003 errors to **30**, and what remains is a CLOSED list rather
+than an open-ended one.
+
+Four structural gaps were found by compiling, not by reading:
+
+* **Globals are definition SITES** ("(builtin):36402"), not identifiers. They
+  need real mangling, with a hash when sanitising could collide.
+* **A block name NESTS inside itself** in a lowered match, so one C label per
+  name is both a duplicate-label error and a `goto` out of the wrong block.
+  Labels are per block INSTANCE, tracked on a scope stack.
+* **Lifted lambdas do not go through `emitFuncLow`.** Capturing only there
+  left every closure body missing while the code table still referenced it.
+* **Initialisers are named twice**: the module declares `$linitN`, and
+  `emitFuncLow` is told the GLOBAL's name. They line up only positionally, so
+  the capture records the name the body was actually emitted under.
+
+## The remaining 29, by kind
+
+Not all "runtime helpers" are runtime: several are emitted by the WASM backend
+itself, so the C backend owes its own version rather than a rename.
+
+* **Hand-emitted by the wasm backend** — `$rcmp101..103`, `$reqv101..103`,
+  `$rhash101..103` (the per-arity structural trio), `$novt`/`$novt4` (the
+  vtable trap rows), `$tidscans`, `$rootswipe`. These are C functions this
+  emitter must write, the way it already writes `$spush`/`$spop`.
+* **String methods** — `$str_find`, `$strsub`, `$str_split_char`,
+  `$str_trim_start_chars`, `$str_trim_end_chars`. The layer has
+  `fpp_str_method` plus direct entries; each needs checking, not guessing.
+* **List iterator** — `$literNew`, `$literCur`, `$literNext`.
+* **Runtime services** — `$cbreg`, `$clseq`, `$clshash`, `$fpenvget`,
+  `$fpenvbyte`, `$fpwatch`, `$gcdrain`, `$isBuiltinSeq`.
+
+One emitter bug is also open: a `LBreak` to a label that is not an enclosing
+`LBlock` (the try/done shape) falls back to an undefined label instead of
+being diagnosed.
+
 ## Validation, in order
 
 Each step is a gate that already exists, so the backend is checked from the

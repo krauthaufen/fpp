@@ -505,6 +505,12 @@ let mutable private curFnDbg = "?"
 /// lowering. Off by default; the C driver turns it on for one emission.
 let mutable private captureLowIR = false
 let private capturedFuncs = vecNew<LFunc> ()
+let mutable private capturedModule : LModule option = None
+/// the initialisers, in emission order. The wasm module declares them as
+/// `$linitN` and tells `emitFuncLow` the GLOBAL's name instead, so the two
+/// namings only line up positionally — capturing the name the body was
+/// actually emitted under is what lets the C `main` call them.
+let private capturedInits = vecNew<string> ()
 /// FPP_MATCHDBG site counter: each match fallthrough gets an id the runtime
 /// prints, so a trap names the match rather than an address.
 let mutable private matchDbgSite = 0
@@ -15548,6 +15554,7 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
     // the whole design — the wasm backend stays the producer of record, so a
     // second emitter cannot drift from it by construction.
     (if captureLowIR then
+        (if isInit then vecAdd capturedInits dbgName)
         vecAdd capturedFuncs
             { LName = dbgName
               LParams = [ for i in 0 .. List.length pnames - 1 -> wReg i ]
@@ -15884,6 +15891,16 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     // the same view emitFuncLow offers, for a LIFTED lambda: FPP_TREE_DUMP=<lam>
     if System.Environment.GetEnvironmentVariable "FPP_TREE_DUMP" = lamName then
         eprintfn "TREE %s %s" lamName (dumpLowE bodyLow)
+    // the LowIR seam for a LIFTED LAMBDA. These do not go through
+    // `emitFuncLow`, so capturing only there left every closure body missing
+    // from the C module while the function TABLE still referenced it.
+    (if captureLowIR then
+        vecAdd capturedFuncs
+            { LName = lamName
+              LParams = [ wReg envId; wReg argId ]
+              LResult = W
+              LRegs = [ for i in 0 .. ctx.NReg - 1 -> vecGet ctx.RegTys i ]
+              LBody = [ LReturn bodyLow ] })
     let f = beginFn m [ regNm (wReg envId); regNm (wReg argId) ]
     if vecLen sink > 0 then
         if not (isNull (System.Environment.GetEnvironmentVariable "FPP_GAP_DUMP")) then
@@ -19207,6 +19224,22 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     // segment of its own — constants are fpprt objects built at startup)
     if not gc then activeData m CONST_BASE (bytesToArray st.ConstData)
     let pages = (st.ConstNext / 65536) + 64
+    // THE MODULE-LEVEL CAPTURE (PLAN-CBACK.md). Everything the wasm emitter
+    // has just built into its own module, recorded so the C emitter can build
+    // the same things its own way — without re-deriving any of them.
+    (if captureLowIR then
+        capturedModule <-
+            Some { MFuncs = vecToList capturedFuncs
+                   MGlobals = dictPairs st.Globals |> List.map fst
+                   MStrConsts = vecToList st.GcConstData
+                   MTids =
+                     vecToList st.TidRegs
+                     |> List.map (fun (tid, size, kind, start) ->
+                         tid, size, kind, start,
+                         (match dictTryFind st.TidRefoffs tid with Some o -> o | None -> []))
+                   MInits = vecToList capturedInits
+                   MRootSlots = st.RootNext
+                   MFnTable = vecToList m.TableOrder })
     let bytes = assembleWith m pages st.UsesExn ""
     if not (isNull (System.Environment.GetEnvironmentVariable "FPP_LINWARN")) then
         for w in vecToList st.Warnings do eprintfn "LINWARN %s" w
@@ -19245,12 +19278,21 @@ let lastWarnings () : string list = linWarnings
 
 /// Emit once with LowIR capture on, and hand back what was lowered. The
 /// bytes are discarded by the C driver; what it wants is the `LFunc` list.
-let captureProgramLowIR (emit : unit -> byte[] * string list) : LFunc list * string list =
+let captureProgramLowIR (emit : unit -> byte[] * string list) : LModule * string list =
     captureLowIR <- true
     vecClear capturedFuncs
+    vecClear capturedInits
+    capturedModule <- None
     try
         let _, errs = emit ()
-        vecToList capturedFuncs, errs
+        let m =
+            match capturedModule with
+            | Some m -> m
+            | None ->
+                // the emission stopped before the module was assembled
+                { MFuncs = vecToList capturedFuncs; MGlobals = []; MStrConsts = []
+                  MTids = []; MInits = []; MRootSlots = 0; MFnTable = [] }
+        m, errs
     finally
         captureLowIR <- false
 let private withStats (r : byte[] * string list) : byte[] * string list =

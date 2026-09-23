@@ -161,3 +161,27 @@ type LFunc =
       /// not know, and inferring one back out of the tree is guesswork.
       LRegs : LTy list
       LBody : LStmt list }
+
+/// A whole lowered module — everything a backend needs BESIDES the function
+/// bodies. The wasm emitter builds each of these into its module directly;
+/// captured here so a second emitter (the C backend) can build the same
+/// things its own way without re-deriving any of them.
+type LModule =
+    { MFuncs : LFunc list
+      /// module-level mutable slots, by name
+      MGlobals : string list
+      /// (root slot, UTF-16 bytes) — string constants, materialised at
+      /// startup as real heap strings, since a collected heap has no data
+      /// segment to point into
+      MStrConsts : (int * byte[]) list
+      /// (tid, size, kind, start/nrefs, ref offsets) — the shapes to register
+      /// with the runtime before anything allocates
+      MTids : (int * int * int * int * int list) list
+      /// initialiser function names, in module order
+      MInits : string list
+      /// how many root-table slots the module claims: the fixed slots for
+      /// constants and globals, then the shadow stack above them
+      MRootSlots : int
+      /// the closure code table: index -> function name. `LCallIdx` indexes
+      /// it, so C needs it as an array of function pointers
+      MFnTable : string list }
