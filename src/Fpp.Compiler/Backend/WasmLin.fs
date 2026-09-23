@@ -8178,11 +8178,17 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         // strip an integer TYPE suffix before parsing — int16 `s`, uint16 `us`,
         // sbyte `y`, byte `uy`, uint32 `u`, nativeint `n` — else Int32.TryParse
         // rejects it and the literal silently becomes 0. (int64 `L` handled above.)
-        let digits =
+        let suffix =
             match [ "us"; "uy"; "un"; "s"; "y"; "u"; "n" ] |> List.tryFind (fun sfx -> s.EndsWith sfx) with
-            | Some suf -> s.Substring (0, s.Length - suf.Length)
-            | None -> s
-        lowInt (parseI32Lit digits)
+            | Some suf -> suf
+            | None -> ""
+        let digits = if suffix = "" then s else s.Substring (0, s.Length - suffix.Length)
+        let v = lowInt (parseI32Lit digits)
+        // A `uint32` LITERAL IS ZERO-EXTENDED. `4294967295u` parses to -1 as an
+        // i32, and a value word holds it sign-extended — which on wasm32 IS the
+        // whole word and at word 8 makes `u / 2u` an unsigned division of
+        // 0xFFFFFFFFFFFFFFFF. Identity on wasm32, so the module is unchanged.
+        if suffix = "u" then LPrim (WrapI32U, [ v ]) else v
     // a HALF literal is rounded ONCE, here, into its 16 raw bits — a half
     // value IS those bits at rest, not a boxed double
     | ELit (LFloat s) when s.EndsWith "h" || s.EndsWith "H" -> LConstW (halfBits (parseFloatLit s))
@@ -8580,11 +8586,19 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
     // nativeint and uint32 ride the RAW word, so their unary/bitwise forms
     // are the plain integer ones (`u-p` on a nativeint stubbed the whole
     // enclosing init before this)
-    | EPrim (("u-" | "u-i" | "u-p" | "u-w"), [ a ]) -> LPrim (SubW, [ LConstW 0; coreToLowE ctx a ])
-    | EPrim (("u~~~" | "u~~~i" | "u~~~p" | "u~~~w"), [ a ]) -> LPrim (XorW, [ coreToLowE ctx a; LConstW -1 ])
+    // the same 32-bit wrap the binary forms take: `nativeint` is the word and
+    // keeps its width, everything else is an int. Without it `-2147483648`
+    // (a NEGATED literal) stayed positive at word 8 while the addition beside
+    // it wrapped, so `2147483647 + 1 = -2147483648` was false with both sides
+    // printing correctly.
+    | EPrim ("u-p", [ a ]) -> LPrim (SubW, [ LConstW 0; coreToLowE ctx a ])
+    | EPrim ("u-w", [ a ]) -> LPrim (WrapI32U, [ LPrim (SubW, [ LConstW 0; coreToLowE ctx a ]) ])
+    | EPrim (("u-" | "u-i"), [ a ]) -> LPrim (WrapI32S, [ LPrim (SubW, [ LConstW 0; coreToLowE ctx a ]) ])
+    | EPrim ("u~~~p", [ a ]) -> LPrim (XorW, [ coreToLowE ctx a; LConstW -1 ])
+    | EPrim ("u~~~w", [ a ]) -> LPrim (WrapI32U, [ LPrim (XorW, [ coreToLowE ctx a; LConstW -1 ]) ])
+    | EPrim (("u~~~" | "u~~~i"), [ a ]) -> LPrim (WrapI32S, [ LPrim (XorW, [ coreToLowE ctx a; LConstW -1 ]) ])
     // `~~~` bitwise complement: i32 forms flip every bit; the i64 form rides
     // the boxed payload
-    | EPrim (("u~~~" | "u~~~i" | "u~~~w"), [ a ]) -> LPrim (XorW, [ coreToLowE ctx a; LConstW (-1) ])
     | EPrim (("u~~~l" | "u~~~v"), [ a ]) -> lowBoxI ctx (LPrim (XorL, [ lowUnboxI (coreToLowE ctx a); LConstL (-1L) ]))
     | EPrim (("unot" | "not"), [ a ]) -> LPrim (EqW, [ coreToLowE ctx a; LConstW 0 ])
     | EPrim (op, [ a; b ]) when (op.EndsWith "l" || op.EndsWith "v") && List.contains (op.Substring (0, op.Length - 1)) [ "+"; "-"; "*"; "/"; "%" ] ->
@@ -8887,17 +8901,32 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                 then stripped else op
         let ta = coreToLowE ctx a
         let tb = coreToLowE ctx b
+        // AN `int` IS 32 BITS. `W` is the POINTER word, so on wasm32 every one
+        // of these operations wraps at 32 for free and at word 8 none of them
+        // does — `Int32.MaxValue + 1` answered 2147483648 and `1 <<< 31` came
+        // out positive. Wrap the RESULT (comparisons already answer 0/1), and
+        // do it per kind: `nativeint` really is the word and must NOT wrap,
+        // `uint32` wraps zero-extended so a later unsigned compare agrees, and
+        // everything else wraps sign-extended so a signed one does.
+        //
+        // `WrapI32*` is the identity on wasm32, so the emitted module does not
+        // move a byte.
+        let isNativeint = strLen op >= 2 && charAt op (strLen op - 1) = 'p'
+        let wrap (e : LExpr) : LExpr =
+            if isNativeint then e
+            elif unsignedW then LPrim (WrapI32U, [ e ])
+            else LPrim (WrapI32S, [ e ])
         match bop with
         | "<" -> LPrim ((if unsignedW then LtUW else LtSW), [ ta; tb ])
         | ">" -> LPrim ((if unsignedW then GtUW else GtSW), [ ta; tb ])
         | "<=" -> LPrim ((if unsignedW then LeUW else LeSW), [ ta; tb ])
         | ">=" -> LPrim ((if unsignedW then GeUW else GeSW), [ ta; tb ])
         | "=" | "<>" -> LPrim (intCmpOp bop, [ ta; tb ])
-        | "/" when unsignedW -> divGuarded ctx false DivUW ta tb
-        | "%" when unsignedW -> divGuarded ctx false RemUW ta tb
-        | ">>>" when unsignedW -> LPrim (ShrUW, [ ta; tb ])
-        | "/" | "%" -> divGuarded ctx false (intArithOp bop) ta tb
-        | _ -> LPrim (intArithOp bop, [ ta; tb ])
+        | "/" when unsignedW -> wrap (divGuarded ctx false DivUW ta tb)
+        | "%" when unsignedW -> wrap (divGuarded ctx false RemUW ta tb)
+        | ">>>" when unsignedW -> wrap (LPrim (ShrUW, [ ta; tb ]))
+        | "/" | "%" -> wrap (divGuarded ctx false (intArithOp bop) ta tb)
+        | _ -> wrap (LPrim (intArithOp bop, [ ta; tb ]))
     | ETuple xs -> lowObjR ctx CID_TUPLE 0 (List.map (coreToLowE ctx) xs) (Some (List.map (refKindOfElemC ctx) xs)) (genWitsOf ctx 0 xs)
     | EListLit xs -> lowList ctx xs
     // a collapsed one-field record IS its field value — no heap object
@@ -10225,8 +10254,10 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         LPrim (FToW, [ lowUnboxF (coreToLowE ctx a) ])
     | EApp (EUnknown n, [ a ]) when n.StartsWith "uint32#l" || n.StartsWith "uint32#v" ->
         LPrim (LToW, [ lowUnboxI (coreToLowE ctx a) ])
-    | EApp (EUnknown n, [ a ]) when n = "uint32#" || n.StartsWith "uint32#" -> coreToLowE ctx a
-    | EApp (EUnknown n, [ a ]) when n.StartsWith "int#w" || n.StartsWith "int#p" -> coreToLowE ctx a
+    | EApp (EUnknown n, [ a ]) when n = "uint32#" || n.StartsWith "uint32#" ->
+        LPrim (WrapI32U, [ coreToLowE ctx a ])
+    | EApp (EUnknown n, [ a ]) when n.StartsWith "int#w" || n.StartsWith "int#p" ->
+        LPrim (WrapI32S, [ coreToLowE ctx a ])
     // nativeint is the raw word: from an int/uint32 it is the identity, from
     // a float it truncates, from a wide int it wraps
     | EApp (EUnknown n, [ a ]) when n.StartsWith "nativeint#f" || n.StartsWith "nativeint#s" ->
@@ -10287,9 +10318,13 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             elif n.StartsWith "sbyte#l" || n.StartsWith "sbyte#v" || n.StartsWith "int16#l" || n.StartsWith "int16#v" || n.StartsWith "uint16#l" || n.StartsWith "uint16#v" then
                 LPrim (LToW, [ lowUnboxI (coreToLowE ctx a) ])
             else coreToLowE ctx a
+        // SIGN-EXTEND FROM THE WORD'S TOP. Shifting by 24 puts the byte's sign
+        // bit at bit 31, which is the top only while the word is four bytes —
+        // at word 8 it lands mid-word and `sbyte` stopped wrapping.
+        let up = wordBytes * 8
         if n.StartsWith "uint16#" then LPrim (AndW, [ w; LConstW 0xFFFF ])
-        elif n.StartsWith "int16#" then LPrim (ShrSW, [ LPrim (ShlW, [ w; LConstW 16 ]); LConstW 16 ])
-        else LPrim (ShrSW, [ LPrim (ShlW, [ w; LConstW 24 ]); LConstW 24 ])
+        elif n.StartsWith "int16#" then LPrim (ShrSW, [ LPrim (ShlW, [ w; LConstW (up - 16) ]); LConstW (up - 16) ])
+        else LPrim (ShrSW, [ LPrim (ShlW, [ w; LConstW (up - 8) ]); LConstW (up - 8) ])
     // the raw bits of a double, as int64 — read the boxed payload as i64
     | EApp (EUnknown "doubleBits", [ a ]) -> lowBoxI ctx (LPrim (D2Bits, [ lowUnboxF (coreToLowE ctx a) ]))
     // the other direction: the BITS of a double, as a double. Building a
@@ -14568,6 +14603,9 @@ let rec private emitLowE (f : Fn) (e : LExpr) : unit =
         emitLowE f a
         if off >= 0 then memOff f (loadIns ty) off
         else (ic f off; ins f "i32.add"; mem f (loadIns ty))
+    // the 32-bit wraps are the IDENTITY on wasm32: an `int` already rides an
+    // i32, so there is nothing to truncate and no instruction to emit
+    | LPrim ((WrapI32S | WrapI32U), [ a ]) -> emitLowE f a
     | LPrim (op, args) ->
         for a in args do emitLowE f a
         ins f (lowOpIns op)

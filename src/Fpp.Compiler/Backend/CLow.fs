@@ -152,6 +152,11 @@ let private unOp (op : LOp) : (string * string) option =
     | F2Bits -> Some ("fpp_f2bits(", ")")
     | Bits2D -> Some ("fpp_bits2d(", ")")
     | D2Bits -> Some ("fpp_d2bits(", ")")
+    // an `int` is 32 bits: take the low half back into the value word, signed
+    // or unsigned as the kind says. See LowIR's note — this is where wasm32's
+    // free wrapping has to be paid for explicitly.
+    | WrapI32S -> Some ("(uintptr_t)(intptr_t)(int32_t)(", ")")
+    | WrapI32U -> Some ("(uintptr_t)(uint32_t)(", ")")
     | _ -> None
 
 /// Is this expression a pure operand tree — no `LDo`, so it can be emitted as

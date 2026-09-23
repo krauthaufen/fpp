@@ -84,6 +84,18 @@ type LOp =
     /// `DoubleToInt64Bits` had to ALLOCATE a box, store the double and read
     /// the payload back as an integer — a heap allocation per float printed.
     | D2Bits
+    /// AN `int` IS THIRTY-TWO BITS ON EVERY TARGET. `W` is the pointer word,
+    /// so on wasm32 the two coincide and every integer operation wraps at 32
+    /// for free; at word 8 it does not, and `Int32.MaxValue + 1` answered
+    /// 2147483648 instead of the minimum. These say "take the low 32 bits of
+    /// this word and put them back as a value word" — SIGN-extended for the
+    /// signed kinds, ZERO-extended for `uint32`, which is what makes a later
+    /// 64-bit signed or unsigned compare agree with the 32-bit one.
+    ///
+    /// They are the IDENTITY on wasm32 and emit no instruction there, which
+    /// is what lets the value model change without moving a single byte.
+    | WrapI32S
+    | WrapI32U
 
 type LExpr =
     | LConstW of int
