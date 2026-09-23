@@ -107,7 +107,13 @@ let private binOp (op : LOp) : (string * string) option =
     | LeUW -> Some ("<=", "") | GeUW -> Some (">=", "")
     | LtSW -> Some ("<", sTy) | GtSW -> Some (">", sTy)
     | LeSW -> Some ("<=", sTy) | GeSW -> Some (">=", sTy)
-    | AddL -> Some ("+", "") | SubL -> Some ("-", "") | MulL -> Some ("*", "")
+    // WRAPPING ARITHMETIC IS UNSIGNED. Signed overflow is undefined in C and
+    // gcc acts on it: `0L - Int64.MinValue` computed as int64_t let the
+    // compiler fold a later comparison against the same literal to FALSE,
+    // while the value itself printed correctly. wasm's i64.sub simply wraps,
+    // so the unsigned form is what reproduces it.
+    | AddL -> Some ("+", "uint64_t") | SubL -> Some ("-", "uint64_t")
+    | MulL -> Some ("*", "uint64_t")
     | AndL -> Some ("&", "") | OrL -> Some ("|", "")  | XorL -> Some ("^", "")
     // a 64-bit shift takes its count MOD 64, as wasm's i64 shifts do — and in
     // C a shift by 64 is undefined, so `1L <<< 64` answered anything at all
@@ -495,6 +501,13 @@ and private stmt (b : CBuf) (s : LStmt) : unit =
         b.Indent <- b.Indent + 1
         line b (regName exn + " = fpp_exn_;")
         for x in handler do stmt b x
+        // FALLING OFF THE END OF A HANDLER IS A RE-THROW, not a return. LowIR
+        // says so ("assign the result and break to the done label, or fall
+        // through to a re-throw") and wasm gets it from the shape of
+        // try/catch; in C the construct owes it explicitly, and without it an
+        // exception no clause matched was SWALLOWED and the try answered with
+        // an unset register.
+        line b ("fpp_raise(" + regName exn + ");")
         b.Indent <- b.Indent - 1
         line b "}"
         // the handler breaks HERE on success ("assign the result and break to
