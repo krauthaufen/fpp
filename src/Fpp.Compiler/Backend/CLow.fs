@@ -261,6 +261,34 @@ and private runtimeName (f : string) : string option =
     | "$spop" -> Some "fpp_spop"
     | "$isa" -> Some "fpp_isa"
     | "$showv" -> Some "fpp_showv"
+    | "$novt" -> Some "fpp_novt"
+    | "$novt4" -> Some "fpp_novt4"
+    | "$clseq" -> Some "fpp_clseq"
+    | "$clshash" -> Some "fpp_clshash"
+    | "$rootswipe" -> Some "fpp_rootswipe"
+    | "$tidscans" -> Some "fpprt_tid_scans"
+    | "$literNew" -> Some "fpp_literNew"
+    | "$literCur" -> Some "fpp_literCur"
+    | "$literNext" -> Some "fpp_literNext"
+    | "$isBuiltinSeq" -> Some "fpp_isBuiltinSeq"
+    | "$cbreg" -> Some "fpp_cbreg"
+    | "$fpwatch" -> Some "fpprt_watch"
+    | "$gcdrain" -> Some "fpp_gcdrain"
+    | "$fpenvget" -> Some "fpp_fpenvget"
+    | "$fpenvbyte" -> Some "fpp_fpenvbyte"
+    | "$str_find" -> Some "fpp_str_find"
+    | "$strsub" -> Some "fpp_strsub"
+    | "$str_split_char" -> Some "fpp_str_split_char"
+    | "$str_trim_start_chars" -> Some "fpp_str_trim_start_chars"
+    | "$str_trim_end_chars" -> Some "fpp_str_trim_end_chars"
+    // `$rcmp<cid>`/`$reqv<cid>`/`$rhash<cid>` are per-record SPECIALISATIONS
+    // the wasm backend generates. The runtime's generic structural trio reads
+    // the SAME type descriptors, so one generic implementation answers for
+    // every cid — a specialisation is an optimisation here, not a semantic.
+    // `$rhash` occupies a two-argument vtable row, hence the wrapper.
+    | _ when f.StartsWith "$rcmp" -> Some "fpp_cmpv"
+    | _ when f.StartsWith "$reqv" -> Some "fpp_eqv"
+    | _ when f.StartsWith "$rhash" -> Some "fpp_rhash_"
     | _ -> None
 
 /// The C name of a called function: a user function keeps its mangled
@@ -358,6 +386,8 @@ and private stmt (b : CBuf) (s : LStmt) : unit =
         b.Indent <- b.Indent + 1
         line b ("struct fpp_handler " + h + ";")
         line b ("fpp_handler_push_(&" + h + ", \"try\");")
+        let dn = "L_tdone_" + string b.LabelSeq
+        b.Labels <- ("$tdone", dn) :: b.Labels
         line b ("if (!setjmp(" + h + ".jb)) {")
         b.Indent <- b.Indent + 1
         emitInto b (regName res) body
@@ -369,6 +399,11 @@ and private stmt (b : CBuf) (s : LStmt) : unit =
         for x in handler do stmt b x
         b.Indent <- b.Indent - 1
         line b "}"
+        // the handler breaks HERE on success ("assign the result and break to
+        // the done label", per LowIR) — wasm gets this target from the shape
+        // of try/catch, so in C the construct has to emit it
+        b.Labels <- List.tail b.Labels
+        line b (dn + ": ;")
         b.Indent <- b.Indent - 1
         line b "}"
 
@@ -447,6 +482,76 @@ let emitModule (md : LModule) : string list =
     line b "static double fpp_trunc(double x){ return trunc(x); }"
     line b "extern void abort(void);"
     line b "static void fpp_trap(void){ abort(); }"
+    // ---- the helpers the WASM BACKEND hand-emits ------------------------
+    //
+    // Not every "$name" is a runtime import: several are functions the wasm
+    // emitter writes into its own module, so this emitter owes its own C
+    // versions rather than a rename. Same category as spush/spop above.
+    //
+    // A vtable trap row. Slot 0 of a class with no override points here, and
+    // reaching it means a dispatch found no implementation.
+    line b "static uintptr_t fpp_novt(uintptr_t a, uintptr_t b){ (void)a;(void)b; abort(); }"
+    line b "static uintptr_t fpp_novt4(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d){ (void)a;(void)b;(void)c;(void)d; abort(); }"
+    // the DEFAULT identity members: a class that declares neither gets
+    // reference equality and an identity hash. The address is not stable
+    // under a moving collector, so the hash comes from the runtime's side
+    // table, exactly as the wasm version calls $fpidh.
+    line b "static uintptr_t fpp_clseq(uintptr_t a, uintptr_t b){ return a == b; }"
+    line b "static uintptr_t fpp_clshash(uintptr_t a, uintptr_t b){ (void)b; return (uintptr_t)fpprt_idhash((fpprt_ref)a); }"
+    // clear the shadow stack ABOVE the live region, so a later collection
+    // cannot scan a stale reference left by a deeper call
+    line b "static void fpp_rootswipe(void){"
+    line b "    memset((void *)(g_roots + g_sp), 0, (FPP_ROOT_SLOTS * sizeof(uintptr_t)) - g_sp);"
+    line b "}"
+    // ---- services this emitter does not implement yet --------------------
+    //
+    // They must LINK (C resolves every referenced symbol, and the prelude
+    // references these whether or not a given program calls them), but a
+    // wrong implementation would be worse than none: each aborts NAMING
+    // itself, so an unimplemented path is loud at the moment it is taken
+    // rather than silently plausible.
+    line b "#include <stdio.h>"
+    line b "#include <stdlib.h>"
+    line b "extern uint32_t fpprt_inline_hp_addr(void); extern uint32_t fpprt_inline_limit_addr(void);"
+    line b "#define FPP_TODO(n) do { fputs(\"fpp: unimplemented in the C backend: \" n \"\\n\", stderr); abort(); } while (0)"
+    line b "static uintptr_t fpp_literNew(uintptr_t a){ (void)a; FPP_TODO(\"literNew\"); }"
+    line b "static uintptr_t fpp_literCur(uintptr_t a){ (void)a; FPP_TODO(\"literCur\"); }"
+    line b "static uintptr_t fpp_literNext(uintptr_t a){ (void)a; FPP_TODO(\"literNext\"); }"
+    line b "static uintptr_t fpp_isBuiltinSeq(uintptr_t a){ (void)a; FPP_TODO(\"isBuiltinSeq\"); }"
+    line b "static uintptr_t fpp_cbreg(uintptr_t a){ (void)a; FPP_TODO(\"cbreg\"); }"
+    
+    line b "static void fpp_gcdrain(void){ /* no cleanup queue yet: nothing to drain */ }"
+    line b "static uintptr_t fpp_str_find(uintptr_t a, uintptr_t c, uintptr_t d){ (void)a;(void)c;(void)d; FPP_TODO(\"str_find\"); }"
+    line b "static uintptr_t fpp_strsub(uintptr_t a, uintptr_t c, uintptr_t d){ (void)a;(void)c;(void)d; FPP_TODO(\"strsub\"); }"
+    line b "static uintptr_t fpp_str_split_char(uintptr_t a, uintptr_t c){ (void)a;(void)c; FPP_TODO(\"str_split_char\"); }"
+    line b "static uintptr_t fpp_str_trim_start_chars(uintptr_t a, uintptr_t c){ (void)a;(void)c; FPP_TODO(\"str_trim_start\"); }"
+    line b "static uintptr_t fpp_str_trim_end_chars(uintptr_t a, uintptr_t c){ (void)a;(void)c; FPP_TODO(\"str_trim_end\"); }"
+    // environment: the native answer is getenv, byte at a time like the shim
+    line b "static uintptr_t fpp_rhash_(uintptr_t a, uintptr_t b){ (void)b; return (uintptr_t)fpp_hashv(a); }"
+    // `fpprt_tid_scans` lives in the WASM shim, so the native build has no
+    // copy. Same question, same answer, off the same interned table: does the
+    // collector scan byte offset `off` of an object of type `tid`?
+    line b "struct fpprt_type_intern { uint32_t size; uint32_t kind; uint32_t nrefs; const uint32_t *refoffs; const char *name; };"
+    line b "extern struct fpprt_type_intern *fpprt_types_; extern uint32_t fpprt_ntypes_;"
+    line b "static uint32_t fpprt_tid_scans(uint32_t tid, uint32_t off){"
+    line b "    if (tid >= fpprt_ntypes_) return 1;"
+    line b "    struct fpprt_type_intern *t = &fpprt_types_[tid];"
+    line b "    if (t->kind == 0) { uint32_t i; for (i = 0; i < t->nrefs; i++) if (t->refoffs[i] == off) return 1; return 0; }"
+    line b "    if (t->kind == 5) return (off / 4) >= t->nrefs;"
+    line b "    if (t->kind == 1) return off >= 8;"
+    line b "    return 0;"
+    line b "}"
+    line b "extern char *getenv(const char *);"
+    line b "static char fpp_envbuf_[256]; static const char *fpp_envval_;"
+    line b "static uintptr_t fpp_fpenvget(uintptr_t p, uintptr_t n){"
+    line b "    uintptr_t i; const uint16_t *src = (const uint16_t *)p;"
+    line b "    if (n >= sizeof fpp_envbuf_) return (uintptr_t)-1;"
+    line b "    for (i = 0; i < n; i++) fpp_envbuf_[i] = (char)(src[i] & 0xFF);"
+    line b "    fpp_envbuf_[n] = 0; fpp_envval_ = getenv(fpp_envbuf_);"
+    line b "    if (!fpp_envval_) return (uintptr_t)-1;"
+    line b "    return (uintptr_t)strlen(fpp_envval_);"
+    line b "}"
+    line b "static uintptr_t fpp_fpenvbyte(uintptr_t i){ return fpp_envval_ ? (uintptr_t)(unsigned char)fpp_envval_[i] : 0; }"
     line b "static uintptr_t fpp_spop(void) {"
     line b "    g_sp -= sizeof(uintptr_t);"
     line b "    uintptr_t *a = (uintptr_t *)(g_roots + g_sp);"
@@ -460,6 +565,11 @@ let emitModule (md : LModule) : string list =
     // cannot fall behind a new one.
     let globals = dictNew<string, bool> ()
     for g in md.MGlobals do dictSet globals g true
+    // the backend's OWN globals. Walking the IR finds the ones lowered code
+    // names, but these are set up by the startup and read by hand-written
+    // helpers, so nothing in the captured tree mentions them.
+    for g in [ "$sbuf"; "$ti"; "$tiidx"; "$tiend"; "$ahp"; "$alim" ] do
+        dictSet globals g true
     let rec ge (e : LExpr) : unit =
         match e with
         | LGetGlobal g -> dictSet globals g true
@@ -528,7 +638,7 @@ let emitModule (md : LModule) : string list =
     line b "uintptr_t t;"
     for (slot, bytes) in md.MStrConsts do
         let nunits = bytes.Length / 2
-        line b ("t = (uintptr_t)fpprt_alloc_array(FPP_TID_STR, " + string nunits + ");")
+        line b ("t = (uintptr_t)fpprt_alloc_array(" + string md.MStrTid + ", " + string nunits + ");")
         for j in 0 .. nunits - 1 do
             let u = (int bytes.[2 * j]) ||| ((int bytes.[2 * j + 1]) <<< 8)
             line b ("*(uint16_t *)(t + " + string (8 + 2 * j) + ") = " + string u + ";")
@@ -539,10 +649,44 @@ let emitModule (md : LModule) : string list =
     line b "int main(void) {"
     b.Indent <- 1
     line b "fpprt_init(0);"
+    // the inline allocation cache: the lowered code reads the bump pointer
+    // and limit THROUGH these addresses, so they have to be the runtime's own
+    // — the same two imports the wasm startup binds.
+    line b ("g_" + cident "$ahp" + " = (uintptr_t)fpprt_inline_hp_addr();")
+    line b ("g_" + cident "$alim" + " = (uintptr_t)fpprt_inline_limit_addr();")
     line b "g_roots = (uintptr_t)FPP_ROOTS;"
     line b "g_sp = (uintptr_t)(FPP_ROOT_SLOTS_FIXED * sizeof(uintptr_t));"
     line b "fpprt_add_static_roots(FPP_ROOTS, FPP_ROOT_SLOTS);"
     line b "fpp_register_types();"
+    // THE DESCRIPTOR POOL. Witnesses are POINTERS INTO IT, so it must exist,
+    // and stay put, before any generic code runs — it is metadata, never
+    // collected, and a witness address has to remain valid across every
+    // collection. A word flagged as a pointer holds an INDEX into the pool
+    // and becomes that slot's address here.
+    line b ("g_" + cident "$ti" + " = (uintptr_t)calloc(" + string (List.length md.MTiData) + " + 1, 4);")
+    line b ("g_" + cident "$tiend" + " = g_" + cident "$ti" + " + "
+            + string (4 * List.length md.MTiData) + ";")
+    line b ("g_" + cident "$tiidx" + " = (uintptr_t)calloc(" + string (1 + (md.MTiIdx |> List.fold (fun a (t, _) -> if t > a then t else a) 0)) + ", 4);")
+    b.Indent <- 1
+    md.MTiData |> List.iteri (fun i (isPtr, w) ->
+        if w <> 0 then
+            let v =
+                if isPtr then "g_" + cident "$ti" + " + " + string (4 * w)
+                else string w + "u"
+            line b ("*(uint32_t *)(g_" + cident "$ti" + " + " + string (4 * i) + ") = (uint32_t)("
+                    + v + ");"))
+    for (tid, ix) in md.MTiIdx do
+        if ix <> 0 then
+            line b ("*(uint32_t *)(g_" + cident "$tiidx" + " + " + string (4 * tid)
+                    + ") = (uint32_t)(g_" + cident "$ti" + " + " + string (4 * ix) + ");")
+    b.Indent <- 1
+    // the scratch buffer print and format staging use, in root slot 0 with
+    // `$sbuf` pointing past its header — the same thing the wasm startup does
+    // before any constant is built
+    line b ("{ uintptr_t sb = (uintptr_t)fpprt_alloc_array(" + string md.MByteTid + ", "
+            + string md.MScratchBytes + ");")
+    line b "  FPP_ROOTS[0] = (fpprt_ref)sb;"
+    line b ("  g_" + cident "$sbuf" + " = sb + 8; }")
     line b "fpp_build_consts();"
     for i in md.MInits do line b (cname i + "();")
     line b "return 0;"

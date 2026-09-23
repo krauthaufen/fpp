@@ -511,6 +511,10 @@ let mutable private capturedModule : LModule option = None
 /// namings only line up positionally — capturing the name the body was
 /// actually emitted under is what lets the C `main` call them.
 let private capturedInits = vecNew<string> ()
+/// the descriptor pool, stashed where it is BUILT — it is bound inside the
+/// startup emitter's own scope, which the module capture below is outside of
+let mutable private capturedTiData : (bool * int) list = []
+let mutable private capturedTiIdx : (int * int) list = []
 /// FPP_MATCHDBG site counter: each match fallthrough gets an id the runtime
 /// prints, so a trap names the match rather than an address.
 let mutable private matchDbgSite = 0
@@ -18861,6 +18865,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                     if cid >= 0 && cid < nCid then
                         [ 0 .. st.NSlots - 1 ] |> List.map (fun sl -> vtRows.[cid * st.NSlots + sl])
                     else List.replicate st.NSlots 0)
+        capturedTiData <- tiData
+        capturedTiIdx <- tiPairs
         // intern every type NAME, still before the `$sp` bake below: the
         // descriptors reference these strings by root slot.
         internStrRawGc st "obj" |> ignore
@@ -19239,7 +19245,12 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                          (match dictTryFind st.TidRefoffs tid with Some o -> o | None -> []))
                    MInits = vecToList capturedInits
                    MRootSlots = st.RootNext
-                   MFnTable = vecToList m.TableOrder })
+                   MFnTable = vecToList m.TableOrder
+                   MStrTid = gcStrTid
+                   MByteTid = gcByteTid
+                   MScratchBytes = PRINTBUF + PRINTCAP + FMTCAP + 64
+                   MTiData = capturedTiData
+                   MTiIdx = capturedTiIdx })
     let bytes = assembleWith m pages st.UsesExn ""
     if not (isNull (System.Environment.GetEnvironmentVariable "FPP_LINWARN")) then
         for w in vecToList st.Warnings do eprintfn "LINWARN %s" w
@@ -19291,7 +19302,9 @@ let captureProgramLowIR (emit : unit -> byte[] * string list) : LModule * string
             | None ->
                 // the emission stopped before the module was assembled
                 { MFuncs = vecToList capturedFuncs; MGlobals = []; MStrConsts = []
-                  MTids = []; MInits = []; MRootSlots = 0; MFnTable = [] }
+                  MTids = []; MInits = []; MRootSlots = 0; MFnTable = []
+                  MStrTid = 0; MByteTid = 0; MScratchBytes = 0
+                  MTiData = []; MTiIdx = [] }
         m, errs
     finally
         captureLowIR <- false

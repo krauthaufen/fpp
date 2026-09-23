@@ -192,6 +192,38 @@ One emitter bug is also open: a `LBreak` to a label that is not an enclosing
 `LBlock` (the try/done shape) falls back to an undefined label instead of
 being diagnosed.
 
+## THE WORD IS 32 BITS — the finding that shapes native support
+
+The module compiles clean (0 errors, ~27800 lines), links against fpprt on
+x86-64, and runs into the first initialiser. It faults there, and the reason
+is not a missing helper:
+
+    r10 = *(uintptr_t *)((char *)(g_ahp) + 0);        /* faults        */
+    ... (r7) + (((r8) + 1u) * 4u) ...                 /* 4-byte stride */
+
+LowIR as captured is lowered for a **32-bit word**: `HDR` is 4, slots are
+4 bytes, offsets are `4 * i`, and the arithmetic is i32 — all inherited from
+wasm32, where that is exactly right. Compiling it with a 64-bit `uintptr_t`
+breaks every offset, and `fpprt_inline_hp_addr` returns `uint32_t`, so a
+64-bit heap address is truncated before the generated code ever reads it.
+
+Confirmed, not inferred: the same file compiles clean with `-m32`.
+
+So native has three options, and this decides the shape of the work:
+
+1. **Build 32-bit** (`-m32`, runtime included). Matches the model exactly and
+   needs no compiler change, but confines native to 32-bit targets — a poor
+   fit for the goal of linking ordinary C libraries, which are 64-bit.
+2. **Parameterise the word** in the lowering: `HDR`, the slot stride and the
+   tag shift become properties of the target rather than constants. This is
+   the real fix, it is bounded (they are constants in `WasmLin`, not a
+   pervasive assumption), and it would serve wasm64 as well.
+3. Keep C output 32-bit-only and treat it as a wasm sibling — which gives up
+   the reason for having it.
+
+(2) is the one worth doing, and it should be settled BEFORE the remaining
+helper work: a 64-bit word changes the offsets those helpers compute.
+
 ## Validation, in order
 
 Each step is a gate that already exists, so the backend is checked from the

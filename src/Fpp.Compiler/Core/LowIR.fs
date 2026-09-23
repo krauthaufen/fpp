@@ -184,4 +184,21 @@ type LModule =
       MRootSlots : int
       /// the closure code table: index -> function name. `LCallIdx` indexes
       /// it, so C needs it as an array of function pointers
-      MFnTable : string list }
+      MFnTable : string list
+      /// the tid the COMPILER assigned to a string, and to a byte array. Not
+      /// the runtime's own `FPP_TID_STR`: the compiler registers its own
+      /// shapes (str came out 144, the runtime reserves 3), so building a
+      /// constant with the runtime's constant makes an object of the wrong
+      /// shape and everything downstream reads the wrong bytes.
+      MStrTid : int
+      MByteTid : int
+      /// bytes of scratch the startup allocates for print and format staging,
+      /// reachable from root slot 0 and pointed at by `$sbuf`
+      MScratchBytes : int
+      /// the TYPE DESCRIPTOR POOL: one word per entry, `true` meaning the
+      /// word is an INDEX into the pool itself and becomes its address at
+      /// startup. Witnesses point into this, so it must exist before any
+      /// generic code runs.
+      MTiData : (bool * int) list
+      /// tid -> descriptor index, the table `$tiidx` holds
+      MTiIdx : (int * int) list }
