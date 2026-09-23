@@ -19363,6 +19363,11 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                    MIntTid = gcIntTid
                    MFloatTid = gcFloatTid
                    MInt64Tid = gcInt64Tid
+                   MArrTid = gcArrTid
+                   MArrIterTid = gcArrIterTid
+                   MIterTid = gcIterTid
+                   MListTids = [ gcConsRawTid; gcConsRefTid; gcListTid ]
+                   MBoxwTids = [ for k in 0 .. 9 do if gcBoxwTids.[k] <> 0 then yield (k, gcBoxwTids.[k]) ]
                    MCmpTblSlot = st.CmpTblSlot
                    MCidEqSlot = st.CidEqSlot
                    MFirstUserCid = CID_FIRST_USER
@@ -19430,7 +19435,8 @@ let captureProgramLowIR (emit : unit -> byte[] * string list) : LModule * string
                   MStrTid = 0; MByteTid = 0; MScratchBytes = 0
                   MTiData = []; MTiIdx = []; MWord = wordBytes; MInitStore = []; MGlobalSlots = []
                   MCloData = []; MIntArrays = []; MIntTid = 0; MFloatTid = 0
-                  MInt64Tid = 0; MCmpTblSlot = 0; MCidEqSlot = 0
+                  MInt64Tid = 0; MArrTid = 0; MArrIterTid = 0; MIterTid = 0; MListTids = []; MBoxwTids = []
+                  MCmpTblSlot = 0; MCidEqSlot = 0
                   MFirstUserCid = 0; MVtSlots = 0; MTiCid = 0; MTiVtable = 0
                   MTiInline = 0; MTiNFields = 0; MTiFields = 0; MTiLoadKind = 0 }
         m, errs

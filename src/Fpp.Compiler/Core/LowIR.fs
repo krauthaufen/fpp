@@ -245,6 +245,22 @@ type LModule =
       MIntTid : int
       MFloatTid : int
       MInt64Tid : int
+      /// the REF-array tid, which `String.Split` hands back
+      MArrTid : int
+      /// the two built-in iterator shapes: `[array][index]` and
+      /// `[remaining][current]`. A list has no IEnumerable vtable row, so the
+      /// enumerator protocol over one lands on these.
+      MArrIterTid : int
+      MIterTid : int
+      /// every tid a CONS CELL can carry — the raw-headed one, the
+      /// ref-headed one and the uniform tagged fallback. A list is not one
+      /// shape: the head's ref-ness picks the tid, so "is this a list?" is a
+      /// membership test rather than an equality.
+      MListTids : int list
+      /// (box kind, tid) for the 32-bit scalar boxes. Each scalar type gets
+      /// its OWN box shape, which is what makes `box true` a bool rather than
+      /// an integer — and what lets the generic renderers say so.
+      MBoxwTids : (int * int) list
       /// the root slots the trio reads its two tables from
       MCmpTblSlot : int
       MCidEqSlot : int
