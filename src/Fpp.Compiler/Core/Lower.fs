@@ -1679,8 +1679,22 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                        let wide = (k = "l" || k = "v")
                                        (match dictTryFind memberIndex ("FormatOps." + (if wide then "Radix64" else "Radix")) with
                                         | Some d ->
+                                            // THE VALUE IS HANDED OVER AS BITS,
+                                            // and `Radix` takes a `uint32`. On
+                                            // wasm32 the reinterpret is free —
+                                            // an int and a uint32 are the same
+                                            // i32 — so it was written as
+                                            // nothing at all; at a wider word a
+                                            // negative int arrives
+                                            // sign-extended and `%x` of -1 got
+                                            // an extra digit. Say the
+                                            // conversion, which is still free
+                                            // where it was free.
+                                            let bits =
+                                                if wide then e
+                                                else EApp (EUnknown ("uint32#" + (if k = "" then "i" else k)), [ e ])
                                             EApp (EVar (varIdOf d, schemeOf d),
-                                                  [ ETuple [ e; ELit (LInt b); upper ] ])
+                                                  [ ETuple [ bits; ELit (LInt b); upper ] ])
                                         | None ->
                                             // bare inference without the
                                             // prelude: the old backend name

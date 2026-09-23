@@ -36,8 +36,11 @@ let cTy (t : LTy) : string =
     // the access width.
     | I8 -> "uint8_t"
     | I16 -> "uint16_t"
-    // four bytes on every target — an `int` field, never a pointer
-    | I32 -> "uint32_t"
+    // four bytes on every target — an `int` field, never a pointer. SIGNED, so
+    // a load sign-extends into the value word: read as `uint32_t`, a negative
+    // `int` came back out of an array as 2147483648.
+    | I32 -> "int32_t"
+    | U32 -> "uint32_t"
 
 /// the signed view of the value word, for the signed word operations
 let private sTy = "intptr_t"
@@ -93,6 +96,10 @@ let private binOp (op : LOp) : (string * string) option =
     | AddW -> Some ("+", "") | SubW -> Some ("-", "") | MulW -> Some ("*", "")
     | AndW -> Some ("&", "") | OrW -> Some ("|", "")  | XorW -> Some ("^", "")
     | ShlW -> Some ("<<", "")
+    // the count is taken MOD 32, as wasm's i32 shifts do; the operand is the
+    // low 32 bits. `1 <<< 32` is `1 <<< 0` and answers 1.
+    | ShlI32 -> Some ("fpp_shl32", "call") | ShrSI32 -> Some ("fpp_shrs32", "call")
+    | ShrUI32 -> Some ("fpp_shru32", "call")
     | DivUW -> Some ("/", "") | RemUW -> Some ("%", "") | ShrUW -> Some (">>", "")
     | DivSW -> Some ("/", sTy) | RemSW -> Some ("%", sTy) | ShrSW -> Some (">>", sTy)
     | EqW -> Some ("==", "") | NeW -> Some ("!=", "")
@@ -102,10 +109,12 @@ let private binOp (op : LOp) : (string * string) option =
     | LeSW -> Some ("<=", sTy) | GeSW -> Some (">=", sTy)
     | AddL -> Some ("+", "") | SubL -> Some ("-", "") | MulL -> Some ("*", "")
     | AndL -> Some ("&", "") | OrL -> Some ("|", "")  | XorL -> Some ("^", "")
-    | ShlL -> Some ("<<", "")
-    | DivSL -> Some ("/", "") | RemSL -> Some ("%", "") | ShrSL -> Some (">>", "")
+    // a 64-bit shift takes its count MOD 64, as wasm's i64 shifts do — and in
+    // C a shift by 64 is undefined, so `1L <<< 64` answered anything at all
+    | ShlL -> Some ("fpp_shl64", "call")
+    | DivSL -> Some ("/", "") | RemSL -> Some ("%", "") | ShrSL -> Some ("fpp_shrs64", "call")
     | DivUL -> Some ("/", "uint64_t") | RemUL -> Some ("%", "uint64_t")
-    | ShrUL -> Some (">>", "uint64_t")
+    | ShrUL -> Some ("fpp_shru64", "call")
     | EqL -> Some ("==", "") | NeL -> Some ("!=", "")
     | LtSL -> Some ("<", "") | GtSL -> Some (">", "")
     | LeSL -> Some ("<=", "") | GeSL -> Some (">=", "")
@@ -239,6 +248,7 @@ let rec private expr (b : CBuf) (e : LExpr) : string =
          | None -> "fpp_unsupported_op(" + expr b x + ")")
     | LPrim (op, [ x; y ]) ->
         (match binOp op with
+         | Some (f, "call") -> f + "(" + expr b x + ", " + expr b y + ")"
          | Some (c, "") -> "((" + expr b x + ") " + c + " (" + expr b y + "))"
          | Some (c, cast) ->
              "((" + cast + ")(" + expr b x + ") " + c + " (" + cast + ")(" + expr b y + "))"
@@ -575,6 +585,12 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     let L (s : string) = line b s
     L ("#define FPPW " + string w)
     L ("#define FPP_STRTID " + string md.MStrTid)
+    L "static int64_t fpp_shl64(int64_t a, int64_t n){ return (int64_t)((uint64_t)a << (n & 63)); }"
+    L "static int64_t fpp_shrs64(int64_t a, int64_t n){ return a >> (n & 63); }"
+    L "static int64_t fpp_shru64(int64_t a, int64_t n){ return (int64_t)((uint64_t)a >> (n & 63)); }"
+    L "static uintptr_t fpp_shl32(uintptr_t a, uintptr_t n){ return (uintptr_t)(int32_t)((uint32_t)a << (n & 31)); }"
+    L "static uintptr_t fpp_shrs32(uintptr_t a, uintptr_t n){ return (uintptr_t)(intptr_t)((int32_t)a >> (n & 31)); }"
+    L "static uintptr_t fpp_shru32(uintptr_t a, uintptr_t n){ return (uintptr_t)((uint32_t)a >> (n & 31)); }"
     L "static double fpp_ldf_(uintptr_t, uintptr_t, int);"
     L "static int64_t fpp_ldl_(uintptr_t, uintptr_t);"
     L ("#define FPP_FLTTID " + string md.MFloatTid)

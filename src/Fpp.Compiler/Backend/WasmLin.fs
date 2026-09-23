@@ -624,6 +624,17 @@ let mutable private globalScalarTy : Dict<string, LTy> = dictNew ()
 /// one typed global per field, so `let mutable b = a` COPIES the way F# says
 /// it does instead of aliasing one shared object.
 let mutable private globalStructTy : Dict<string, string> = dictNew ()
+/// A BY-VALUE STRUCT GLOBAL is split into one global per LEAF, and its
+/// initialiser leaves the leaf values on the wasm stack for a callback outside
+/// the body to store. LowIR has no multi-value return, so a second emitter
+/// cannot see those stores at all — it stored one leaf and left the rest zero,
+/// which is a struct global that reads back empty.
+///
+/// Off for a capture: the global is then an ordinary heap object, and since the
+/// SAME lowering run decides both the writes and the reads, the program stays
+/// consistent with itself. It costs one allocation per struct global, which is
+/// the honest price until LowIR can express the multi-value form.
+let mutable structGlobalLeaves = true
 
 // fpprt's reserved type-ids; the compiler numbers its own from here (mirrors
 // FPPRT_TID_FIRST in fpprt.h)
@@ -5349,7 +5360,7 @@ let private storLTy (k : string) : (LTy * int) option =
             elif s.Bytes = 8 then I64
             elif s.Bytes = 2 then I16
             elif s.Bytes = 1 then I8
-            elif s.Bytes = 4 then I32
+            elif s.Bytes = 4 then (if s.Signed then I32 else U32)
             else W
         Some (lt, s.Bytes)
     | Some _ -> None
@@ -8924,7 +8935,9 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         | "=" | "<>" -> LPrim (intCmpOp bop, [ ta; tb ])
         | "/" when unsignedW -> wrap (divGuarded ctx false DivUW ta tb)
         | "%" when unsignedW -> wrap (divGuarded ctx false RemUW ta tb)
-        | ">>>" when unsignedW -> wrap (LPrim (ShrUW, [ ta; tb ]))
+        | ">>>" when unsignedW -> wrap (LPrim (ShrUI32, [ ta; tb ]))
+        | "<<<" when not isNativeint -> wrap (LPrim (ShlI32, [ ta; tb ]))
+        | ">>>" when not isNativeint -> wrap (LPrim (ShrSI32, [ ta; tb ]))
         | "/" | "%" -> wrap (divGuarded ctx false (intArithOp bop) ta tb)
         | _ -> wrap (LPrim (intArithOp bop, [ ta; tb ]))
     | ETuple xs -> lowObjR ctx CID_TUPLE 0 (List.map (coreToLowE ctx) xs) (Some (List.map (refKindOfElemC ctx) xs)) (genWitsOf ctx 0 xs)
@@ -14356,6 +14369,8 @@ let private lowOpIns (op : LOp) : string =
     | Bits2D -> "f64.reinterpret_i64"
     | D2Bits -> "i64.reinterpret_f64"
     | F2Bits -> "i32.reinterpret_f32"
+    // the 32-bit shifts ARE the word shifts on wasm32
+    | ShlI32 -> "i32.shl" | ShrSI32 -> "i32.shr_s" | ShrUI32 -> "i32.shr_u"
 
 // the wasm value type a local of this LTy is declared as: I64 is a real i64
 // local, F64 an f64; the packed byte widths live inside i32.
@@ -17629,8 +17644,8 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
              | None -> ())
             // a BY-VALUE struct global: one typed global per field
             (match structTyName st s.Body with
-             | Some tn -> dictSet globalStructTy (gl v) tn
-             | None -> ())
+             | Some tn when structGlobalLeaves -> dictSet globalStructTy (gl v) tn
+             | _ -> ())
             // a RAW-scalar top-level binding (int/bool/char) stays in its
             // unscanned wasm global — an even int in the SCANNED root table
             // reads as a bogus pointer. Only ref/generic globals take a root

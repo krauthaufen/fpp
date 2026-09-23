@@ -25,12 +25,17 @@ type LTy =
     | F32
     | I8
     | I16
-    /// a 4-byte INTEGER slot. Distinct from `W` on purpose: on wasm32 a value
-    /// word and an `int` are both i32, so one type served both — and at word
-    /// 8 that overload writes eight bytes into a four-byte field and clobbers
-    /// its neighbour. `W` is the POINTER word; `I32` is an int that is four
-    /// bytes on every target.
+    /// a 4-byte SIGNED integer slot. Distinct from `W` on purpose: on wasm32 a
+    /// value word and an `int` are both i32, so one type served both — and at
+    /// word 8 that overload writes eight bytes into a four-byte field and
+    /// clobbers its neighbour. `W` is the POINTER word; `I32` is an int that is
+    /// four bytes on every target. A load of one SIGN-EXTENDS into the value
+    /// word, which is free on wasm32 (the word IS the i32) and is what keeps a
+    /// negative `int` negative once read back out of an array at word 8.
     | I32
+    /// the UNSIGNED four-byte slot (`uint32`), which zero-extends instead.
+    /// Same wasm instruction; only a wider target can tell them apart.
+    | U32
 
 /// A local in a lowered function: a dense index plus its machine type. On
 /// wasm these become local slots after liveness colouring; in C they are
@@ -96,6 +101,11 @@ type LOp =
     /// is what lets the value model change without moving a single byte.
     | WrapI32S
     | WrapI32U
+    /// A 32-BIT SHIFT TAKES ITS COUNT MOD 32. wasm's `i32.shl` masks the count
+    /// to five bits, so `1 <<< 32` is `1 <<< 0` and answers 1; a 64-bit shift
+    /// by 32 answers something else entirely. Same instructions on wasm32,
+    /// where these ARE the word shifts.
+    | ShlI32 | ShrSI32 | ShrUI32
 
 type LExpr =
     | LConstW of int

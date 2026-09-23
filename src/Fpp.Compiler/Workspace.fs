@@ -1526,12 +1526,14 @@ type Workspace() =
             // cannot disagree with itself the way two lowerings did.
             Fpp.Backend.WasmLin.setTargetWord 8
             Fpp.Backend.WasmLin.inlineAlloc <- false
+            Fpp.Backend.WasmLin.structGlobalLeaves <- false
             try
                 Fpp.Backend.WasmLin.captureProgramLowIR (fun () ->
                     this.EmitProgramWasmLinearWith true)
             finally
                 Fpp.Backend.WasmLin.setTargetWord 4
-                Fpp.Backend.WasmLin.inlineAlloc <- true)
+                Fpp.Backend.WasmLin.inlineAlloc <- true
+                Fpp.Backend.WasmLin.structGlobalLeaves <- true)
 
     /// The program as ONE C translation unit against the fpprt runtime
     /// (runtime/): gcc for native, emcc for wasm-linear. PLAN-CBACK.md.
