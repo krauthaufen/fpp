@@ -251,6 +251,29 @@ Three things outside the compiler needed widening too:
 * A string constant's payload starts two WORDS in — 16 bytes at word 8, not
   the 8 a 32-bit layout sees.
 
+### Two more emitter-side jobs the IR does not show
+
+Both were invisible from the LowIR alone, because the WASM EMITTER does them
+and the tree says nothing about either. Any second emitter owes them too:
+
+* **An initialiser's result has to be STORED.** `emitFuncLow` computes the
+  value; a callback outside the body stores it into the global. A backend
+  reading only the body computes it and drops it — which is why a record
+  global was read but never assigned, and every program that built one
+  faulted on a null.
+* **A reference global lives in the TRACED ROOT TABLE**, not in a plain module
+  slot, so a collection can find and update it. `LGetGlobal` names it the same
+  way either way and the wasm emitter redirects at emission. C now mirrors
+  both (`MInitStore`, `MGlobalSlots`).
+
+Also: inline allocation is optional (`inlineAlloc`) and OFF for C. It bumps
+the collector's pointer and writes its mark-byte metadata directly — 4 MiB
+block, 16-byte granule, metadata at block base plus offset >> 4 — which is a
+replication of Whippet's internals: true of the wasm reactor it was written
+against, an assumption against a natively built collector. `fpprt_alloc` is
+correct by construction; re-enable the fast path only once the native layout
+is verified.
+
 ### Next: a plain record's fields are VALUE WORDS, not packed scalars
 
 `m1-fib` passes because it allocates only strings. Anything that builds a
@@ -263,6 +286,13 @@ At word 8 those fields are at 8 and 16. They come out 8 and 12 because a plain
 record's layout uses each field's NATURAL scalar size — `int` is `layScalar 4`
 — and at word 4 a value slot and an int happen to be the same width, so the
 two never had to be told apart.
+
+Now isolated to a WRONG VALUE rather than a crash: the program runs and prints
+`17179869191` for `p.X + p.Y` where 7 is right. That is `0x4_0000_0007` — two
+32-bit halves read as one 64-bit word, which says exactly what is happening:
+the record is CONSTRUCTED with packed 4-byte fields and READ at word offsets.
+Construction and access have to agree, and for a plain record both should be
+uniform words.
 
 They are different things. A `[<Struct>]` POD record genuinely packs at
 natural sizes and must keep doing so; a PLAIN record is a reference type whose

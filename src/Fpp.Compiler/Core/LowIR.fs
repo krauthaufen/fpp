@@ -205,4 +205,18 @@ type LModule =
       /// the TARGET WORD this module was lowered for, in bytes. An emitter
       /// needs it for the layouts it builds itself — an array's payload
       /// starts two words in, not eight bytes in.
-      MWord : int }
+      MWord : int
+      /// where an initialiser's RESULT goes. The wasm emitter stores it from
+      /// a callback outside the body, so a backend reading only the body sees
+      /// a value computed and dropped — which is exactly what left a record
+      /// global read but never assigned.
+      ///   `Some slot` — into that root-table slot (it holds a reference)
+      ///   `None`      — into the plain global of the same name
+      /// An initialiser that is a STATEMENT stores nothing and is absent.
+      MInitStore : (string * int option) list
+      /// globals that live in the TRACED ROOT TABLE rather than in a plain
+      /// module slot — anything holding a reference, so a collection can find
+      /// and update it. `LGetGlobal`/`LSetGlobal` name them the same way
+      /// either way; the indirection is the EMITTER's job, which is why it is
+      /// not visible in the IR.
+      MGlobalSlots : (string * int) list }

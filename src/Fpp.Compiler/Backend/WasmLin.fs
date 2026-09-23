@@ -19298,7 +19298,12 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                    MScratchBytes = PRINTBUF + PRINTCAP + FMTCAP + 64
                    MTiData = capturedTiData
                    MTiIdx = capturedTiIdx
-                   MWord = wordBytes })
+                   MWord = wordBytes
+                   MInitStore =
+                     vecToList capturedInits
+                     |> List.filter (fun nm -> (dictTryFind st.StmtInits nm).IsNone)
+                     |> List.map (fun nm -> nm, dictTryFind gcGlobalSlots nm)
+                   MGlobalSlots = dictPairs gcGlobalSlots })
     let bytes = assembleWith m pages st.UsesExn ""
     if not (isNull (System.Environment.GetEnvironmentVariable "FPP_LINWARN")) then
         for w in vecToList st.Warnings do eprintfn "LINWARN %s" w
@@ -19352,7 +19357,7 @@ let captureProgramLowIR (emit : unit -> byte[] * string list) : LModule * string
                 { MFuncs = vecToList capturedFuncs; MGlobals = []; MStrConsts = []
                   MTids = []; MInits = []; MRootSlots = 0; MFnTable = []
                   MStrTid = 0; MByteTid = 0; MScratchBytes = 0
-                  MTiData = []; MTiIdx = []; MWord = wordBytes }
+                  MTiData = []; MTiIdx = []; MWord = wordBytes; MInitStore = []; MGlobalSlots = [] }
         m, errs
     finally
         captureLowIR <- false
