@@ -370,6 +370,25 @@ uintptr_t fpprt_inline_limit_addr(void) {
   return (uintptr_t)mut_ + gc_allocator_allocation_limit_offset();
 }
 
+/* COULD `v` BE A HEAP OBJECT? The generic structural walkers are unwitnessed,
+ * so a uniform word reaching them may be a RAW scalar — an ordinary integer
+ * that must never be dereferenced. On wasm the walkers bound it by linear
+ * memory; natively there is no such bound, so ask the collector, which owns
+ * the only authoritative answer. Word alignment rejects most raw ints before
+ * the call. */
+extern int gc_dbg_live(struct gc_heap *heap, struct gc_ref ref)
+    __attribute__((weak));
+int fpprt_maybe_object(uintptr_t v) {
+  if (!v || (v & (sizeof(uintptr_t) - 1))) return 0;
+  /* SEMI: `gc_heap_contains` is the TRACING predicate — from-space only — and
+   * during mutation the live objects are in to-space, so it answers no for
+   * every real object. `gc_dbg_live` checks both regions plus the large-object
+   * space, which is the question being asked here. mmc has no such split, so
+   * its `gc_heap_contains` is already the whole-space test. */
+  if (gc_dbg_live) return gc_dbg_live(heap_, gc_ref(v));
+  return gc_heap_contains(heap_, gc_ref(v));
+}
+
 /* ---- writes ------------------------------------------------------------ */
 
 /* DEBUG (FPP_CONSCHECK builds): is `p` a plausible live value right now —
@@ -377,8 +396,6 @@ uintptr_t fpprt_inline_limit_addr(void) {
  * A pointer left stale by a collection fails this the moment it is used.
  * The probe exists only in semi.c — WEAK, so pcc/mmc still link (the check
  * degrades to "always live" there). */
-extern int gc_dbg_live(struct gc_heap *heap, struct gc_ref ref)
-    __attribute__((weak));
 int fpprt_dbg_live(uint32_t p) {
   if (!p || (p & 1)) return 1;
   if (!gc_dbg_live) {

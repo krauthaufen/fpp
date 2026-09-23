@@ -180,6 +180,9 @@ void fpprt_add_static_roots(fpprt_ref *base, size_t n);
  * address-keyed buckets rehash after every collection. */
 uintptr_t fpprt_idhash(fpprt_ref o);
 
+/* could this word be a heap object at all? see fpprt.c */
+int fpprt_maybe_object(uintptr_t v);
+
 /* ---- deterministic cleanup (watch table) ------------------------------- */
 
 /* Watch `o`: when a collection proves it dead, `tag` is queued under `kind`.

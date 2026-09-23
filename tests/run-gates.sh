@@ -59,6 +59,11 @@ done
 # checks that `#if JS` / `#if NATIVE` keep their code apart (it needs a second
 # target to compare), and pkg-gate compiles a restored package natively as one
 # of its legs.
+# NATIVE PARITY: the LowIR -> C emitter at word 8, against the wasm oracle.
+# This is the only gate that runs the value model at a word size other than
+# four, which is what makes it worth its minutes — every bug it has found was
+# a place where wasm32 makes two different things look identical.
+gates+=("native-gate|$here/tooling/cback/native-gate.sh")
 gates+=("gstruct-lowir-gate|$here/tooling/gstruct-lowir-gate.sh")
 gates+=("byref-lowir-gate|$here/tooling/byref-lowir-gate.sh")
 gates+=("mstruct-lowir-gate|$here/tooling/mstruct-lowir-gate.sh")

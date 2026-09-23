@@ -300,132 +300,89 @@ capture: a `float` parameter came out `uintptr_t` in C, so the exact-float
 printer was handed an integer and walked off its own bignum. Parameters now
 take their types from `RegTys`, and the float printer receives 3.5.
 
-### Still open: records with a REFERENCE field
+### DONE: the three gate programs run natively, identical to wasm
 
-A record of scalars round-trips (`{X:int;Y:int}` prints 7). A record with a
-reference field — `{S:string;N:int}`, `{A:int[];N:int}`, either order —
-faults, and so do `m2-data` and `m3-classes`, which contain them. The read
-comes back garbage from the field offset, so construction and access are
-disagreeing about where a reference sits once ints are four bytes and
-references are eight.
+`tests/tooling/cback/native-gate.sh` compiles `m1-fib`, `m2-data` and
+`m3-classes` through LowIR -> C, builds them with gcc against fpprt, and
+demands byte-identical stdout against the wasm oracle. All three pass, and it
+is registered in `run-gates.sh`. The gate also asserts the binary really is
+64-bit: run at word 4 it would prove nothing.
 
-Note while looking: a global is named TWO ways — `st.Globals` keys it
-"path:offset" while the IR's `LGetGlobal` uses `gl v` (`$g<hash>`). Both end
-up declared, one of them unused. Worth collapsing before it causes a bug of
-its own.
+That gate is worth its minutes for one reason. **wasm32 makes different things
+look identical**, and every bug below is a place where it did:
 
-### The larger gate programs
+| what wasm32 conflates | what broke |
+|---|---|
+| a value word and a reference field | `PTRW` was a hardcoded 4, so a reference field took four bytes and the NEXT field started inside it — storing that field wrecked the pointer's high half |
+| a value word and a union tag | the tag is stored and read as one `W` and was LAID OUT as an `int`, so Item1 overlapped it |
+| a value word and an array's length | array payloads start at `HDR + 4`; that is `ARRHDR` only when the word is four |
+| a value word and a descriptor slot | the descriptor pool was emitted as `uint32_t` slots — and a slot may hold an ADDRESS |
+| a value word and a table index | `LCallIndirect` is a CLOSURE call (env + a code index), not a call through a function pointer |
+| `unsigned int` and `uintptr_t` | `0u - 330u` is computed at 32 bits, so `dp < 0 - 330` was TRUE for dp = 1 and every float parse answered zero |
+| a witness word offset | refMask is descriptor WORD 2, written as the literal 8 |
+| a vtable slot stride | a row is a run of pool WORDS, indexed `4 * slot` |
 
-`m1-fib` passes because it allocates only strings. Anything that builds a
-record, union or box still faults, and the cause is one distinction the 32-bit
-model hid:
+### What a second emitter owes that the IR does not show
 
-    type P = { X : int; Y : int }        /* read at +8 and +12 */
+This is the running list, and it grew: every item is something the WASM
+EMITTER does from context the tree says nothing about.
 
-At word 8 those fields are at 8 and 16. They come out 8 and 12 because a plain
-record's layout uses each field's NATURAL scalar size — `int` is `layScalar 4`
-— and at word 4 a value slot and an int happen to be the same width, so the
-two never had to be told apart.
+* **An initialiser's result has to be STORED** (`MInitStore`).
+* **A reference global lives in the TRACED ROOT TABLE** (`MGlobalSlots`).
+* **A global has a TYPE** — its initialiser's result type. Declared
+  `uintptr_t`, a `float` binding CONVERTS on the way in instead of holding the
+  value.
+* **A register's type is the one its OCCURRENCES carry**, not the one the
+  allocation table recorded: `freshTmp` files every temporary as `W` and the
+  wide-value sites spell the same id `fReg`/`lReg` at the use. Harmless for
+  wasm, which declares locals from those occurrences; silently wrong for a
+  second emitter, where a double flowed through a `uintptr_t` local.
+* **Capture-free closures are module SINGLETONS** (`MCloData`) — startup data
+  like the string constants. A body only reads the slot, so a backend that
+  builds none reads a null and calls through it.
+* **The startup INT ARRAYS** (`MIntArrays`) — the tid -> shape-info table the
+  structural trio walks, the cid-equivalence table, and the per-cid witness
+  offsets. All three are fpprt int arrays parked in root slots. Note they are
+  FOUR-BYTE elements: the word is the pointer width, not the element width,
+  and reading them by the word runs off the end into the next object.
+* **The structural trio is EMITTED, not a runtime routine.** `$eqv`/`$cmpv`/
+  `$hashv` are hand-written wasm, and the runtime's `fpp_eqv` beside them is
+  NOT a substitute — it belongs to the old C backend, whose scalars are TAGGED
+  and whose tables nothing here fills. Routed there, a record compared unequal
+  to itself and nothing was reported. `CLow.emitTrio` writes C versions against
+  the same tables, plus `$atoi`/`$atol`, which are also hand-emitted and take a
+  string POINTER to a RAW machine value.
 
-`m2-data` (unions, tuples, a float, structural equality) and `m3-classes`
-still fault. `m1-fib` and a scalar-record probe both match the wasm oracle
-exactly.
+Two details inside the trio that cost a debugging round each:
 
-They are different things. A `[<Struct>]` POD record genuinely packs at
-natural sizes and must keep doing so; a PLAIN record is a reference type whose
-fields are uniform value words. The layout code has to distinguish them, and
-that is the next piece of work.
+* **A row that is the walker itself is not a row.** The wasm backend installs
+  per-record `$reqv<cid>`/`$rcmp<cid>`/`$rhash<cid>` specialisations as a FAST
+  path; this emitter has only the general descriptor walk, which is the same
+  answer — the wasm battery passes with the specialisations switched off, and
+  that is what says so. Left dispatched, the row calls straight back into the
+  walker and the first record comparison recurses until the stack ends.
+* **"Is this word an object?" has no cheap native answer.** On wasm the bound
+  is linear memory. Natively the collector owns the only authoritative one, and
+  `gc_heap_contains` is the wrong question under semi: it is the TRACING
+  predicate (from-space only), so during mutation it answers no for every live
+  object. `fpprt_maybe_object` asks `gc_dbg_live`, which checks both regions
+  plus the large-object space, and falls back to `gc_heap_contains` for
+  collectors with no such split.
 
-Also done here: the inline allocation fast path is now optional
-(`inlineAlloc`) and OFF for C. It bumps the collector's pointer and writes its
-mark-byte metadata directly — 4 MiB block, 16-byte granule, metadata at block
-base plus offset >> 4 — which is a replication of Whippet's internals, true of
-the wasm reactor it was written against and an assumption against a natively
-built collector. `fpprt_alloc` is correct by construction; the fast path is an
-optimisation to re-enable once the native layout is verified, not before.
+### Still open
 
-### Where it stands
+* `$showv`, `$isa` and the remaining string methods still route to the old
+  runtime's tagged-scalar implementations. `m1`-`m3` do not reach them; a
+  program using `%A` or `:?` through the generic path will.
+* The stubbed helpers (`$literNew`/`Cur`/`Next`, `$isBuiltinSeq`, `$cbreg`)
+  abort with their own name if reached.
+* A global is still named TWO ways — `st.Globals` keys it "path:offset" while
+  the IR uses `$g<hash>`. Both are declared now (an initialiser target missing
+  from both was an undeclared identifier), so the site-named ones are dead
+  rather than wrong. Worth collapsing.
+* `nativeint` is pointer-sized in the LAYOUT (`storLTy`) and four bytes in
+  `TypeInfo.primitiveOf`, which is target-independent. Nothing reaches the
+  disagreement today — the descriptor's inline field run is `[<Struct>]`-only
+  and the union tag is not a declared field — but a `nativeint` field of a
+  struct record would find it.
 
-`m1-fib` passes end to end. `m2-data` and `m3-classes` still fault: they
-exercise records, unions and classes, so they reach layout paths and the
-helper stubs that `m1-fib` never touches. The next step is those two gates,
-then the rest of `cback/run.sh`, which diffs against the wasm oracle
-automatically.
-
-## THE WORD IS 32 BITS — the finding that shaped native support
-
-The module compiles clean (0 errors, ~27800 lines), links against fpprt on
-x86-64, and runs into the first initialiser. It faults there, and the reason
-is not a missing helper:
-
-    r10 = *(uintptr_t *)((char *)(g_ahp) + 0);        /* faults        */
-    ... (r7) + (((r8) + 1u) * 4u) ...                 /* 4-byte stride */
-
-LowIR as captured is lowered for a **32-bit word**: `HDR` is 4, slots are
-4 bytes, offsets are `4 * i`, and the arithmetic is i32 — all inherited from
-wasm32, where that is exactly right. Compiling it with a 64-bit `uintptr_t`
-breaks every offset, and `fpprt_inline_hp_addr` returns `uint32_t`, so a
-64-bit heap address is truncated before the generated code ever reads it.
-
-Confirmed, not inferred: the same file compiles clean with `-m32`.
-
-So native has three options, and this decides the shape of the work:
-
-1. **Build 32-bit** (`-m32`, runtime included). Matches the model exactly and
-   needs no compiler change, but confines native to 32-bit targets — a poor
-   fit for the goal of linking ordinary C libraries, which are 64-bit.
-2. **Parameterise the word** in the lowering: `HDR`, the slot stride and the
-   tag shift become properties of the target rather than constants. This is
-   the real fix, it is bounded (they are constants in `WasmLin`, not a
-   pervasive assumption), and it would serve wasm64 as well.
-3. Keep C output 32-bit-only and treat it as a wasm sibling — which gives up
-   the reason for having it.
-
-(2) is the one worth doing, and it should be settled BEFORE the remaining
-helper work: a 64-bit word changes the offsets those helpers compute.
-
-## Validation, in order
-
-Each step is a gate that already exists, so the backend is checked from the
-first function:
-
-1. **`tests/tooling/cback/run.sh`** — the differential harness: compile a
-   program through both backends, run both, diff stdout. Today it compares two
-   independent lowerings, which is why it has been hard to keep green; after
-   this it compares one lowering through two emitters, which is a far sharper
-   test.
-2. **The ten existing cback gates** — m1-fib, m2-data, m3-classes, exceptions,
-   interfaces, strings, type tests, cells, standalone, plus the struct and ABI
-   set listed above.
-3. **`interop.fpp` with `interop-native.c`** — the C ABI contract, checked
-   from both sides at runtime by an independently written C file. This is the
-   acceptance test that matters most for the mix-and-match goal, and it must
-   not be weakened.
-4. **The adaptive port** — where the old backend emitted 520 traps. The target
-   is zero, because the constructs behind them are lowered upstream.
-5. **The self-host fixpoint through C** — compile the compiler with the C
-   backend and check that binary reproduces stage-0 byte for byte. Same
-   acceptance test the wasm path already passes.
-
-## Migration order
-
-Build the new emitter ALONGSIDE the old one, move the gates over, delete the
-old one once they are green. Not the reverse: deleting first leaves the new
-emitter with no oracle on exactly the path where the C ABI has to be right,
-and the ten gates plus `interop-native.c` are the valuable part of the current
-backend — far more so than its 4000 lines.
-
-## Open questions
-
-* **Compile time of the generated C.** Nobody has measured cc on output at
-  scale; the adaptive port emits roughly 15 MB. If that is slow, the escape
-  hatch is a library backend (libtcc, MIR) for debug builds fed by the same
-  emitter — not a redesign.
-* **C-callable exports.** Consuming C is gated; EXPORTING F++ as a C library
-  (non-static functions plus generated headers) is what makes "write wrappers,
-  ship libraries" symmetric. It is nearly free once the emitter models
-  declarations, and should be designed in rather than bolted on.
-* **C holding GC references.** Today's interop contract is blittable structs
-  and pinned arrays — deliberately the safe subset, since the collector moves.
-  A C library that STORES a reference across a collection needs pinned handles
-  or a handle table. Decide this before wrappers assume the loose version.

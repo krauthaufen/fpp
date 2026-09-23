@@ -233,4 +233,35 @@ type LModule =
       /// constants, and invisible in the IR for the same reason: the body just
       /// reads the slot, so a backend that builds no singletons reads a NULL
       /// and calls through it.
-      MCloData : (int * int * int) list }
+      MCloData : (int * int * int) list
+      /// (root slot, values) — the STARTUP INT ARRAYS. The shape-info table
+      /// the structural trio walks, the cid-equivalence table, and the per-cid
+      /// witness offsets. All three are fpprt int arrays parked in root slots,
+      /// built by the startup and never by a function body.
+      MIntArrays : (int * int list) list
+      /// the tid of an int array, of a boxed float and of a boxed int64. The
+      /// first builds the tables above; the other two are the shapes the
+      /// structural trio must compare by VALUE rather than by words.
+      MIntTid : int
+      MFloatTid : int
+      MInt64Tid : int
+      /// the root slots the trio reads its two tables from
+      MCmpTblSlot : int
+      MCidEqSlot : int
+      /// the first class id a USER type may take — below it are the builtins,
+      /// which never dispatch an Equals of their own
+      MFirstUserCid : int
+      /// how many slots a vtable row has, and the descriptor word the row
+      /// hangs off. A class answers Equals/CompareTo/GetHashCode for itself
+      /// through its own row, which is why the trio needs both.
+      MVtSlots : int
+      /// the descriptor WORD INDICES the structural trio reads: a class id, a
+      /// vtable row, and the inline-layout run (`[off, fieldDesc]` pairs plus
+      /// each field's load kind). Named rather than positional so adding one
+      /// breaks the build instead of silently shifting the rest.
+      MTiCid : int
+      MTiVtable : int
+      MTiInline : int
+      MTiNFields : int
+      MTiFields : int
+      MTiLoadKind : int }

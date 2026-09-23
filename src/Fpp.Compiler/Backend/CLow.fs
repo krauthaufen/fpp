@@ -54,6 +54,10 @@ let mutable private emittedNames : Dict<string, bool> = dictNew ()
 /// them at emission, so the IR still says `LGetGlobal`; do the same here or a
 /// reference global reads a C slot nothing ever wrote.
 let mutable private globalSlots : Dict<string, int> = dictNew ()
+/// globals whose machine type is NOT the value word — a `float` module binding
+/// is a `double` slot, and reading one through a `(uintptr_t)` cast converts
+/// the value instead of carrying it
+let mutable private globalTys : Dict<string, LTy> = dictNew ()
 
 
 /// A C IDENTIFIER from an F++ name. Function names are already mangled
@@ -195,8 +199,12 @@ let private floatLit (v : float) : string =
 /// `u` suffix so no value is ever a negative constant being converted — the
 /// tag bit makes the top bit meaningful and a signed literal would sign-extend.
 let private wordLit (v : int) : string =
-    if v >= 0 then string v + "u"
-    else "(uintptr_t)" + string v
+    // POINTER-WIDTH, always. A bare `330u` is an `unsigned int`, so C computes
+    // `0u - 330u` at THIRTY-TWO bits and the answer is 4294966966 — positive
+    // once widened, which made `dp < 0 - 330` true for dp = 1 and sent every
+    // float parse down the underflow arm. Identical to the wasm32 answer, and
+    // wrong at word 8.
+    "W_(" + string v + ")"
 
 /// The target's pointer width, set once by `emitModule` from `MWord`. A
 /// closure's code index sits one word past its header, so the emitter needs
@@ -209,7 +217,10 @@ let rec private expr (b : CBuf) (e : LExpr) : string =
     | LConstL v -> string v + "LL"
     | LConstF v -> floatLit v
     | LGet r -> regName r
-    | LGetGlobal g -> "(uintptr_t)" + globalRef g
+    | LGetGlobal g ->
+        (match dictTryFind globalTys g with
+         | Some t when t <> W -> globalRef g
+         | _ -> "(uintptr_t)" + globalRef g)
     | LLoad (t, a, off) ->
         // a load is a typed read at a byte offset: cast the base to the right
         // pointer once, index in BYTES. The address is always a value word.
@@ -271,9 +282,10 @@ let rec private expr (b : CBuf) (e : LExpr) : string =
 /// failure mode this backend exists to stop.
 and private runtimeName (f : string) : string option =
     match f with
-    | "$cmpv" -> Some "fpp_cmpv"
-    | "$eqv" -> Some "fpp_eqv"
-    | "$hashv" -> Some "fpp_hashv"
+    // the EMITTED trio, not the runtime's. See `emitTrio`.
+    | "$cmpv" -> Some "fpp_wcmpv"
+    | "$eqv" -> Some "fpp_weqv"
+    | "$hashv" -> Some "fpp_whashv"
     | "$prints" -> Some "fpp_prints"
     | "$eprints" -> Some "fpp_eprints"
     | "$str_cat" -> Some "fpp_str_concat"
@@ -284,6 +296,9 @@ and private runtimeName (f : string) : string option =
     // the raw 2 as a POINTER and dereference address 2.
     | "$str_of_int" -> Some "fpp_str_of_int"
     | "$str_of_char" -> Some "fpp_str_of_char"
+    // a STRING POINTER in, a RAW machine value out — see `emitTrio`
+    | "$atoi" -> Some "fpp_atoi_"
+    | "$atol" -> Some "fpp_atol_"
     | "$lappend" -> Some "fpp_append"
     | "$fpalloc" -> Some "fpprt_alloc"
     | "$fpallocn" -> Some "fpprt_alloc_array"
@@ -320,9 +335,9 @@ and private runtimeName (f : string) : string option =
     // the SAME type descriptors, so one generic implementation answers for
     // every cid — a specialisation is an optimisation here, not a semantic.
     // `$rhash` occupies a two-argument vtable row, hence the wrapper.
-    | _ when f.StartsWith "$rcmp" -> Some "fpp_cmpv"
-    | _ when f.StartsWith "$reqv" -> Some "fpp_eqv"
-    | _ when f.StartsWith "$rhash" -> Some "fpp_rhash_"
+    | _ when f.StartsWith "$rcmp" -> Some "fpp_wcmpv"
+    | _ when f.StartsWith "$reqv" -> Some "fpp_weqv"
+    | _ when f.StartsWith "$rhash" -> Some "fpp_wrhash_"
     | _ -> None
 
 /// The C name of a called function: a user function keeps its mangled
@@ -454,6 +469,40 @@ and private curLabel (b : CBuf) (lbl : string) : string =
 /// to do here (the wasm backend needs one, C does not).
 let emitFunc (f : LFunc) : string list =
     let b = { Out = vecNew (); Indent = 0; Tmp = 0; Labels = []; LabelSeq = 0 }
+    // A REGISTER'S TYPE IS THE ONE ITS OCCURRENCES CARRY, not the one the
+    // allocation table recorded. `freshTmp` files every temporary as `W` and
+    // the wide-value sites then spell the same id `fReg`/`lReg` at the use —
+    // harmless for wasm, which declares locals from those occurrences, and
+    // silently wrong here: a double flowed through a `uintptr_t` local, so a
+    // parsed float came back as a converted integer and `float "3"` answered
+    // infinity. Scan the body and take the non-`W` type where one appears.
+    let rtys = dictNew<int, LTy> ()
+    f.LRegs |> List.iteri (fun i t -> dictSet rtys i t)
+    let see (r : LReg) = if r.RTy <> W then dictSet rtys r.Id r.RTy
+    let rec re (e : LExpr) : unit =
+        match e with
+        | LGet r -> see r
+        | LLoad (_, a, _) | LAlloc a -> re a
+        | LPrim (_, xs) | LCall (_, xs) | LTailCall (_, xs) -> List.iter re xs
+        | LCallIndirect (_, g, xs) | LCallIdx (_, g, xs) -> re g; List.iter re xs
+        | LDo (ss, v) -> List.iter rs ss; re v
+        | _ -> ()
+    and rs (st : LStmt) : unit =
+        match st with
+        | LSet (r, e) -> see r; re e
+        | LSetMany (rs2, e) -> List.iter see rs2; re e
+        | LStore (_, a, _, v) -> re a; re v
+        | LSetGlobal (_, e) | LEval e | LBreakIf (_, e) | LThrow e | LReturn e -> re e
+        | LCallVoidS (_, xs) -> List.iter re xs
+        | LMemFill (a, v, n) -> re a; re v; re n
+        | LIf (c, t, g) -> re c; List.iter rs t; List.iter rs g
+        | LWhile (c, bd) -> re c; List.iter rs bd
+        | LBlock (_, bd) -> List.iter rs bd
+        | LTryStmt (bd, r, er, h) -> see r; see er; re bd; List.iter rs h
+        | _ -> ()
+    for s in f.LBody do rs s
+    for r in f.LParams do dictSet rtys r.Id r.RTy
+    let tyOf (i : int) : LTy = match dictTryFind rtys i with Some t -> t | None -> W
     let ps =
         f.LParams
         |> List.map (fun r -> cTy r.RTy + " " + regName r)
@@ -461,8 +510,10 @@ let emitFunc (f : LFunc) : string list =
             + (if List.isEmpty ps then "void" else String.concat ", " ps) + ") {")
     b.Indent <- 1
     let nparams = List.length f.LParams
-    f.LRegs |> List.iteri (fun i t ->
-        if i >= nparams then line b (cTy t + " " + regName { Id = i; RTy = t } + " = 0;"))
+    f.LRegs |> List.iteri (fun i _ ->
+        if i >= nparams then
+            let t = tyOf i
+            line b (cTy t + " " + regName { Id = i; RTy = t } + " = 0;"))
     for s in f.LBody do stmt b s
     b.Indent <- 0
     line b "}"
@@ -475,8 +526,258 @@ let emitFunc (f : LFunc) : string list =
 /// same: register every type, build the string constants as real heap objects
 /// (a collected heap has no data segment to point into), then run the module
 /// initialisers in order.
+/// The C structural trio, written against the SAME runtime tables the wasm
+/// helpers walk. Emitted rather than kept in the runtime header because every
+/// constant in it — the word, the tids, the root slots, the descriptor word
+/// indices — is a property of the module being compiled.
+let private emitTrio (b : CBuf) (md : LModule) : unit =
+    let w = md.MWord
+    let g (n : string) = "g_" + cident n
+    let L (s : string) = line b s
+    L ("#define FPPW " + string w)
+    L ("#define FPP_STRTID " + string md.MStrTid)
+    L ("#define FPP_FLTTID " + string md.MFloatTid)
+    L ("#define FPP_I64TID " + string md.MInt64Tid)
+    L ("#define FPP_CMPSLOT " + string md.MCmpTblSlot)
+    L ("#define FPP_CIDEQSLOT " + string md.MCidEqSlot)
+    L ("#define FPP_FIRSTUSER " + string md.MFirstUserCid)
+    L ("#define FPP_TIW_CID " + string md.MTiCid)
+    L ("#define FPP_TIW_VTABLE " + string md.MTiVtable)
+    L ("#define FPP_TIW_INLINE " + string md.MTiInline)
+    L ("#define FPP_TIW_NFIELDS " + string md.MTiNFields)
+    L ("#define FPP_TIW_FIELDS " + string md.MTiFields)
+    L ("#define FPP_TIW_LOADKIND " + string md.MTiLoadKind)
+    L "static uintptr_t fpp_ld_(uintptr_t p, uintptr_t off){ return *(uintptr_t *)(p + off); }"
+    // THE TABLES ARE INT ARRAYS: four-byte elements after a two-word header.
+    // The word is the POINTER width, not the element width, and reading these
+    // by the word ran off the end of the array into the next object.
+    // `$atoi`/`$atol` are hand-emitted by the wasm backend too, and they take a
+    // STRING POINTER and answer a RAW machine value — not the runtime's
+    // `fpp_to_int`, which takes a tagged V and answers a tagged one.
+    L "static uintptr_t fpp_atoi_(uintptr_t s){"
+    L "    uintptr_t n, i = 0; intptr_t acc = 0; int neg = 0; uint16_t c;"
+    L "    if (!s) return 0;"
+    L "    n = fpp_ld_(s, FPPW);"
+    L "    if (n > 0) { memcpy(&c, (void *)(s + 2*FPPW), 2); if (c == 45) { neg = 1; i = 1; } }"
+    L "    for (; i < n; i++) { memcpy(&c, (void *)(s + 2*FPPW + 2*i), 2); acc = acc * 10 + (intptr_t)c - 48; }"
+    L "    return (uintptr_t)(neg ? -acc : acc); }"
+    L "static int64_t fpp_atol_(uintptr_t s){"
+    L "    uintptr_t n, i = 0; int64_t acc = 0; int neg = 0; uint16_t c;"
+    L "    if (!s) return 0;"
+    L "    n = fpp_ld_(s, FPPW);"
+    L "    if (n > 0) { memcpy(&c, (void *)(s + 2*FPPW), 2); if (c == 45) { neg = 1; i = 1; } }"
+    L "    for (; i < n; i++) { memcpy(&c, (void *)(s + 2*FPPW + 2*i), 2); acc = acc * 10 + (int64_t)c - 48; }"
+    L "    return neg ? -acc : acc; }"
+    L "static uint32_t fpp_tbl4_(uintptr_t t, uintptr_t i){ uint32_t v; memcpy(&v, (void *)(t + 2*FPPW + 4*i), 4); return v; }"
+    L "static uintptr_t fpp_cmptbl_(void){ return (uintptr_t)FPP_ROOTS[FPP_CMPSLOT]; }"
+    L "static uintptr_t fpp_ntids_(void){ uintptr_t t = fpp_cmptbl_(); return t ? fpprt_array_len((fpprt_ref)t) : 0; }"
+    L "static uintptr_t fpp_info_(uintptr_t tid){ uintptr_t t = fpp_cmptbl_();"
+    L "    return (t && tid < fpprt_array_len((fpprt_ref)t)) ? fpp_tbl4_(t, tid) : 0; }"
+    // a stamped subclass compares as its base; 0 in the table means no override
+    L "static uintptr_t fpp_caneq_(uintptr_t cid){"
+    L "    uintptr_t t = (uintptr_t)FPP_ROOTS[FPP_CIDEQSLOT];"
+    L "    if (!t || cid >= fpprt_array_len((fpprt_ref)t)) return cid;"
+    L "    { uint32_t c = fpp_tbl4_(t, cid); return c ? c : cid; } }"
+    // IS THIS WORD AN OBJECT? On wasm the bound is linear memory; natively the
+    // collector owns the only authoritative answer, and a raw scalar riding a
+    // uniform word must never be dereferenced.
+    L "static int fpp_obj_(uintptr_t v){"
+    L "    uintptr_t h;"
+    L "    if (!v || (v & 1) || !fpprt_maybe_object(v)) return 0;"
+    L "    h = fpp_ld_(v, 0);"
+    L "    return (h & 1) && (h >> 1) < fpp_ntids_(); }"
+    L ("static uintptr_t fpp_desc_(uintptr_t tid){ uintptr_t ix = " + g "$tiidx" + "; return ix ? fpp_ld_(ix, FPPW*tid) : 0; }")
+    L "static uintptr_t fpp_cidof_(uintptr_t hdr){ uintptr_t d = fpp_desc_(hdr >> 1); return d ? fpp_ld_(d, FPPW*FPP_TIW_CID) : 0; }"
+    L "static uintptr_t fpp_vtslot_(uintptr_t hdr, int slot){"
+    L "    uintptr_t d = fpp_desc_(hdr >> 1), row;"
+    L "    if (!d) return 0;"
+    L "    row = fpp_ld_(d, FPPW*FPP_TIW_VTABLE);"
+    L "    return row ? fpp_ld_(row, FPPW*slot) : 0; }"
+    if md.MVtSlots > 0 && not (List.isEmpty md.MFnTable) then
+        L "static uintptr_t fpp_vcall2_(uintptr_t idx, uintptr_t a, uintptr_t b){"
+        L "    return ((uintptr_t (*)(uintptr_t, uintptr_t))FPP_FNTAB[idx])(a, b); }"
+        // A ROW THAT IS THE WALKER ITSELF IS NOT A ROW. The wasm backend
+        // installs per-record `$reqv<cid>`/`$rcmp<cid>`/`$rhash<cid>`
+        // specialisations as a FAST path; this emitter has only the general
+        // descriptor walk, which is the same answer (the wasm battery passes
+        // with the specialisations switched off — that is what says so). Left
+        // dispatched, the row calls straight back into the walker and the
+        // first record comparison recurses until the stack ends.
+        L ("static uintptr_t fpp_realrow_(uintptr_t idx, void *self){"
+           + " return (idx && idx < " + string (List.length md.MFnTable)
+           + " && FPP_FNTAB[idx] != self) ? idx : 0; }")
+    else
+        L "static uintptr_t fpp_vcall2_(uintptr_t idx, uintptr_t a, uintptr_t b){ (void)idx;(void)a;(void)b; return 0; }"
+        L "static uintptr_t fpp_realrow_(uintptr_t idx, void *self){ (void)idx;(void)self; return 0; }"
+    L "static double fpp_ldf_(uintptr_t p, uintptr_t off, int k){"
+    L "    if (k == 6) { float f; memcpy(&f, (void *)(p + off), 4); return (double)f; }"
+    L "    { double d; memcpy(&d, (void *)(p + off), 8); return d; } }"
+    L "static int64_t fpp_ldl_(uintptr_t p, uintptr_t off){ int64_t v; memcpy(&v, (void *)(p + off), 8); return v; }"
+    // a 4-byte int slot, at its own width and signedness — NOT a value word
+    L "static intptr_t fpp_ldw_(uintptr_t p, uintptr_t off, int k){"
+    L "    switch (k) {"
+    L "    case 7: { int16_t v; memcpy(&v, (void *)(p + off), 2); return v; }"
+    L "    case 8: { uint16_t v; memcpy(&v, (void *)(p + off), 2); return v; }"
+    L "    case 9: { int8_t v; memcpy(&v, (void *)(p + off), 1); return v; }"
+    L "    case 10: { uint8_t v; memcpy(&v, (void *)(p + off), 1); return v; }"
+    L "    case 2: { uint32_t v; memcpy(&v, (void *)(p + off), 4); return (intptr_t)v; }"
+    L "    default: { int32_t v; memcpy(&v, (void *)(p + off), 4); return v; } } }"
+    L "static int32_t fpp_fold64_(int64_t v){ return (int32_t)v ^ (int32_t)((uint64_t)v >> 32); }"
+    // the total float order: NaN equal to itself and below every number, with
+    // $unord raised so an ORDERING operator over the structure answers false
+    L "static intptr_t fpp_cmpf_(double x, double y){"
+    L "    intptr_t r = (x > y) - (x < y);"
+    L "    if (r == 0 && !(x == y)) {"
+    L ("        " + g "$unord" + " = 1;")
+    L "        if (x != x) r = (y != y) ? 0 : -1; else r = 1; }"
+    L "    return r; }"
+    // THE DESCRIPTOR WALK. A type with an inline layout describes itself field
+    // by field, at each field's own width — walking those as value words would
+    // read a double's bit pattern as a pointer. Answers 1 when it applied.
+    L "static int fpp_descwalk_(int mode, uintptr_t a, uintptr_t bb, uintptr_t tid, intptr_t *out){"
+    L "    uintptr_t dp = fpp_desc_(tid), dd; intptr_t dn, di, h = 0;"
+    L "    if (!dp || !fpp_ld_(dp, FPPW*FPP_TIW_INLINE)) return 0;"
+    L "    dn = (intptr_t)fpp_ld_(dp, FPPW*FPP_TIW_NFIELDS);"
+    L "    if (dn <= 0) return 0;"
+    L "    dd = fpp_ld_(dp, FPPW*FPP_TIW_FIELDS);"
+    L "    for (di = 0; di < dn; di++) {"
+    L "        uintptr_t doff = fpp_ld_(dd, 2*FPPW*(uintptr_t)di);"
+    L "        uintptr_t dix = fpp_ld_(dd, 2*FPPW*(uintptr_t)di + FPPW);"
+    L "        int dk = dix ? (int)fpp_ld_(dix, FPPW*FPP_TIW_LOADKIND) : 0;"
+    L "        intptr_t r;"
+    L "        if (dk == 0) {"
+    L "            r = (mode == 2) ? fpp_whashv(fpp_ld_(a, doff))"
+    L "              : (mode == 1) ? fpp_weqv(fpp_ld_(a, doff), fpp_ld_(bb, doff))"
+    L "                            : fpp_wcmpv(fpp_ld_(a, doff), fpp_ld_(bb, doff));"
+    L "        } else if (dk == 3 || dk == 6) {"
+    L "            double x = fpp_ldf_(a, doff, dk);"
+    L "            if (mode == 2) r = (x == 0.0) ? 0 : fpp_fold64_(fpp_d2bits(x));"
+    L "            else { double y = fpp_ldf_(bb, doff, dk);"
+    L "                   r = (mode == 1) ? (x == y) : fpp_cmpf_(x, y); }"
+    L "        } else if (dk == 4 || dk == 5) {"
+    L "            int64_t x = fpp_ldl_(a, doff);"
+    L "            if (mode == 2) r = fpp_fold64_(x);"
+    L "            else { int64_t y = fpp_ldl_(bb, doff);"
+    L "                   r = (mode == 1) ? (x == y)"
+    L "                     : (dk == 5 ? (((uint64_t)x > (uint64_t)y) - ((uint64_t)x < (uint64_t)y))"
+    L "                                : ((x > y) - (x < y))); }"
+    L "        } else {"
+    L "            intptr_t x = fpp_ldw_(a, doff, dk);"
+    L "            if (mode == 2) r = x;"
+    L "            else { intptr_t y = fpp_ldw_(bb, doff, dk);"
+    L "                   r = (mode == 1) ? (x == y)"
+    L "                     : ((dk == 2 || dk == 8 || dk == 10)"
+    L "                        ? (((uintptr_t)x > (uintptr_t)y) - ((uintptr_t)x < (uintptr_t)y))"
+    L "                        : ((x > y) - (x < y))); } }"
+    L "        if (mode == 0) { if (r) { *out = r; return 1; } }"
+    L "        else if (mode == 1) { if (!r) { *out = 0; return 1; } }"
+    L "        else h = h * 31 + r; }"
+    L "    *out = (mode == 0) ? 0 : (mode == 1) ? 1 : h;"
+    L "    return 1; }"
+    // $cmpv — the TOTAL order. Raw scalars order as signed words, strings by
+    // content, floats by the total order, arrays and identity-declaring
+    // classes by their own rule, everything else word by word.
+    L "static intptr_t fpp_wcmpv(uintptr_t a, uintptr_t b){"
+    L "    uintptr_t ca, cb, tid, info; intptr_t tot, st, wi, r;"
+    L "    intptr_t sa = (intptr_t)a, sb = (intptr_t)b;"
+    L "    if (a == b) { if (fpp_obj_(a) && fpp_ld_(a, 0) == (((uintptr_t)FPP_FLTTID << 1) | 1)) {"
+    L "            double x = fpp_ldf_(a, FPPW, 3); return fpp_cmpf_(x, x); } return 0; }"
+    L "    if ((a & 1) && (b & 1)) return (sa > sb) - (sa < sb);"
+    L "    if (!a) { if (b & 1) return (sa > sb) - (sa < sb); return -1; }"
+    L "    if (!b) { if (a & 1) return (sa > sb) - (sa < sb); return 1; }"
+    L "    if (a & 1) { if (fpp_obj_(b)) return -1; return (sa > sb) - (sa < sb); }"
+    L "    if (b & 1) { if (fpp_obj_(a)) return 1; return (sa > sb) - (sa < sb); }"
+    L "    if (!fpp_obj_(a) || !fpp_obj_(b)) return (sa > sb) - (sa < sb);"
+    L "    ca = fpp_ld_(a, 0); cb = fpp_ld_(b, 0);"
+    if md.MVtSlots > 0 then
+        L "    if (ca == cb && (intptr_t)fpp_cidof_(ca) >= FPP_FIRSTUSER) {"
+        L "        uintptr_t x = fpp_realrow_(fpp_vtslot_(ca, 2), (void *)fpp_wcmpv);"
+        L "        if (x) return (intptr_t)fpp_vcall2_(x, a, b);"
+        L "        x = fpp_realrow_(fpp_vtslot_(ca, 0), (void *)fpp_weqv);"
+        L "        if (x) { if (fpp_vcall2_(x, a, b)) return 0;"
+        L "                 return (a > b) - (a < b); } }"
+    L "    if (ca == (((uintptr_t)FPP_STRTID << 1) | 1) && cb == ca) return (intptr_t)fpp_str_cmp(a, b);"
+    L "    if (ca == (((uintptr_t)FPP_FLTTID << 1) | 1) && cb == ca)"
+    L "        return fpp_cmpf_(fpp_ldf_(a, FPPW, 3), fpp_ldf_(b, FPPW, 3));"
+    L "    if (ca == (((uintptr_t)FPP_I64TID << 1) | 1) && cb == ca) {"
+    L "        int64_t x = fpp_ldl_(a, FPPW), y = fpp_ldl_(b, FPPW); return (x > y) - (x < y); }"
+    L "    if (ca != cb) {"
+    L "        uintptr_t x = fpp_caneq_(fpp_cidof_(ca)), y = fpp_caneq_(fpp_cidof_(cb));"
+    L "        if (x != y) return ((intptr_t)x > (intptr_t)y) - ((intptr_t)x < (intptr_t)y); }"
+    L "    tid = ca >> 1; info = fpp_info_(tid);"
+    L "    if ((info & 0x3FF) == 0x3FF) return (a > b) - (a < b);"
+    L "    if (fpp_descwalk_(0, a, b, tid, &r)) return r;"
+    L "    tot = (intptr_t)(info & 0x3FF); st = (intptr_t)(info >> 10);"
+    L "    for (wi = 1; wi < tot; wi++) {"
+    L "        uintptr_t x = fpp_ld_(a, FPPW*(uintptr_t)wi), y = fpp_ld_(b, FPPW*(uintptr_t)wi);"
+    L "        if ((st >> wi) & 1) r = fpp_wcmpv(x, y);"
+    L "        else r = ((intptr_t)x > (intptr_t)y) - ((intptr_t)x < (intptr_t)y);"
+    L "        if (r) return r; }"
+    L "    return 0; }"
+    // $eqv — equality is NOT `$cmpv = 0`: floats are IEEE here, so a NaN is
+    // unequal to itself and `[nan] = [nan]` is false
+    L "static intptr_t fpp_weqv(uintptr_t a, uintptr_t b){"
+    L "    uintptr_t ca, cb, tid, info; intptr_t tot, st, wi, r;"
+    L "    if (a == b) { if (fpp_obj_(a) && fpp_ld_(a, 0) == (((uintptr_t)FPP_FLTTID << 1) | 1)) {"
+    L "            double x = fpp_ldf_(a, FPPW, 3); return x == x; } return 1; }"
+    L "    if (!fpp_obj_(a) || !fpp_obj_(b)) return 0;"
+    L "    ca = fpp_ld_(a, 0); cb = fpp_ld_(b, 0);"
+    if md.MVtSlots > 0 then
+        L "    if (ca == cb && (intptr_t)fpp_cidof_(ca) >= FPP_FIRSTUSER) {"
+        L "        uintptr_t x = fpp_realrow_(fpp_vtslot_(ca, 0), (void *)fpp_weqv);"
+        L "        if (x) return (intptr_t)fpp_vcall2_(x, a, b); }"
+    L "    if (ca == (((uintptr_t)FPP_STRTID << 1) | 1) && cb == ca) return fpp_str_cmp(a, b) == 0;"
+    L "    if (ca == (((uintptr_t)FPP_FLTTID << 1) | 1) && cb == ca)"
+    L "        return fpp_ldf_(a, FPPW, 3) == fpp_ldf_(b, FPPW, 3);"
+    L "    if (ca == (((uintptr_t)FPP_I64TID << 1) | 1) && cb == ca)"
+    L "        return fpp_ldl_(a, FPPW) == fpp_ldl_(b, FPPW);"
+    L "    if (ca != cb && fpp_caneq_(fpp_cidof_(ca)) != fpp_caneq_(fpp_cidof_(cb))) return 0;"
+    L "    tid = ca >> 1; info = fpp_info_(tid);"
+    L "    if ((info & 0x3FF) == 0x3FF) return 0;"
+    L "    if (fpp_descwalk_(1, a, b, tid, &r)) return r;"
+    L "    tot = (intptr_t)(info & 0x3FF); st = (intptr_t)(info >> 10);"
+    L "    for (wi = 1; wi < tot; wi++) {"
+    L "        uintptr_t x = fpp_ld_(a, FPPW*(uintptr_t)wi), y = fpp_ld_(b, FPPW*(uintptr_t)wi);"
+    L "        if ((st >> wi) & 1) { if (!fpp_weqv(x, y)) return 0; }"
+    L "        else if (x != y) return 0; }"
+    L "    return 1; }"
+    // $hashv — only CONSISTENCY matters (equal values hash equal), and it must
+    // agree with the witnessed raw fast path: a raw scalar IS its own hash
+    L "static intptr_t fpp_whashv(uintptr_t v){"
+    L "    uintptr_t cid, tid, info; intptr_t h, tot, st, wi, r;"
+    L "    if (!v) return 0;"
+    L "    if (!fpp_obj_(v)) return (intptr_t)v;"
+    L "    cid = fpp_ld_(v, 0);"
+    if md.MVtSlots > 0 then
+        L "    { uintptr_t x = fpp_realrow_(fpp_vtslot_(cid, 1), (void *)fpp_wrhash_);"
+        L "      if (x) return (intptr_t)fpp_vcall2_(x, v, 0); }"
+    L "    if (cid == (((uintptr_t)FPP_STRTID << 1) | 1)) {"
+    L "        uintptr_t n = fpp_ld_(v, FPPW); uintptr_t i;"
+    L "        int32_t hh = (int32_t)n ^ (int32_t)-2128831035;"
+    L "        for (i = 0; i < 4 && i < n; i++) {"
+    L "            uint16_t u0, u1;"
+    L "            memcpy(&u0, (void *)(v + 2*FPPW + 2*i), 2);"
+    L "            memcpy(&u1, (void *)(v + 2*FPPW + 2*(n - 1 - i)), 2);"
+    L "            hh = (int32_t)((uint32_t)(hh ^ u0) * 16777619u);"
+    L "            hh = (int32_t)((uint32_t)(hh ^ u1) * 16777619u); }"
+    L "        return hh; }"
+    L "    if (cid == (((uintptr_t)FPP_FLTTID << 1) | 1)) return fpp_fold64_(fpp_d2bits(fpp_ldf_(v, FPPW, 3)));"
+    L "    if (cid == (((uintptr_t)FPP_I64TID << 1) | 1)) return fpp_fold64_(fpp_ldl_(v, FPPW));"
+    L "    tid = cid >> 1; info = fpp_info_(tid);"
+    L "    if ((info & 0x3FF) == 0x3FF) return (intptr_t)fpp_ld_(v, FPPW);"
+    L "    if (fpp_descwalk_(2, v, v, tid, &r)) return r;"
+    L "    tot = (intptr_t)(info & 0x3FF); st = (intptr_t)(info >> 10); h = 0;"
+    L "    for (wi = 1; wi < tot; wi++) {"
+    L "        uintptr_t x = fpp_ld_(v, FPPW*(uintptr_t)wi);"
+    L "        h = h * 31 + (((st >> wi) & 1) ? fpp_whashv(x) : (intptr_t)x); }"
+    L "    return h; }"
+    // `$rhash` rides a two-argument vtable row; the extra word is ignored
+    L "static uintptr_t fpp_wrhash_(uintptr_t a, uintptr_t b){ (void)b; return (uintptr_t)fpp_whashv(a); }"
+    L ""
+
 let emitModule (md : LModule) : string list =
     cword <- md.MWord
+    globalTys <- dictNew ()
     emittedNames <- dictNew ()
     for f in md.MFuncs do dictSet emittedNames f.LName true
     globalSlots <- dictNew ()
@@ -493,6 +794,8 @@ let emitModule (md : LModule) : string list =
     // the lowered code needs no adjustment at all. See PLAN-CBACK.md for why
     // this rather than fpprt's per-frame scheme.
     let slots = md.MRootSlots + 262144
+    // every value-word constant goes through this — see `wordLit`
+    line b "#define W_(x) ((uintptr_t)(x))"
     line b ("#define FPP_ROOT_SLOTS_FIXED " + string md.MRootSlots)
     line b ("#define FPP_ROOT_SLOTS " + string slots)
     line b "static fpprt_ref FPP_ROOTS[FPP_ROOT_SLOTS];"
@@ -604,10 +907,16 @@ let emitModule (md : LModule) : string list =
     // cannot fall behind a new one.
     let globals = dictNew<string, bool> ()
     for g in md.MGlobals do dictSet globals g true
+    // AN INITIALISER'S TARGET IS A GLOBAL TOO, and it is named the way the IR
+    // names it (`$g<hash>`) while `MGlobals` carries the definition SITE
+    // ("t.fpp:192"). The two lists are the same globals under two spellings,
+    // so the site-named ones are dead here — harmless — but a target missing
+    // from both is an undeclared identifier and the module does not compile.
+    for (nm, _) in md.MInitStore do dictSet globals nm true
     // the backend's OWN globals. Walking the IR finds the ones lowered code
     // names, but these are set up by the startup and read by hand-written
     // helpers, so nothing in the captured tree mentions them.
-    for g in [ "$sbuf"; "$ti"; "$tiidx"; "$tiend"; "$ahp"; "$alim" ] do
+    for g in [ "$sbuf"; "$ti"; "$tiidx"; "$tiend"; "$ahp"; "$alim"; "$unord" ] do
         dictSet globals g true
     let rec ge (e : LExpr) : unit =
         match e with
@@ -633,9 +942,23 @@ let emitModule (md : LModule) : string list =
     // `$roots` and `$sp` are the shadow stack declared above, under their own
     // names so the helpers can use them; the rest start zeroed and are set at
     // startup where they mean something.
+    // A GLOBAL HAS A TYPE. Its initialiser's RESULT type is that type — a
+    // `float` module binding is a `double` slot, and declaring it `uintptr_t`
+    // CONVERTS the value on the way in instead of holding it, which is how a
+    // parsed float came back as an integer.
+    let gTy = globalTys
+    let initRes = dictNew<string, LTy> ()
+    for f in md.MFuncs do dictSet initRes f.LName f.LResult
+    for (nm, store) in md.MInitStore do
+        match store with
+        | None -> (match dictTryFind initRes nm with
+                   | Some t when t <> W -> dictSet gTy nm t
+                   | _ -> ())
+        | Some _ -> ()
     for g, _ in dictPairs globals do
         if g <> "$roots" && g <> "$sp" && (dictTryFind globalSlots g).IsNone then
-            line b ("static uintptr_t g_" + cident g + ";")
+            let t = match dictTryFind gTy g with Some t -> t | None -> W
+            line b ("static " + cTy t + " g_" + cident g + ";")
     line b ("#define g_" + cident "$roots" + " g_roots")
     line b ("#define g_" + cident "$sp" + " g_sp")
     line b ""
@@ -645,6 +968,12 @@ let emitModule (md : LModule) : string list =
         let ps = f.LParams |> List.map (fun r -> cTy r.RTy)
         line b (cTy f.LResult + " " + cname f.LName + "("
                 + (if List.isEmpty ps then "void" else String.concat ", " ps) + ");")
+    // The trio's PROTOTYPES go here rather than with its bodies: a vtable row
+    // names `$reqv101` and friends, so the code table below refers to them.
+    line b "static intptr_t fpp_wcmpv(uintptr_t, uintptr_t);"
+    line b "static intptr_t fpp_weqv(uintptr_t, uintptr_t);"
+    line b "static intptr_t fpp_whashv(uintptr_t);"
+    line b "static uintptr_t fpp_wrhash_(uintptr_t, uintptr_t);"
     line b ""
     // the closure code table — what `LCallIdx` indexes
     if not (List.isEmpty md.MFnTable) then
@@ -654,6 +983,18 @@ let emitModule (md : LModule) : string list =
         b.Indent <- 0
         line b "};"
         line b ""
+    // THE STRUCTURAL TRIO. `$eqv`/`$cmpv`/`$hashv` are HAND-EMITTED by the wasm
+    // backend, not runtime routines, so this emitter owes its own — and the
+    // runtime's `fpp_eqv` beside it is NOT a substitute: it belongs to the old
+    // C backend, whose scalars are TAGGED and whose tables (`fpp_tclass_`,
+    // `fpp_tfields_`) nothing here fills. Routed there, a record compared
+    // unequal to itself with nothing reported.
+    //
+    // These read exactly what the wasm versions read: the tid -> shape-info
+    // table (low 10 bits a word count, the rest a ref bitmask, 0x3FF the array
+    // sentinel), the cid-equivalence table, and each type's descriptor for its
+    // vtable row and its inline field run. Same tables, same order of tests.
+    emitTrio b md
     // startup: types first (nothing may allocate before its shape exists),
     // then the string constants, then the module initialisers
     line b "static void fpp_register_types(void) {"
@@ -675,6 +1016,17 @@ let emitModule (md : LModule) : string list =
     line b "static void fpp_build_consts(void) {"
     b.Indent <- 1
     line b "uintptr_t t;"
+    // THE STARTUP INT ARRAYS, before the constants: the structural trio reads
+    // the shape-info table, and building a string constant already hashes.
+    for (slot, vals) in md.MIntArrays do
+        let n = List.length vals
+        if n > 0 then
+            line b ("t = (uintptr_t)fpprt_alloc_array(" + string md.MIntTid + ", " + string n + ");")
+            vals |> List.iteri (fun i v ->
+                if v <> 0 then
+                    line b ("*(uint32_t *)(t + " + string (2 * md.MWord + 4 * i) + ") = "
+                            + string v + "u;"))
+            line b ("FPP_ROOTS[" + string slot + "] = (fpprt_ref)t;")
     for (slot, bytes) in md.MStrConsts do
         let nunits = bytes.Length / 2
         line b ("t = (uintptr_t)fpprt_alloc_array(" + string md.MStrTid + ", " + string nunits + ");")
@@ -713,22 +1065,27 @@ let emitModule (md : LModule) : string list =
     // collected, and a witness address has to remain valid across every
     // collection. A word flagged as a pointer holds an INDEX into the pool
     // and becomes that slot's address here.
-    line b ("g_" + cident "$ti" + " = (uintptr_t)calloc(" + string (List.length md.MTiData) + " + 1, 4);")
+    // ONE WORD PER SLOT, not four bytes. A pool slot may hold an ADDRESS — a
+    // witness points into the pool and a descriptor names its own field
+    // descriptors — so a uint32_t slot truncates every one of them at word 8,
+    // and the lowered readers index the pool by `word * TIW_x` regardless.
+    let w = md.MWord
+    line b ("g_" + cident "$ti" + " = (uintptr_t)calloc(" + string (List.length md.MTiData) + " + 1, " + string w + ");")
     line b ("g_" + cident "$tiend" + " = g_" + cident "$ti" + " + "
-            + string (4 * List.length md.MTiData) + ";")
-    line b ("g_" + cident "$tiidx" + " = (uintptr_t)calloc(" + string (1 + (md.MTiIdx |> List.fold (fun a (t, _) -> if t > a then t else a) 0)) + ", 4);")
+            + string (w * List.length md.MTiData) + ";")
+    line b ("g_" + cident "$tiidx" + " = (uintptr_t)calloc(" + string (1 + (md.MTiIdx |> List.fold (fun a (t, _) -> if t > a then t else a) 0)) + ", " + string w + ");")
     b.Indent <- 1
-    md.MTiData |> List.iteri (fun i (isPtr, w) ->
-        if w <> 0 then
+    md.MTiData |> List.iteri (fun i (isPtr, v0) ->
+        if v0 <> 0 then
             let v =
-                if isPtr then "g_" + cident "$ti" + " + " + string (4 * w)
-                else string w + "u"
-            line b ("*(uint32_t *)(g_" + cident "$ti" + " + " + string (4 * i) + ") = (uint32_t)("
+                if isPtr then "g_" + cident "$ti" + " + " + string (w * v0)
+                else string v0 + "u"
+            line b ("*(uintptr_t *)(g_" + cident "$ti" + " + " + string (w * i) + ") = (uintptr_t)("
                     + v + ");"))
     for (tid, ix) in md.MTiIdx do
         if ix <> 0 then
-            line b ("*(uint32_t *)(g_" + cident "$tiidx" + " + " + string (4 * tid)
-                    + ") = (uint32_t)(g_" + cident "$ti" + " + " + string (4 * ix) + ");")
+            line b ("*(uintptr_t *)(g_" + cident "$tiidx" + " + " + string (w * tid)
+                    + ") = (uintptr_t)(g_" + cident "$ti" + " + " + string (w * ix) + ");")
     b.Indent <- 1
     // the scratch buffer print and format staging use, in root slot 0 with
     // `$sbuf` pointing past its header — the same thing the wasm startup does
