@@ -10028,7 +10028,7 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             // GC: the fill value may be a heap pointer live across the array
             // allocation — push it over the safepoint and read it back
             @ (if gc then spushCheckedAt "iv" (LGet (wReg iv)) else [])
-            @ [ LSet (wReg bs, (if gc then LCall ("$fpallocn", [ LConstW (gcTid ctx.LSt "arr" 4 FK_REF_ARRAY 2); LGet (wReg cnt) ]) else LAlloc (LPrim (AddW, [ LConstW (HDR + wordBytes); LPrim (MulW, [ LGet (wReg cnt); LConstW 4 ]) ])))) ]
+            @ [ LSet (wReg bs, (if gc then LCall ("$fpallocn", [ LConstW (gcTid ctx.LSt "arr" wordBytes FK_REF_ARRAY 2); LGet (wReg cnt) ]) else LAlloc (LPrim (AddW, [ LConstW ARRHDR; LPrim (MulW, [ LGet (wReg cnt); LConstW wordBytes ]) ])))) ]
             @ (if gc then [ LSet (wReg iv, LCall ("$spop", [])) ] else [])
             @ (if gc then [] else [ LStore (W, LGet (wReg bs), 0, LConstW CID_ARRAY); LStore (W, LGet (wReg bs), HDR, LGet (wReg cnt)) ])
             @ [ LSet (wReg it, LConstW 0)
@@ -12280,7 +12280,7 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         // the elements from offset 8. Each element is pushed to the shadow stack
         // BEFORE the allocation (which may collect) and popped back after — a
         // move updates the pushed pointer, so nothing in flight is lost.
-        let tid = gcTid st "arr" 4 FK_REF_ARRAY 2
+        let tid = gcTid st "arr" wordBytes FK_REF_ARRAY 2
         let len = List.head slots
         let elems = List.tail slots
         // a constant element is not a heap pointer (and an even raw constant must
@@ -12289,8 +12289,8 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         let isConst e = match e with LConstW _ -> true | _ -> false
         let idx = elems |> List.mapi (fun i v -> i, v)
         let pushes = idx |> List.filter (fun (_, v) -> not (isConst v)) |> List.collect (fun (_, v) -> gcPushAt "objslot" v)
-        let pops = idx |> List.filter (fun (_, v) -> not (isConst v)) |> List.rev |> List.collect (fun (i, _) -> gcPopInto (LGet (wReg b)) (8 + 4 * i))
-        let consts = idx |> List.filter (fun (_, v) -> isConst v) |> List.map (fun (i, v) -> LStore (W, LGet (wReg b), 8 + 4 * i, v))
+        let pops = idx |> List.filter (fun (_, v) -> not (isConst v)) |> List.rev |> List.collect (fun (i, _) -> gcPopInto (LGet (wReg b)) (ARRHDR + wordBytes * i))
+        let consts = idx |> List.filter (fun (_, v) -> isConst v) |> List.map (fun (i, v) -> LStore (W, LGet (wReg b), ARRHDR + wordBytes * i, v))
         LDo (pushes @ [ LSet (wReg b, LCall ("$fpallocn", [ LConstW tid; len ])) ] @ pops @ consts, LGet (wReg b))
     elif gc && not (List.isEmpty genIdx) && not unresolvedGen then
         // GENERIC aggregate in a generic body: every slot's witness is in scope,
@@ -18018,7 +18018,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         gcStrTid <- gcTid st "str" 2 FK_SCALAR_ARRAY 0
         gcByteTid <- gcTid st "byte" 1 FK_SCALAR_ARRAY 0
         gcIntTid <- gcTid st "int" 4 FK_SCALAR_ARRAY 0
-        gcArrTid <- gcTid st "arr" 4 FK_REF_ARRAY 2
+        gcArrTid <- gcTid st "arr" wordBytes FK_REF_ARRAY 2
         // map the ref-array tid to CID_ARRAY so a dynamically seq-typed array
         // (e.g. `(x.ToArray() :> seq).GetEnumerator()`) is recognised by
         // $isBuiltinSeq at runtime and routed to the built-in array iterator

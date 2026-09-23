@@ -813,11 +813,12 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "static uintptr_t fpp_vcall2_(uintptr_t, uintptr_t, uintptr_t);"
     L "static uintptr_t fpp_realrow_(uintptr_t, void *);"
     L ("#define FPP_ARRITERTID " + string md.MArrIterTid)
-    L ("static int fpp_islist_(uintptr_t v){ uint32_t t = (uint32_t)(fpp_ld_(v, 0) >> 1); return "
-       + (match md.MListTids |> List.filter (fun t -> t <> 0) with
-          | [] -> "0"
-          | ts -> ts |> List.map (fun t -> "t == " + string t + "u") |> String.concat " || ")
-       + "; }")
+    // THE BUILT-IN SEQ TEST IS BY CLASS ID. A cons cell's tid is chosen per
+    // ELEMENT KIND at construction — a raw-headed list carries a tid whose
+    // refoffs exclude the head — so there is no one list tid to compare
+    // against, and comparing the three the module names missed every
+    // concrete one. Every cons tid maps to CID_LIST, which is the question.
+    L "static int fpp_islist_(uintptr_t v){ return v && fpp_cidof_(fpp_ld_(v, 0)) == 2u; }"
     L ("#define FPP_ITERTID " + string md.MIterTid)
     L "static int fpp_obj_(uintptr_t);"
     L "/* ---- LISTS AND THE BUILT-IN ITERATORS ------------------------------------"
@@ -854,8 +855,14 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "    return 0; }"
     L "static uintptr_t fpp_wliter_new(uintptr_t src){"
     L "    uintptr_t it;"
-    L "    if ((fpp_ld_(src, 0) >> 1) == FPP_STRTID) src = fpp_wstr_chars(src);"
-    L "    if (fpp_arrstride_(src)) {"
+    // THE EMPTY LIST IS NULL, and `$isBuiltinSeq` answers true for it, so this
+    // is reached with 0. wasm reads a header at address 0 and gets a cid of 0
+    // — a list iterator over nothing, which is the right answer by accident;
+    // natively the same read faults.
+    L "    if (!src) { it = (uintptr_t)fpprt_alloc(FPP_ITERTID);"
+    L "               *(uintptr_t *)(it + FPPW) = 0; *(uintptr_t *)(it + 2*FPPW) = 0; return it; }"
+    L "    if (fpp_cidof_(fpp_ld_(src, 0)) == 6u) src = fpp_wstr_chars(src);"
+    L "    if (fpp_cidof_(fpp_ld_(src, 0)) == 1u) {"
     L "        fpp_spush(src); it = (uintptr_t)fpprt_alloc(FPP_ARRITERTID); src = fpp_spop();"
     L "        *(uintptr_t *)(it + FPPW) = src;"
     L "        *(uintptr_t *)(it + 2*FPPW) = (uintptr_t)-1;"
@@ -889,11 +896,11 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "        { uint32_t v; memcpy(&v, (void *)a, 4); return v; } }"
     L "    return fpp_ld_(fpp_ld_(it, 2*FPPW), FPPW); }"
     L "static uintptr_t fpp_wisbuiltinseq(uintptr_t v){"
-    L "    uint32_t tid;"
+    L "    uintptr_t c;"
+    L "    if (!v) return 1;"
     L "    if (!fpp_obj_(v)) return 0;"
-    L "    tid = (uint32_t)(fpp_ld_(v, 0) >> 1);"
-    L "    if (tid == FPP_STRTID || tid == FPP_ARRITERTID || tid == FPP_ITERTID) return 1;"
-    L "    return fpp_arrstride_(v) != 0 || fpp_islist_(v); }"
+    L "    c = fpp_cidof_(fpp_ld_(v, 0));"
+    L "    return c == 2u || c == 1u || c == 6u; }"
     // A BOXED SCALAR RENDERS AS THE TYPE IT CARRIES — that is the point of
     // each scalar having its own box class. Answering "?" for all of them is
     // the same information loss one layer on.
@@ -1439,6 +1446,8 @@ let emitModule (md : LModule) : string list =
             + string (w * List.length md.MTiData) + ";")
     line b ("g_" + cident "$tiidx" + " = (uintptr_t)calloc(" + string (1 + (md.MTiIdx |> List.fold (fun a (t, _) -> if t > a then t else a) 0)) + ", " + string w + ");")
     b.Indent <- 1
+    // A ZERO in a POINTER slot means ABSENT (`runOf` answers 0 for an empty
+    // field run), not "the descriptor at pool index 0" — leave it zero.
     md.MTiData |> List.iteri (fun i (isPtr, v0) ->
         if v0 <> 0 then
             let v =
@@ -1446,6 +1455,8 @@ let emitModule (md : LModule) : string list =
                 else string v0 + "u"
             line b ("*(uintptr_t *)(g_" + cident "$ti" + " + " + string (w * i) + ") = (uintptr_t)("
                     + v + ");"))
+    // ...but in the TID table a zero index means NO DESCRIPTOR, not the one at
+    // index 0 — the wasm startup skips those and so must this.
     for (tid, ix) in md.MTiIdx do
         if ix <> 0 then
             line b ("*(uintptr_t *)(g_" + cident "$tiidx" + " + " + string (w * tid)
