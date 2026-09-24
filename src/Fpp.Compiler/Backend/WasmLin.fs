@@ -652,6 +652,11 @@ let private FK_SCALAR_ARRAY = 2
 /// storage rather than an array of pointers to one object per element.
 let private FK_POD_ARRAY = 4
 let private FK_TAGGED = 5    // uniform tagged-word objects (see fpprt-embedder.h)
+/// the tagged walk restricted to a MAP of slots. See fpprt.h: plain FK_TAGGED
+/// can only exclude a raw PREFIX, so it scans the slots that are KNOWN to hold
+/// a raw scalar too — and an `int` here is an untagged word, which "skip the
+/// odd ones" does not protect.
+let private FK_TAGGED_MAP = 6
 
 // import fpprt's memory and the allocator/GC/root API a GC-mode module needs.
 // Declared among the imports so the shared memory is index 0 and every fpprt
@@ -764,6 +769,23 @@ let private gcTid (st : St) (shapeKey : string) (sizeBytes : int) (kind : int) (
 // offsets are recorded in TidRefoffs and emitted into the static g_refoffs pool
 // at startup. Lets a tuple/union hold raw inline scalars — the collector traces
 // ONLY these offsets, so an even int word is never chased as a pointer.
+/// a shape whose listed slots are scanned BY TAG and whose unlisted ones are
+/// not scanned at all — the conservative fallback that is actually
+/// conservative (see FK_TAGGED_MAP).
+let private gcTidTaggedMap (st : St) (shapeKey : string) (sizeBytes : int) (scanoffs : int list) : int =
+    match dictTryFind st.Tids shapeKey with
+    | Some t -> t
+    | None ->
+        let t = st.TidNext
+        st.TidNext <- t + 1
+        dictSet st.Tids shapeKey t
+        vecAdd st.TidRegs (t, sizeBytes, FK_TAGGED_MAP, List.length scanoffs)
+        dictSet st.TidRefoffs t scanoffs
+        if System.Environment.GetEnvironmentVariable "FPP_TIDDUMP" = "1" then
+            eprintfn "TID %d = %s (kind taggedmap, scan %s)" t shapeKey
+                (String.concat "," (List.map (fun r -> string r) scanoffs))
+        t
+
 let private gcTidRef (st : St) (shapeKey : string) (sizeBytes : int) (refoffs : int list) : int =
     match dictTryFind st.Tids shapeKey with
     | Some t -> t
@@ -9094,6 +9116,23 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             | Some m -> order |> List.map (fun fnm -> match m |> List.tryPick (fun (f, k) -> if f = fnm then Some k else None) with Some k -> k | None -> RKGen)
             | None -> valExprs |> List.map (refKindOfElemC ctx)
         let baseWits = genWitsOf ctx 0 valExprs
+        // FPP_KINDDBG=1: the ref-kind each field slot was classified as, per
+        // construction. A `g` here is what sends the whole object to the
+        // conservative TAGGED shape, which in the raw-int model is not
+        // conservative at all — it chases every even word.
+        if System.Environment.GetEnvironmentVariable "FPP_KINDDBG" = "1" then
+            eprintfn "KINDS %s [%s] order=[%s] in %s" name
+                (baseKinds |> List.map (fun k -> match k with RKRef -> "r" | RKRaw -> "s" | RKGen -> "g") |> String.concat "")
+                (String.concat "," order) curFnDbg
+            for (fnm, ve) in List.zip order valExprs do
+                let tag =
+                    match ve with
+                    | ELit (LInt x) -> "lit:" + x
+                    | EVar (v2, sch) | EVarI (v2, sch, _) -> "var:" + v2.Name + ":" + (match prune sch.Body with TCon (cn, _) -> cn | TVar _ -> "'v" | _ -> "?")
+                    | EApp (EUnknown u, _) -> "app:" + u
+                    | EUnknown u -> "unk:" + u
+                    | _ -> "other"
+                eprintfn "  KIND %s.%s = %s" name fnm tag
         match (if gc then dictTryFind st.WitnessedClasses name else None) with
         | Some k ->
             // trailing class-param witness pointers, one per class type param:
@@ -9795,6 +9834,27 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
                 let (sty, _) = leafStor kind
                 let r = match dictTryFind fmap fn with Some r -> r | None -> 0
                 LStore (sty, elemBase, ARRHDR + off - HDR, LGet { Id = r; RTy = vty }))
+        LDo ([ LSet (wReg ar, coreToLowE ctx arr); LSet (wReg ir, (coreToLowE ctx i)) ]
+             @ boundsGuard ctx e ar ir @ copies, lowInt 0)
+    // THE ZERO STRUCT IS ZERO LEAVES, not a null pointer with fields read off
+    // it. `Unchecked.defaultof<'a>` lowers to the zero WORD, and the arm below
+    // materialises its value and copies the leaves out — so clearing a vacated
+    // slot (which is what `ResizeArray.RemoveAt` does) read fields at address
+    // 0. On wasm that lands in low linear memory and answers garbage into a
+    // dead slot; natively it faults.
+    | EIndexSet (ek, arr, i, v) when
+            (podArrOf st ek).IsSome
+            && (match v with
+                | EUnknown "Unchecked.defaultof" -> true
+                | EUnknown n | EApp (EUnknown n, _) -> n.StartsWith "$zero"
+                | _ -> false) ->
+        let (layout, stride) = optGet (podArrOf st ek)
+        let ar = freshTmp ctx
+        let ir = freshTmp ctx
+        let elemBase = LPrim (AddW, [ LGet (wReg ar); LPrim (MulW, [ LGet (wReg ir); LConstW stride ]) ])
+        let copies = podLayoutLeaves st layout |> List.map (fun (off, kind) ->
+            let (sty, _) = leafStor kind
+            LStore (sty, elemBase, ARRHDR + off - HDR, zeroOfTy (storValTy sty)))
         LDo ([ LSet (wReg ar, coreToLowE ctx arr); LSet (wReg ir, (coreToLowE ctx i)) ]
              @ boundsGuard ctx e ar ir @ copies, lowInt 0)
     | EIndexSet (ek, arr, i, v) when (podArrOf st ek).IsSome ->
@@ -12426,7 +12486,25 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
         // Building it PRECISE with a default `ref` witness scanned that raw
         // scalar and the collector chased it (int-valued maps trapped at scale).
         (if g > 6 then tagWhyTooManyGen <- tagWhyTooManyGen + 1 else tagWhyGenGuard <- tagWhyGenGuard + 1)
-        let taggedTid = gcTid st ("s:" + string cid + ":" + string n + ":" + string raw) (HDR + wordBytes * n) FK_TAGGED (1 + raw)
+        // THE FALLBACK MUST NOT SCAN A SLOT WE KNOW IS RAW. Plain FK_TAGGED
+        // excludes a raw PREFIX only, so a known-scalar slot sitting BEFORE an
+        // unresolved one was scanned anyway — and an `int` is an untagged word
+        // here, so the tag test does not save it. `Seq.init 100000`'s
+        // enumerator is exactly that shape: `[n : int; f : int -> 'a]`, where
+        // the stamped clone could not classify `f`, and the collector chased
+        // the count 100000. Keep the tag test for the unresolved slots and
+        // leave the known-raw ones out of the map.
+        let knownRawIdx = [ 0 .. n - 1 ] |> List.filter staticRaw
+        let taggedTid =
+            if List.isEmpty knownRawIdx then
+                gcTid st ("s:" + string cid + ":" + string n + ":" + string raw) (HDR + wordBytes * n) FK_TAGGED (1 + raw)
+            else
+                let scan =
+                    [ 0 .. n - 1 ] |> List.filter (fun i -> not (staticRaw i))
+                    |> List.map (fun i -> HDR + wordBytes * i)
+                gcTidTaggedMap st
+                    ("s:" + string cid + ":" + string n + ":" + string raw + ":tm:" + pat)
+                    (HDR + wordBytes * n) scan
         (if cid >= CID_FIRST_USER || cid = CID_LIST then vecAdd st.TidCid (taggedTid, cid))
         let anyUnknownExpr =
             genIdx |> List.fold (fun acc i -> LPrim (OrW, [ acc; LPrim (AndW, [ refMaskOf (optGet (witOf i)); LConstW 2 ]) ])) (LConstW 0)
@@ -12595,7 +12673,23 @@ and private lowObjR (ctx : LowCtx) (cid : int) (raw : int) (slots : LExpr list) 
                 // trick FPP_CELLDBG plays for cells, which is the only reason
                 // the cell cases in this file were ever traceable.
                 let sk = if System.Environment.GetEnvironmentVariable "FPP_SHAPEDBG" = "1" then sk + "@" + curFnDbg else sk
-                gcTid st sk (HDR + wordBytes * n) FK_TAGGED (1 + raw)
+                // ...and the same here as in the resolved-generic path: a slot
+                // the compiler DID classify as raw must stay out of the scan.
+                // This is the arm `Seq.init` lands on — one unresolved generic
+                // capture beside a plain `int` — and the plain tagged form
+                // scanned the int, which an untagged word cannot survive.
+                let knownRaw =
+                    match refKinds with
+                    | Some ks when List.length ks = n ->
+                        [ 0 .. n - 1 ] |> List.filter (fun i -> List.item i ks = RKRaw)
+                    | _ -> []
+                if List.isEmpty knownRaw then gcTid st sk (HDR + wordBytes * n) FK_TAGGED (1 + raw)
+                else
+                    let scan =
+                        [ 0 .. n - 1 ]
+                        |> List.filter (fun i -> not (List.contains i knownRaw))
+                        |> List.map (fun i -> HDR + wordBytes * i)
+                    gcTidTaggedMap st (sk + ":tm") (HDR + wordBytes * n) scan
         // built-in cids skip the tid->cid table, EXCEPT CID_LIST: $isBuiltinSeq
         // recovers a cons cell's class-id from it, so every FK_STRUCT cons variant
         // must map back to CID_LIST.
@@ -17094,6 +17188,10 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                     vecAdd flat (cn, (match dictTryFind st.UnionTag cn with Some t -> t | None -> 0))
                 dictSet st.UnionFlat uname (vecToList flat)
         | _ -> ()
+    // FPP_CIDDUMP=1: the class-id table, for reading a shape key (`s:<cid>:…`)
+    // back to the type that built it
+    if System.Environment.GetEnvironmentVariable "FPP_CIDDUMP" = "1" then
+        for n, c in dictPairs st.ClassId do eprintfn "CID %d = %s" c n
     let nCid = nextCid
     // GC: eagerly intern the fpprt type-id for every type-testable shape and
     // record its tid<->cid pair. Uses the SAME shape key as allocation, so the

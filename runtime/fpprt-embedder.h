@@ -82,6 +82,7 @@ static inline int fpprt_untraced_(void) {
 #define FPPRT_EMB_KIND_EPHEMERON 3u
 #define FPPRT_EMB_KIND_POD_ARRAY 4u
 #define FPPRT_EMB_KIND_TAGGED 5u
+#define FPPRT_EMB_KIND_TAGGED_MAP 6u
 
 struct fpprt_header { uintptr_t tag; };
 
@@ -368,6 +369,19 @@ static inline size_t gc_trace_object(struct gc_ref ref,
          * drop tagged scalars" is answered by measurement. */
         if (w[i] & 1) fpprt_tagged_seen_++;
         else if (w[i]) { fpprt_tagged_ptr_++; visit(gc_edge(&w[i]), heap, trace_data); }
+      }
+    }
+    return t->size;
+  case FPPRT_EMB_KIND_TAGGED_MAP:
+    /* the tagged walk, restricted to the slots the compiler could NOT rule
+     * out. A statically-raw slot is simply not in the map, which is what
+     * makes this conservative where plain TAGGED is not — see fpprt.h. */
+    if (visit) {
+      uintptr_t *w = (uintptr_t *)obj;
+      for (uint32_t k = 0; k < t->nrefs; k++) {
+        uintptr_t *slot = (uintptr_t *)((char *)w + t->refoffs[k]);
+        if (*slot & 1) fpprt_tagged_seen_++;
+        else if (*slot) { fpprt_tagged_ptr_++; visit(gc_edge(slot), heap, trace_data); }
       }
     }
     return t->size;

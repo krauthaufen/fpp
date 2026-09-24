@@ -45,9 +45,26 @@ enum fpprt_type_kind {
   FPPRT_KIND_TAGGED = 5,       /* wasm-linear uniform model: scan body words
                                   from `nrefs` (first-payload index), follow
                                   the even (pointer) ones; no refoffs map    */
-  FPPRT_KIND_POD_ARRAY = 4     /* flat struct elems WITH ref fields:
+  FPPRT_KIND_POD_ARRAY = 4,    /* flat struct elems WITH ref fields:
                                   size = elem bytes, refoffs = per-elem
                                   ELEM-RELATIVE ref offsets              */
+  FPPRT_KIND_TAGGED_MAP = 6    /* FPPRT_KIND_TAGGED restricted to a MAP: scan
+                                  only the offsets in refoffs, still skipping
+                                  odd words.
+
+                                  FPPRT_KIND_TAGGED exists as the conservative
+                                  answer for an object some of whose slots the
+                                  compiler could not classify — but its only
+                                  exclusion is a raw PREFIX, so it also scans
+                                  the slots that ARE known to hold a raw
+                                  scalar. In the wasm-linear model an `int` is
+                                  an UNTAGGED word, so "skip the odd ones"
+                                  does not protect it and the collector chased
+                                  a plain integer (seqmod's `Seq.init`: the
+                                  count 100000 sat beside a slot whose kind
+                                  was unresolved). This keeps the tag test for
+                                  the unresolved slots and simply leaves the
+                                  known-raw ones out.                     */
 };
 
 struct fpprt_type {

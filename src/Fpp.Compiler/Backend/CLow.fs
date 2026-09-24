@@ -967,8 +967,12 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     // natively the same read faults.
     L "    if (!src) { it = (uintptr_t)fpprt_alloc(FPP_ITERTID);"
     L "               *(uintptr_t *)(it + FPPW) = 0; *(uintptr_t *)(it + 2*FPPW) = 0; return it; }"
-    L "    if (fpp_cidof_(fpp_ld_(src, 0)) == 6u) src = fpp_wstr_chars(src);"
-    L "    if (fpp_cidof_(fpp_ld_(src, 0)) == 1u) {"
+    // the STRING test is by tid (exact), the ARRAY test by SHAPE. Asking the
+    // class id for the array case missed the char array `ToCharArray` builds —
+    // its own tid, with no cid of its own — and a string then walked as a list
+    // of cons cells, reading its first element as a tail.
+    L "    if ((fpp_ld_(src, 0) >> 1) == FPP_STRTID) src = fpp_wstr_chars(src);"
+    L "    if (fpp_arrstride_(src)) {"
     L "        fpp_spush(src); it = (uintptr_t)fpprt_alloc(FPP_ARRITERTID); src = fpp_spop();"
     L "        *(uintptr_t *)(it + FPPW) = src;"
     L "        *(uintptr_t *)(it + 2*FPPW) = (uintptr_t)-1;"
