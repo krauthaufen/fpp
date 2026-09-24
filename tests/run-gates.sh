@@ -64,6 +64,12 @@ done
 # four, which is what makes it worth its minutes — every bug it has found was
 # a place where wasm32 makes two different things look identical.
 gates+=("native-gate|$here/tooling/cback/native-gate.sh")
+# ...and the SAME gate over every conformance suite. This is the one that
+# proves the native backend rather than sampling it: 120 programs, each built
+# by cc and diffed against the wasm oracle. It is the long pole of this suite
+# and worth it — the wasm side has a fixpoint to hold it honest and the native
+# side has only this.
+gates+=("native-sweep|$here/tooling/cback/native-sweep.sh")
 gates+=("gstruct-lowir-gate|$here/tooling/gstruct-lowir-gate.sh")
 gates+=("byref-lowir-gate|$here/tooling/byref-lowir-gate.sh")
 gates+=("mstruct-lowir-gate|$here/tooling/mstruct-lowir-gate.sh")

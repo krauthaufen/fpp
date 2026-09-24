@@ -258,6 +258,12 @@ module TypeInfo =
     ///
     /// ALIASES ARE THE SAME TYPE, not near-misses: int/int32, float/double,
     /// float32/single, and the native-width pair.
+    /// THE TARGET'S POINTER WIDTH. `nativeint` is pointer-sized BY DEFINITION,
+    /// so it is the one entry in the table below that is not a property of the
+    /// language alone. Four unless a backend says otherwise, which is what
+    /// wasm32 wants and what every reader assumed when it was a constant.
+    let mutable targetWord = 4
+
     let primitiveOf (n : string) : ScalarDesc option =
         let mk bytes signed isFloat numeric stored boxKind =
             Some { Bytes = bytes; Signed = signed; Float = isFloat; BoxKind = boxKind
@@ -265,8 +271,8 @@ module TypeInfo =
         match n with
         | "int" | "int32" -> mk 4 true false true true 1
         | "uint32" -> mk 4 false false true true 8
-        | "nativeint" -> mk 4 true false true true 9
-        | "unativeint" -> mk 4 false false true true 9
+        | "nativeint" -> mk targetWord true false true true 9
+        | "unativeint" -> mk targetWord false false true true 9
         | "int16" -> mk 2 true false true true 6
         | "uint16" -> mk 2 false false true true 7
         | "sbyte" -> mk 1 true false true true 5

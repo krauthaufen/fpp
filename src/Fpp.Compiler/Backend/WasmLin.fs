@@ -5631,6 +5631,10 @@ let setTargetWord (n : int) : unit =
     wordBytes <- n
     HDR <- n
     ARRHDR <- n + n
+    // `nativeint` is pointer-sized, and the primitive table is read by the
+    // DESCRIPTOR derivation as well as by this file — left at four it told the
+    // two different stories about the same field.
+    TypeInfo.targetWord <- n
 
 /// A POINTER is one `nativeint` — the single place the target's pointer width
 /// is spelled, so a 64-bit target changes here rather than in every layout.
