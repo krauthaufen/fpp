@@ -308,11 +308,11 @@ together, and they have each caught things review did not.
 
 ```bash
 dotnet build -c Release                      # ~30 s
-dotnet run  -c Release --project tests/Fpp.Tests      # ~4 min, 692 tests
-tests/conformance/run.sh                              # 113 suites, fsi oracle
+dotnet run  -c Release --project tests/Fpp.Tests      # ~11 min, 714 tests
+tests/conformance/run.sh                              # 120 suites, fsi oracle
 dotnet fsi  tests/bootstrap/fixpoint.fsx              # ~2 min, corpus
 dotnet fsi  tests/bootstrap/fixpoint.fsx self         # ~7 min, THE gate
-./tests/run-gates.sh --full                           # ~9 min, all 41, parallel
+./tests/run-gates.sh --full                           # ~18 min, all 45, parallel
 tests/tooling/perf/regress.sh --timing                # perf, on a QUIET box
 ```
 
