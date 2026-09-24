@@ -356,7 +356,6 @@ and private runtimeName (f : string) : string option =
     // root array these are slot operations rather than runtime calls
     | "$spush" -> Some "fpp_spush"
     | "$spop" -> Some "fpp_spop"
-    | "$isa" -> Some "fpp_isa"
     | "$showv" -> Some "fpp_wshowv"
     | "$strv" -> Some "fpp_wstrv"
     | "$novt" -> Some "fpp_novt"
@@ -375,6 +374,14 @@ and private runtimeName (f : string) : string option =
     | "$isBuiltinSeq" -> Some "fpp_wisbuiltinseq"
     | "$cbreg" -> Some "fpp_cbreg"
     | "$fpwatch" -> Some "fpprt_watch"
+    // weak references and the ephemeron table are runtime services under their
+    // own names — a rename, not new code
+    | "$fpweaknew" -> Some "fpprt_weak_new"
+    | "$fpweakget" -> Some "fpprt_weak_get"
+    | "$fpephnew" -> Some "fpprt_eph_new"
+    | "$fpephkey" -> Some "fpprt_eph_key"
+    | "$fpephval" -> Some "fpprt_eph_value"
+    | "$fpdrain1" -> Some "fpprt_drain1"
     | "$gcdrain" -> Some "fpp_gcdrain"
     | "$fpenvget" -> Some "fpp_fpenvget"
     | "$fpenvbyte" -> Some "fpp_fpenvbyte"
@@ -923,6 +930,38 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "static uintptr_t fpp_vtslot_(uintptr_t, int);"
     L "static uintptr_t fpp_vcall2_(uintptr_t, uintptr_t, uintptr_t);"
     L "static uintptr_t fpp_realrow_(uintptr_t);"
+    // the freelist head and bump pointer are ordinary module globals, and a
+    // global's C name is its MANGLED one — spell the alias rather than the
+    // name, the way `g_roots`/`g_sp` already are
+    L ("#define g_cbfree g_" + cident "$cbfree")
+    L ("#define g_cbnext g_" + cident "$cbnext")
+    L ("#define FPP_CB_BASE " + string md.MCbBase)
+    L ("#define FPP_CB_SLOTS " + string md.MCbSlots)
+    // THE CALLBACK SLOTS. A closure handed to the host — `jsCallback`, or a
+    // cleanup watch — is parked in the root table so a collection finds and
+    // UPDATES it; the host holds the slot's ADDRESS, which is why the tag the
+    // runtime carries had to become pointer-wide. A freed slot goes on a
+    // freelist, marked by an odd link so nothing mistakes it for a closure.
+    L "static uintptr_t fpp_cbreg(uintptr_t clo){"
+    L "    uintptr_t p = 0;"
+    L "    if (g_cbfree) { p = g_cbfree; g_cbfree = fpp_ld_(p, 0) & ~(uintptr_t)1; }"
+    L "    if (!p) {"
+    L "        if (g_cbnext >= FPP_CB_SLOTS) { fputs(\"fpp: out of callback slots\\n\", stderr); abort(); }"
+    L "        p = g_roots + (uintptr_t)FPP_CB_BASE*FPPW + g_cbnext*FPPW;"
+    L "        g_cbnext++; }"
+    L "    *(uintptr_t *)p = clo;"
+    L "    return p; }"
+    // pop dead cleanup tags and invoke each parked closure once. The slot is
+    // recycled BEFORE the call: the closure already rides a local, and a
+    // cleanup that registers new cleanups may reuse the slot.
+    L "static void fpp_gcdrain(void){"
+    L "    for (;;) {"
+    L "        uintptr_t t = fpprt_drain1(1), clo;"
+    L "        if (!t) break;"
+    L "        clo = fpp_ld_(t, 0);"
+    L "        *(uintptr_t *)t = g_cbfree | 1;"
+    L "        g_cbfree = t;"
+    L "        fpp_vcall2_(fpp_ld_(clo, 2*FPPW), clo, 0); } }"
     L ("#define FPP_ARRITERTID " + string md.MArrIterTid)
     // THE BUILT-IN SEQ TEST IS BY CLASS ID. A cons cell's tid is chosen per
     // ELEMENT KIND at construction — a raw-headed list carries a tid whose
@@ -1383,9 +1422,7 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     line b "static uintptr_t fpp_literCur(uintptr_t a){ (void)a; FPP_TODO(\"literCur\"); }"
     line b "static uintptr_t fpp_literNext(uintptr_t a){ (void)a; FPP_TODO(\"literNext\"); }"
     line b "static uintptr_t fpp_isBuiltinSeq(uintptr_t a){ (void)a; FPP_TODO(\"isBuiltinSeq\"); }"
-    line b "static uintptr_t fpp_cbreg(uintptr_t a){ (void)a; FPP_TODO(\"cbreg\"); }"
     
-    line b "static void fpp_gcdrain(void){ /* no cleanup queue yet: nothing to drain */ }"
     line b "static uintptr_t fpp_str_find(uintptr_t a, uintptr_t c, uintptr_t d){ (void)a;(void)c;(void)d; FPP_TODO(\"str_find\"); }"
     line b "static uintptr_t fpp_strsub(uintptr_t a, uintptr_t c, uintptr_t d){ (void)a;(void)c;(void)d; FPP_TODO(\"strsub\"); }"
     line b "static uintptr_t fpp_str_split_char(uintptr_t a, uintptr_t c){ (void)a;(void)c; FPP_TODO(\"str_split_char\"); }"
@@ -1448,7 +1485,8 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // the backend's OWN globals. Walking the IR finds the ones lowered code
     // names, but these are set up by the startup and read by hand-written
     // helpers, so nothing in the captured tree mentions them.
-    for g in [ "$sbuf"; "$ti"; "$tiidx"; "$tiend"; "$ahp"; "$alim"; "$unord" ] do
+    for g in [ "$sbuf"; "$ti"; "$tiidx"; "$tiend"; "$ahp"; "$alim"; "$unord"
+               "$cbfree"; "$cbnext" ] do
         dictSet globals g true
     let rec ge (e : LExpr) : unit =
         match e with

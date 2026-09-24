@@ -488,17 +488,21 @@ fpprt_ref fpprt_eph_value(fpprt_ref e) {
 
 static fpprt_ref *watch_chunks_[1024];
 static size_t watch_nchunks_ = 0;
-static struct { uint32_t tag, kind; } *watch_meta_ = NULL;
+/* THE TAG IS AN ADDRESS. The cleanup queue carries a callback SLOT, which
+ * is a pointer — 32 bits on wasm32 and not on a 64-bit target, where a
+ * uint32_t tag truncated it and the drain invoked a closure read out of
+ * the low half of a pointer. */
+static struct { uintptr_t tag; uint32_t kind; } *watch_meta_ = NULL;
 static size_t watch_n_ = 0, watch_cap_ = 0;
 static pthread_mutex_t watch_lock_ = PTHREAD_MUTEX_INITIALIZER;
 
-static struct { uint32_t *tags; size_t n, cap, drained; } deadq_[FPPRT_WATCH_KINDS];
+static struct { uintptr_t *tags; size_t n, cap, drained; } deadq_[FPPRT_WATCH_KINDS];
 
 static fpprt_ref *watch_slot_(size_t i) {
   return &watch_chunks_[i / FPPRT_WATCH_CHUNK][i % FPPRT_WATCH_CHUNK];
 }
 
-void fpprt_watch(fpprt_ref o, uint32_t tag, uint32_t kind) {
+void fpprt_watch(fpprt_ref o, uintptr_t tag, uint32_t kind) {
   if (kind >= FPPRT_WATCH_KINDS) abort();
   /* the ephemeron allocation can collect — never under the lock, and the
    * watched object rides a frame across it (idhash's discipline) */
@@ -543,7 +547,7 @@ static void watch_scan_(void) {
       if (deadq_[k].n == deadq_[k].cap) {
         deadq_[k].cap = deadq_[k].cap ? deadq_[k].cap * 2 : 64;
         deadq_[k].tags = realloc(deadq_[k].tags,
-                                 deadq_[k].cap * sizeof(uint32_t));
+                                 deadq_[k].cap * sizeof(*deadq_[k].tags));
         if (!deadq_[k].tags) abort();
       }
       deadq_[k].tags[deadq_[k].n++] = watch_meta_[i].tag;
@@ -553,10 +557,10 @@ static void watch_scan_(void) {
   watch_n_ = w;
 }
 
-uint32_t fpprt_drain1(uint32_t kind) {
+uintptr_t fpprt_drain1(uint32_t kind) {
   if (kind >= FPPRT_WATCH_KINDS) return 0;
   pthread_mutex_lock(&watch_lock_);
-  uint32_t tag = 0;
+  uintptr_t tag = 0;
   if (deadq_[kind].drained < deadq_[kind].n)
     tag = deadq_[kind].tags[deadq_[kind].drained++];
   if (deadq_[kind].drained == deadq_[kind].n)

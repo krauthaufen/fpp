@@ -209,10 +209,10 @@ int fpprt_maybe_object(uintptr_t v);
  * fpprt_collect. Kinds keep consumers apart: 0 = JS handle ids the host
  * glue releases, 1 = F++ cleanup-closure slots the module invokes. A watch
  * holds nothing alive: the edge to `o` is an ephemeron key. */
-void fpprt_watch(fpprt_ref o, uint32_t tag, uint32_t kind);
+void fpprt_watch(fpprt_ref o, uintptr_t tag, uint32_t kind);
 /* Pop one queued dead tag of `kind`; 0 when the queue is empty (0 is not a
  * valid tag for either kind: handle 0 is null, slot 0 is the heap base). */
-uint32_t fpprt_drain1(uint32_t kind);
+uintptr_t fpprt_drain1(uint32_t kind);
 /* ---- pinning ----------------------------------------------------------- */
 
 /* Object will not move for the rest of its life (mmc collectors; on the

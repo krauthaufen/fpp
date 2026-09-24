@@ -19642,7 +19642,9 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                    MTiInline = TypeInfo.TIW_INLINE
                    MTiNFields = TypeInfo.TIW_NFIELDS
                    MTiFields = TypeInfo.TIW_FIELDS
-                   MTiLoadKind = TypeInfo.TIW_LOADKIND })
+                   MTiLoadKind = TypeInfo.TIW_LOADKIND
+                   MCbBase = cbBase
+                   MCbSlots = CB_SLOTS })
     let bytes = assembleWith m pages st.UsesExn ""
     if not (isNull (System.Environment.GetEnvironmentVariable "FPP_LINWARN")) then
         for w in vecToList st.Warnings do eprintfn "LINWARN %s" w
@@ -19705,7 +19707,8 @@ let captureProgramLowIR (emit : unit -> byte[] * string list) : LModule * string
                   MIterTid = 0; MListTids = []; MBoxwTids = []
                   MCmpTblSlot = 0; MCidEqSlot = 0
                   MFirstUserCid = 0; MVtSlots = 0; MTiCid = 0; MTiVtable = 0
-                  MTiInline = 0; MTiNFields = 0; MTiFields = 0; MTiLoadKind = 0 }
+                  MTiInline = 0; MTiNFields = 0; MTiFields = 0; MTiLoadKind = 0
+                  MCbBase = 0; MCbSlots = 0 }
         m, errs
     finally
         captureLowIR <- false

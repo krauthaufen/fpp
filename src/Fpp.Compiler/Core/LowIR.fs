@@ -317,4 +317,9 @@ type LModule =
       MTiInline : int
       MTiNFields : int
       MTiFields : int
-      MTiLoadKind : int }
+      MTiLoadKind : int
+      /// the CALLBACK SLOT AREA inside the root table: where a closure handed
+      /// to the host (`jsCallback`, a cleanup watch) is parked so a collection
+      /// can find and update it. Base slot index and capacity.
+      MCbBase : int
+      MCbSlots : int }
