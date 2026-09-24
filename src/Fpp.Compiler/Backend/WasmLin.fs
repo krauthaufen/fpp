@@ -8705,7 +8705,22 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
               // the scanned shape costs nothing anyway.
               | None when gc -> lowGenericCons ctx None (coreToLowE ctx h) (coreToLowE ctx t)
               | None -> lowObjR ctx CID_LIST 0 [ coreToLowE ctx h; coreToLowE ctx t ] (Some [ RKGen; RKRef ]) [])
-         | k -> lowObjR ctx CID_LIST 0 [ coreToLowE ctx h; coreToLowE ctx t ] (Some [ k; RKRef ]) [])
+         | k ->
+             // FPP_CONSDBG=1: the head's classification and the expression it
+             // came from. A cons whose head is an int but classified REF is a
+             // raw scalar in a slot the collector follows.
+             if System.Environment.GetEnvironmentVariable "FPP_CONSDBG" = "1" then
+                 let tag =
+                     match h with
+                     | EVar (v2, sch) | EVarI (v2, sch, _) ->
+                         "var:" + v2.Name + ":" + (match prune sch.Body with TCon (cn, _) -> cn | TVar _ -> "'v" | _ -> "?")
+                     | ELit (LInt x) -> "lit:" + x
+                     | EApp (EUnknown u, _) -> "app:" + u
+                     | EApp _ -> "app:?:" + printConOf st h
+                     | _ -> "other:" + printConOf st h
+                 eprintfn "CONS %s head=%s in %s"
+                     (match k with RKRef -> "r" | RKRaw -> "s" | RKGen -> "g") tag curFnDbg
+             lowObjR ctx CID_LIST 0 [ coreToLowE ctx h; coreToLowE ctx t ] (Some [ k; RKRef ]) [])
     // list append: `a @ b` rebuilds a's spine onto b. Without this it fell to the
     // EPrim arithmetic path and `intArithOp`'s `%` default — `a @ b` compiled as
     // `a rem b` on two list POINTERS, trapping (divide-by-zero) the moment a spine

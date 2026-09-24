@@ -118,12 +118,17 @@ let private binOp (op : LOp) : (string * string) option =
     // a 64-bit shift takes its count MOD 64, as wasm's i64 shifts do — and in
     // C a shift by 64 is undefined, so `1L <<< 64` answered anything at all
     | ShlL -> Some ("fpp_shl64", "call")
-    | DivSL -> Some ("/", "") | RemSL -> Some ("%", "") | ShrSL -> Some ("fpp_shrs64", "call")
+    // EXPLICITLY SIGNED. The wrapping ops above produce a `uint64_t`-typed C
+    // expression, and C's usual conversions then make a signed `/` or `%` over
+    // one of them UNSIGNED: `-7L % 2L` answered 1, while the same computation
+    // through a bound variable answered -1.
+    | DivSL -> Some ("/", "int64_t") | RemSL -> Some ("%", "int64_t")
+    | ShrSL -> Some ("fpp_shrs64", "call")
     | DivUL -> Some ("/", "uint64_t") | RemUL -> Some ("%", "uint64_t")
     | ShrUL -> Some ("fpp_shru64", "call")
     | EqL -> Some ("==", "") | NeL -> Some ("!=", "")
-    | LtSL -> Some ("<", "") | GtSL -> Some (">", "")
-    | LeSL -> Some ("<=", "") | GeSL -> Some (">=", "")
+    | LtSL -> Some ("<", "int64_t") | GtSL -> Some (">", "int64_t")
+    | LeSL -> Some ("<=", "int64_t") | GeSL -> Some (">=", "int64_t")
     | LtUL -> Some ("<", "uint64_t") | GtUL -> Some (">", "uint64_t")
     | LeUL -> Some ("<=", "uint64_t") | GeUL -> Some (">=", "uint64_t")
     | AddF -> Some ("+", "") | SubF -> Some ("-", "")
