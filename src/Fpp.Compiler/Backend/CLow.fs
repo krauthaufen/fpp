@@ -1344,12 +1344,20 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     line b "#include <string.h>"
     line b "#include \"fpprt.h\""
     line b "#include \"fpprt-lang.h\""
+    line b "#include <pthread.h>"
     line b ""
     // THE SHADOW STACK. One flat array registered once, exactly as the wasm
     // shim does — `$roots` is its ADDRESS and `$sp` a BYTE offset into it, so
     // the lowered code needs no adjustment at all. See PLAN-CBACK.md for why
     // this rather than fpprt's per-frame scheme.
-    let slots = md.MRootSlots + 262144
+    // THE SHADOW STACK HAS TO BE AS DEEP AS THE WASM ONE. The reactor gives it
+    // FPPRT_WASM_NROOTS = 2097152 slots; 262144 above the fixed ones is a
+    // quarter of that, and this language RECURSES — the compiler's own lexer
+    // goes ~24000 frames deep over the prelude, each pushing several roots. A
+    // push past the end writes into whatever follows the array and the matching
+    // pop reads it back, which is a value out of the next object rather than a
+    // crash at the overflow.
+    let slots = max 2097152 (md.MRootSlots + 262144)
     // every value-word constant goes through this — see `wordLit`
     line b "#define W_(x) ((uintptr_t)(x))"
     line b ("#define FPP_ROOT_SLOTS_FIXED " + string md.MRootSlots)
@@ -1626,7 +1634,20 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     b.Indent <- 0
     line b "}"
     line b ""
-    line b "int main(void) {"
+    // A BIG STACK, because this language RECURSES. Lowering descends per
+    // expression node and a match compiles to nested blocks, so the compiler's
+    // own sources bottom out ~24000 frames deep — the fsx harness runs
+    // emission on a 512 MB thread and stage-1 gets `--max-wasm-stack` for
+    // exactly this. A native binary has to arrange its own, rather than
+    // depend on whatever `ulimit -s` happens to be: 8 MB is the usual default
+    // and it is not enough.
+    //
+    // fpprt's mutator is per-thread, so the RUNTIME comes up on this thread
+    // too — main only spawns and joins. If the thread cannot be created the
+    // body still runs inline, which is the old behaviour rather than a
+    // failure.
+    line b "static void *fpp_main_(void *fpp_arg_) {"
+    line b "  (void)fpp_arg_;"
     b.Indent <- 1
     line b "fpprt_init(0);"
     // the inline allocation cache: the lowered code reads the bump pointer
@@ -1648,10 +1669,20 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // descriptors — so a uint32_t slot truncates every one of them at word 8,
     // and the lowered readers index the pool by `word * TIW_x` regardless.
     let w = md.MWord
-    line b ("g_" + cident "$ti" + " = (uintptr_t)calloc(" + string (List.length md.MTiData) + " + 1, " + string w + ");")
+    line b ("g_" + cident "$ti" + " = (uintptr_t)calloc(" + string (List.length md.MTiData) + " + 64, " + string w + ");")
     line b ("g_" + cident "$tiend" + " = g_" + cident "$ti" + " + "
             + string (w * List.length md.MTiData) + ";")
     line b ("g_" + cident "$tiidx" + " = (uintptr_t)calloc(" + string (1 + (md.MTiIdx |> List.fold (fun a (t, _) -> if t > a then t else a) 0)) + ", " + string w + ");")
+    // A TID WITH NO DESCRIPTOR STILL HAS TO ANSWER. A type test reads
+    // `tiidx[tid]` and then the class id out of it, and an unmapped tid left
+    // that entry null — on wasm the read lands in low linear memory and answers
+    // a cid of 0, which is "matches nothing" and is the right answer by
+    // accident; natively it dereferences null. Point every entry at a ZERO
+    // descriptor past the end of the pool, so the same question gets the same
+    // answer without the fault.
+    line b ("{ uintptr_t z = g_" + cident "$ti" + " + " + string (w * List.length md.MTiData) + ", i;")
+    line b ("  for (i = 0; i <= " + string (md.MTiIdx |> List.fold (fun a (t, _) -> if t > a then t else a) 0) + "u; i++)")
+    line b ("    *(uintptr_t *)(g_" + cident "$tiidx" + " + " + string w + "*i) = z; }")
     b.Indent <- 1
     // A ZERO in a POINTER slot means ABSENT (`runOf` answers 0 for an empty
     // field run), not "the descriptor at pool index 0" — leave it zero.
@@ -1702,6 +1733,26 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
         | None -> line b (cname i + "();")
     line b "return 0;"
     b.Indent <- 0
+    line b "}"
+    line b ""
+    line b "int main(void) {"
+    // EIGHT GIGABYTES OF VIRTUAL STACK, and FPP_STACK_MB to change it. Only
+    // the pages actually touched are committed, so the reservation costs
+    // nothing — and it has to be this large because the frames are: a
+    // generated function at -O0 has one C local per LowIR register, hundreds
+    // of them, so ~24000 frames of the compiler's own lowering wanted about a
+    // gigabyte. -O1 coalesces them and needs far less.
+    line b "    pthread_attr_t at; pthread_t th;"
+    line b "    size_t sz = (size_t)8 << 30;"
+    line b "    { const char *e = getenv(\"FPP_STACK_MB\");"
+    line b "      if (e) { size_t m = (size_t)atol(e); if (m) sz = m << 20; } }"
+    line b "    if (pthread_attr_init(&at) == 0"
+    line b "        && pthread_attr_setstacksize(&at, sz) == 0"
+    line b "        && pthread_create(&th, &at, fpp_main_, 0) == 0) {"
+    line b "        pthread_join(th, 0);"
+    line b "        return 0; }"
+    line b "    fpp_main_(0);"
+    line b "    return 0;"
     line b "}"
     line b ""
     vecToList hdrBuf.Out, vecToList d.Out, vecToList s2.Out,

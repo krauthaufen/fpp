@@ -37,7 +37,14 @@ let readSource (path : string) : string =
     System.Text.Encoding.Latin1.GetString (System.IO.File.ReadAllBytes path)
 
 let driverPath = root + "/tests/bootstrap/compiledrive-lin.fpp"
-let corpusNames = (compilerFiles |> List.map servedName) @ [ servedName driverPath ]
+/// What the BUILT compiler will be asked to compile. Its own sources by
+/// default — the real self-host — or a named corpus, which is how a native
+/// binary that cannot yet compile itself gets bisected down to something it
+/// can.
+let corpusNames =
+    match System.Environment.GetCommandLineArgs () |> Array.tryFind (fun a -> a.StartsWith "corpus=") with
+    | Some a -> [ a.Substring 7 ]
+    | None -> (compilerFiles |> List.map servedName) @ [ servedName driverPath ]
 let driverText =
     let text = readSource driverPath
     let names = corpusNames |> List.map (fun n -> "\"" + n + "\"")
