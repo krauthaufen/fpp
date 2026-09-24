@@ -70,6 +70,12 @@ gates+=("native-gate|$here/tooling/cback/native-gate.sh")
 # and worth it — the wasm side has a fixpoint to hold it honest and the native
 # side has only this.
 gates+=("native-sweep|$here/tooling/cback/native-sweep.sh")
+# THE NATIVE TWIN OF THE FIXPOINT. The compiler's own sources through
+# LowIR -> C, built with cc, and its answer must equal the .NET-built
+# compiler's byte for byte. The default corpus keeps it to ~3 minutes; run
+# `native-selfhost-gate.sh self` by hand for the full compiler-compiles-itself
+# leg, which is the same check on the largest program there is.
+gates+=("native-selfhost|$here/tooling/cback/native-selfhost-gate.sh")
 gates+=("gstruct-lowir-gate|$here/tooling/gstruct-lowir-gate.sh")
 gates+=("byref-lowir-gate|$here/tooling/byref-lowir-gate.sh")
 gates+=("mstruct-lowir-gate|$here/tooling/mstruct-lowir-gate.sh")
