@@ -17,6 +17,22 @@ out=$(mktemp -d)
 ok=1
 trap '[ "$ok" = 1 ] && rm -rf "$out" || echo "NATIVE: kept $out"' EXIT
 
+# THE COLLECTOR IS A BUILD CHOICE, and one program needs the other one.
+# semi is the shakeout collector (it copies every object every collection,
+# which is what makes a stale pointer fault); mmc is Immix-style with REAL
+# per-object pinning, so `fixed` over an array only works there — semi
+# refuses outright rather than silently not pinning. mmc's tracer is
+# `always_inline` through an indirect callee, which gcc can only resolve at
+# -O2: at -O1 it fails the BUILD with "inlining failed", which reads as a
+# source error and is a flag.
+case "${NATIVE_GC:-semi}" in
+    mmc)  gcsrc=mmc.c;  ccopt=-O2
+          ccgc="-DGC_NO_BACKGROUND_THREAD=1 -DGC_PARALLEL=0 -DGC_ATTRS=\"$root/runtime/gc/api/mmc-attrs.h\"" ;;
+    semi) gcsrc=semi.c; ccopt=-O1
+          ccgc="-DGC_ATTRS=\"$root/runtime/gc/api/semi-attrs.h\"" ;;
+    *) echo "NATIVE: unknown NATIVE_GC=$NATIVE_GC (semi|mmc)"; exit 1;;
+esac
+
 progs="${*:-m1-fib m2-data m3-classes}"
 for p in $progs; do
     src="$here/$p.fpp"
@@ -42,15 +58,14 @@ FSX
     dotnet fsi "$out/gen.fsx" > "$out/$name.gen.log" 2>&1 || {
         ok=0; echo "NATIVE EMIT FAILED: $name"; tail -20 "$out/$name.gen.log"; exit 1; }
 
-    gcc -O1 -w -I"$root/runtime" -I"$root/runtime/gc/api" -I"$root/runtime/gc/src" \
-        -DNDEBUG -DGC_PRECISE_ROOTS=1 \
-        -DGC_ATTRS="\"$root/runtime/gc/api/semi-attrs.h\"" \
+    gcc $ccopt -w -I"$root/runtime" -I"$root/runtime/gc/api" -I"$root/runtime/gc/src" \
+        -DNDEBUG -DGC_PRECISE_ROOTS=1 $ccgc \
         -DGC_EMBEDDER="\"$root/runtime/fpprt-embedder.h\"" \
         "$out/$name.c" "$root/runtime/fpprt.c" "$root/runtime/fpprt-lang.c" \
         "$root/runtime/gc/src/gc-platform-gnu-linux.c" "$root/runtime/gc/src/gc-stack.c" \
         "$root/runtime/gc/src/gc-options.c" "$root/runtime/gc/src/gc-tracepoint.c" \
         "$root/runtime/gc/src/gc-ephemeron.c" "$root/runtime/gc/src/gc-finalizer.c" \
-        "$root/runtime/gc/src/semi.c" \
+        "$root/runtime/gc/src/$gcsrc" \
         -lm -lpthread -o "$out/$name.bin" > "$out/$name.cc.log" 2>&1 || {
         ok=0; echo "NATIVE CC FAILED: $name"; grep -m 10 "error" "$out/$name.cc.log"; exit 1; }
 

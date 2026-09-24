@@ -475,37 +475,83 @@ each answers a question the others cannot:
 * `FPP_CONSDBG=1` — the same for a cons cell's head, which is where a raw
   scalar in a scanned slot keeps turning up.
 
+### A comprehension's cons cell, and the second GC bug
+
+A comprehension's reverse loop — and `yield!`'s splice — conses from a
+SYNTHESIZED binder, which carries no type. So `refKindOfElemC` fell to its
+RKRef catch-all and the cons cell declared a raw int head a REFERENCE. Two
+lines, and it failed on WASM too:
+
+    let a = [| for i in 0 .. 1000 -> [| for j in 0 .. i -> j |] |]
+    printfn "%d" a.Length
+
+    BADFIELD tid=169 kind=struct refslot=0 off=4 val=0x00000002
+
+NEITHER EXISTING PATH WAS SOUND. Declaring the head a ref chases a raw int,
+and the runtime-shape cons decides by the head's TAG, which in the raw-int
+model cannot tell an even integer from a pointer. The answer is to take the
+shape from the SOURCE CELL rather than from the binder's type: `$conslike`
+(Lower, three sites) reads the tid out of the cell it is copying from and
+allocates the new cell with it, so the head's kind is whatever the list
+already had. `FPP_CONSDBG=1` prints each cons head's classification, which is
+what named the binder (`var:_ch:?`) in the first place.
+
+### THE SELF-HOST WORKS
+
+The native binary compiles the compiler's own 31 sources and its answer is
+byte-identical to stage-0's: 21,739,580 bytes, `cmp` clean, 2m51s across 33
+translation units. `tests/tooling/cback/native-selfhost-gate.sh` is that
+check as a gate (default corpus ~3 min; `self` runs the full leg).
+
+What had blocked it for a long time was neither a missing feature nor a
+miscompile — **the C shadow stack was too SHALLOW**. It was sized
+`MRootSlots + 262144` against the reactor's `FPPRT_WASM_NROOTS = 2097152`, a
+quarter of it, and this language RECURSES: the compiler's own lexer goes
+~24,000 frames deep over the prelude, each pushing several roots. `$sp` ran
+off the end, the pushes wrote into whatever followed the array, and the
+matching pops read that back — so the failure was a WRONG VALUE out of a
+neighbouring object, not a crash at the overflow. The garbage word
+`0x65007500640020` decodes as `" due"` in UTF-16: a string constant stored
+after the root array. `max 2097152 (md.MRootSlots + 262144)` is the fix.
+
+Three wrong diagnoses were taken and abandoned on the way, all worth not
+repeating: "a string comparison was handed something that is not a string"
+(`fpp_wstr_cmp` was merely the innermost frame), "stack overflow" (the
+big-stack thread is genuinely needed, but the depth was identical at 8 MB,
+unlimited and 8 GB), and "a null descriptor" (the zero-descriptor hardening
+is valid and changed nothing here). Each was a plausible reading of the
+backtrace; none was tested against a toggle before being believed.
+
+### The runtime-facing paths 120 green suites cannot see
+
+The conformance sweep is all pure computation. Nothing in it registers a
+cleanup, takes a weak reference or pins — and those are exactly the paths
+where the C emitter TALKS TO THE RUNTIME rather than emitting arithmetic, so
+a gap there survives a completely green sweep. Running the GC tooling
+programs natively found one immediately: `$fppin`/`$fppunpin` were unmapped,
+and the emitted C called `fpp_UNMAPPED_$fppin…` — a link error for any
+program using `fixed`, and nothing else.
+
+`native-gc-gate.sh` is that check. Cleanup, weak and enumref run under semi;
+pin runs under **mmc**, because pinning is per-object and semi refuses it
+outright (`fpprt: this collector cannot pin`) rather than silently not
+pinning. `NATIVE_GC=mmc` on `native-gate.sh` selects it — and it must build
+at **-O2**: mmc's tracer is `always_inline` through an indirect callee, which
+gcc can only resolve with optimization on, so -O1 fails the BUILD with
+"inlining failed in call to always_inline" and reads as a source error.
+
+All four match the wasm oracle line for line.
+
 ### Still open
 
-* **A COMPREHENSION'S ELEMENT BINDER HAS NO TYPE**, so its cons cell declares a
-  raw int head a REFERENCE. Two lines, and it fails on WASM — this is not a
-  native gap:
-
-      let a = [| for i in 0 .. 1000 -> [| for j in 0 .. i -> j |] |]
-      printfn "%d" a.Length
-
-      BADFIELD tid=169 kind=struct refslot=0 off=4 val=0x00000002
-
-  `FPP_CONSDBG=1` names it: the head is `var:_ch:?`, a synthesized binder whose
-  type the backend cannot read, so `refKindOfElemC` falls to its RKRef
-  catch-all. NEITHER EXISTING PATH IS SOUND FOR IT — declaring the head a ref
-  chases a raw int, and the runtime-shape cons decides by the head's TAG, which
-  in the raw-int model cannot tell an even integer from a pointer. The only
-  sound answer is for the binder to carry its element type, which is a
-  Lower/Infer change and wants its own pass. `forexpression` is the suite.
-* `$isa` still names the old runtime's tagged-scalar implementation. Nothing in
-  the corpus reaches it (the wasm backend emits no `$isa` at all), so the entry
-  is a leftover rather than a gap — but it would be wrong if it were reached.
-* `$cbreg`, `$fpwatch`'s queue and `$gcdrain` are stubs: `$cbreg` aborts with
-  its own name if reached, and `$gcdrain` is a no-op because this backend has
-  no cleanup queue yet. The weak/cleanup gates do not run natively.
 * A global is still named TWO ways — `st.Globals` keys it "path:offset" while
   the IR uses `$g<hash>`. Both are declared now (an initialiser target missing
   from both was an undeclared identifier), so the site-named ones are dead
   rather than wrong. Worth collapsing.
-* `nativeint` is pointer-sized in the LAYOUT (`storLTy`) and four bytes in
-  `TypeInfo.primitiveOf`, which is target-independent. Nothing reaches the
-  disagreement today — the descriptor's inline field run is `[<Struct>]`-only
-  and the union tag is not a declared field — but a `nativeint` field of a
-  struct record would find it.
+* THE TARGET WORD IS A MUTABLE GLOBAL (`TypeInfo.targetWord`, set by
+  `setTargetWord` beside `wordBytes`/`HDR`/`ARRHDR`). That is what makes
+  `nativeint` agree between the layout and `primitiveOf`, and it is correct
+  for a process that emits ONE target. Two workspaces emitting for different
+  words in one process would race — no caller does that today, and the
+  conformance sweep emits wasm and C in separate runs deliberately.
 

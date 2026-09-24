@@ -76,6 +76,9 @@ gates+=("native-sweep|$here/tooling/cback/native-sweep.sh")
 # `native-selfhost-gate.sh self` by hand for the full compiler-compiles-itself
 # leg, which is the same check on the largest program there is.
 gates+=("native-selfhost|$here/tooling/cback/native-selfhost-gate.sh")
+# the runtime-facing paths the conformance sweep never touches: cleanup,
+# weak references, pinning. A gap there is invisible to 120 green suites.
+gates+=("native-gc|$here/tooling/cback/native-gc-gate.sh")
 gates+=("gstruct-lowir-gate|$here/tooling/gstruct-lowir-gate.sh")
 gates+=("byref-lowir-gate|$here/tooling/byref-lowir-gate.sh")
 gates+=("mstruct-lowir-gate|$here/tooling/mstruct-lowir-gate.sh")

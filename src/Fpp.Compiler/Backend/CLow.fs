@@ -374,6 +374,14 @@ and private runtimeName (f : string) : string option =
     | "$isBuiltinSeq" -> Some "fpp_wisbuiltinseq"
     | "$cbreg" -> Some "fpp_cbreg"
     | "$fpwatch" -> Some "fpprt_watch"
+    // PINNING. `fixed` over an array or a string hands its address to foreign
+    // code, so the object must not move while the pointer is out; both are
+    // runtime services declared in fpprt.h under these names. Left unmapped
+    // they emitted an implicit declaration of `fpp_UNMAPPED_$fppin…`, which
+    // is a LINK error rather than a wrong answer — but only for a program
+    // that pins, which no conformance suite does.
+    | "$fppin" -> Some "fpprt_pin"
+    | "$fppunpin" -> Some "fpprt_unpin"
     // weak references and the ephemeron table are runtime services under their
     // own names — a rename, not new code
     | "$fpweaknew" -> Some "fpprt_weak_new"
