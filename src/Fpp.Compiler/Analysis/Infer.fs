@@ -704,10 +704,44 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// silently and surface as `no instance` at every distant use
     let writtenConNames = vecNew<int * string> ()
 
+    /// AN ASSOCIATED TYPE IS A FUNCTION OF THE CLASS ARGUMENTS. Instance
+    /// selection is unique, so `Mul<'a,'b>.Result` names ONE type for a given
+    /// 'a and 'b — but every constraint mints a fresh result variable, and
+    /// nothing brought two of them together while the arguments were still
+    /// variables. The body of `instance Mul<M33<'a>, V3<'b>>` typed its nine
+    /// products at nine unrelated variables and its six additions at six more,
+    /// and the stamp — which can only substitute what the head names — left
+    /// every one symbolic in the clone: `+@#18231` markers the linear backend
+    /// has no runtime dispatch for, beside a `{V3$<#18218>|...}` literal at no
+    /// known element type. A float matrix times a float vector built a V3 of
+    /// nothing, and the program trapped in the collector.
+    ///
+    /// The key renders arguments IDENTITY-PRECISELY (`dumpTy` prints a variable
+    /// by id; `typeString` would collapse two different 'a into one key and
+    /// merge constraints that are not the same), so two entries share a key
+    /// only when they really are the same constraint.
+    let assocPin = dictNew<string, (string * Type) list> ()
+    let pinAssoc (c : Constraint) : unit =
+        if not (List.isEmpty c.Assoc) then
+            let k = c.Class + "|" + String.concat "," (List.map Classes.dumpTy c.Args)
+            match dictTryFind assocPin k with
+            | Some prev ->
+                for n, ty in c.Assoc do
+                    match prev |> List.tryFind (fun (an, _) -> an = n) with
+                    // failures are left to the ordinary discharge to report:
+                    // this rule only brings together what selection would have
+                    // to agree on anyway, and an error here would name an
+                    // arbitrary one of the two sites for a mistake that belongs
+                    // to neither
+                    | Some (_, pt) -> (match unify ty pt with _ -> ())
+                    | None -> ()
+            | None -> dictSet assocPin k c.Assoc
+
     let addWanted (offset : int) (c : Constraint) : unit =
         if inMemberBody then dictSet eagerSeats offset true
         if not (List.isEmpty givens) && (dictTryFind seatGivens offset).IsNone then
             dictSet seatGivens offset givens
+        pinAssoc c
         wanted <- wanted @ [ mkW offset c ]
 
     let isGround (c : Constraint) : bool = List.isEmpty (List.collect freeVars c.Args)
@@ -2571,6 +2605,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         // an entry nothing has moved keeps the answer it already got, and
         // skips selection entirely — it does still SURVIVE, so the pool it
         // rebuilds is the same pool
+        // re-pin over the pool: an argument that was a variable when the
+        // constraint was posed may have settled since, and two entries that
+        // could not share a key then can share one now
+        for w in wanted do pinAssoc w.WCon
         for w in wanted do
             if stillBlocked w then vecAdd survivors w else vecAdd queue w
         let mutable i = 0
@@ -2909,6 +2947,78 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                            | None -> dictTryFind sub (prunedId v)) with
                     | Some t -> nameTy t
                     | None -> "")
+            // THE INSTANCE MEMBER'S BODY NAMES VARIABLES THE HEAD DOES NOT.
+            // `instance Mul<M33<'a>, V3<'b>>` with
+            // `type Result = V3<Mul<'a,'b>.Result>` projects a THIRD type, and
+            // the member body is written in it: the record literal is
+            // `{V3$<#N>| ...}` and each addition is a `+@#M` operator marker at
+            // that same type. The stamp's instantiation is POSITIONAL over the
+            // member scheme's `Quantified`, which covers the head's two and
+            // nothing else, so every one of those names stayed symbolic in the
+            // CLONE — markers the linear backend has no runtime dispatch for,
+            // and a record literal at no known element type. A float matrix
+            // times a float vector built a V3 of nothing.
+            //
+            // They are not guesses: the class member's own scheme says WHERE
+            // the projection sits in the member's type (its constraint names
+            // the variable), and the use has already settled both the class
+            // arguments and the projection. So substituting the use into the
+            // class member's shape gives a fully concrete type to match the
+            // INSTANCE member's scheme against, and the match binds the body's
+            // variables structurally. They ride the stamp as named entries
+            // (`#N=float`) beside the positional ones — the shape Link already
+            // uses for a class static's free variables.
+            //
+            // MATCH THE INSTANCE MEMBER'S OWN SCHEME, not the instance's
+            // declared associated type. The declaration's `type Result = ...`
+            // is typed with its own copy of the head variables (?18199, ?18200)
+            // while the member bodies get another (?18216, ?18217), so binding
+            // through the declaration resolved a variable no body ever names.
+            let extraArgs (k : Classes.InstMember) : string list =
+                let acc = dictNew<int, string> ()
+                let rec bind (decl : Type) (actual : Type) : unit =
+                    match prune decl, prune actual with
+                    | TVar dv, a ->
+                        (match a with
+                         // only a settled component is worth carrying; a
+                         // variable names nothing the clone could use
+                         | TVar _ -> ()
+                         | _ ->
+                             let n = nameTy a
+                             if n <> "" then dictSet acc (prunedId dv) n)
+                    | TCon (dn, da), TCon (an, aa) when dn = an && List.length da = List.length aa ->
+                        List.iter2 bind da aa
+                    | TTuple ds, TTuple as2 when List.length ds = List.length as2 -> List.iter2 bind ds as2
+                    | TFun (d1, d2), TFun (a1, a2) -> bind d1 a1; bind d2 a2
+                    | TApp (dh, da), TApp (ah, aa) when List.length da = List.length aa ->
+                        bind dh ah; List.iter2 bind da aa
+                    | _ -> ()
+                (match dictTryFind classes.Classes c.Class, dictTryFind defSchemes k.MOffset with
+                 | Some cd, Some isch when k.MPath = path ->
+                     (match cd.Members |> List.tryFind (fun (mn, _) -> mn = memberName) with
+                      | Some (_, msch) ->
+                          // the class member's shape, with the use's own types
+                          // put where the class names its parameters and its
+                          // projection
+                          let sb = dictNew<int, Type> ()
+                          List.iteri
+                            (fun i (pv : Var) ->
+                                match List.tryItem i c.Args with
+                                | Some a -> dictSet sb pv.Id a
+                                | None -> ())
+                            cd.Params
+                          for con in msch.Constraints do
+                              if con.Class = c.Class then
+                                  for n, t in con.Assoc do
+                                      match prune t, c.Assoc |> List.tryFind (fun (an, _) -> an = n) with
+                                      | TVar tv, Some (_, actual) -> dictSet sb tv.Id actual
+                                      | _ -> ()
+                          bind isch.Body (Classes.substInst sb msch.Body)
+                      | None -> ())
+                 | _ -> ())
+                dictPairs acc
+                |> List.sortBy fst
+                |> List.map (fun (id, n) -> "#" + string id + "=" + n)
             // A member that is generic BEYOND the class parameters (mapf's
             // element types) stamps its body per use like any generic
             // function; its quantified ORDER is the free-var encounter
@@ -2958,7 +3068,8 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          | _ -> None)
                     | None -> None
             let attach (k : Classes.InstMember) =
-                { k with Classes.MInst = (match memberInst with Some xs -> xs | None -> instArgs) }
+                { k with Classes.MInst =
+                            ((match memberInst with Some xs -> xs | None -> instArgs) @ extraArgs k) }
             match inst.Members |> List.tryPick (fun (m, k) -> if m = memberName then Some k else None) with
             | Some k -> Some (attach k)
             | None when byName ->
@@ -10423,6 +10534,37 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 // symbolic, like a bare variable — stamping substitutes it
                 | TApp (_, _) as ap -> typeConName ap
                 | _ -> ""))
+        // ONE CALL SITE, ONE INSTANTIATION — and every consumer already
+        // assumes it (`for off, i in inf.InstSites do dictSet ik off i`, in
+        // three places, so the LAST entry silently wins). An argument is
+        // typed more than once: the member path takes a `dotDemand` before
+        // typing the head, and a nested application does it again, so
+        // `print (string (a.Dot b))` recorded the Dot call FOUR times where
+        // `let d = a.Dot b` records it once.
+        //
+        // The duplicates are not equal. A recording whose variables never
+        // settled belongs to an ATTEMPT that was abandoned; the names are
+        // read at the END of inference, after everything that could bind
+        // them has run, so a variable still free here is one nothing
+        // observed. The last of the four was exactly that — `Dot$int$int$#N`
+        // collapsed to `Dot$int$int$obj`, a member returning a BOXED int
+        // while the `string` at the call had been resolved at int and read
+        // the box pointer as the value. It printed an ADDRESS.
+        //
+        // So prefer the entry with the fewest symbolic components, keeping
+        // the last among equals — a site that really is generic has only
+        // symbolic entries and is unaffected.
+        |> fun sites ->
+            let best = dictNew<int, string list> ()
+            let openCount (ns : string list) =
+                ns |> List.sumBy (fun (n : string) -> if n.Contains "#" then 1 else 0)
+            for (off, ns) in sites do
+                match dictTryFind best off with
+                | Some prev when openCount prev < openCount ns -> ()
+                | _ -> dictSet best off ns
+            sites
+            |> List.map (fun (off, _) -> off, (dictTryFind best off).Value)
+            |> List.distinctBy fst
       MemberSites = vecToList memberSitesRaw
       FieldOwners = vecToList fieldOwnersRaw
       CompStatements = vecToList compStmtsRaw

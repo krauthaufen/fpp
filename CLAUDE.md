@@ -1736,6 +1736,72 @@ it also decides SHAPE INTERNING for the type everywhere — setting it in the
 backend's layout pass alone is not enough, and setting it unconditionally
 breaks dispatch. `noalloc-gate.sh` covers the shape.
 
+## An associated type is a FUNCTION of the class arguments
+
+Instance selection is unique, so `Mul<'a,'b>.Result` names ONE type for a
+given 'a and 'b. Nothing said so: every constraint minted its own fresh
+result variable, and while the arguments were still variables no two of them
+were ever brought together. The body of `instance Mul<M33<'a>, V3<'b>>` typed
+its nine products at nine unrelated variables and its six additions at six
+more, and the STAMP can only substitute what the head names — so every one of
+them stayed symbolic in the clone. An unresolved arithmetic marker falls
+through to the INT default, so a float matrix times a float vector did integer
+adds over bit patterns.
+
+`pinAssoc` (Infer, at `addWanted` and again over the pool each pass) unifies
+the associated types of any two constraints that share a class and arguments.
+The key renders arguments IDENTITY-PRECISELY (`Classes.dumpTy` prints a
+variable by id) — `typeString` would collapse two different 'a into one key
+and merge constraints that are not the same. Posing and re-scanning are both
+needed: an argument that was a variable at pose time may have settled since.
+
+The second half is the projection variable the head does not name. The class
+member's own scheme says WHERE the projection sits in the member's type, so
+substituting the use's settled arguments and Result into that shape gives a
+concrete type to match the INSTANCE member's scheme against — and the match
+binds the body's variables structurally. They ride the stamp as NAMED entries
+(`#42=float`) beside the positional ones, split off in Link before anything
+positional reads them (`substScheme` demands the list match `Quantified`
+exactly) and applied as the clone's explicit substitution.
+
+MATCH THE INSTANCE MEMBER'S OWN SCHEME, not the instance's declared
+associated type. The declaration's `type Result = ...` is typed with its own
+copy of the head variables while the member bodies get another, so binding
+through the declaration resolved a variable no body ever names — the fix
+measured as doing nothing, twice.
+
+WHAT IS STILL BROKEN, and is now REJECTED rather than wrong: an operand whose
+type is a projection the head does not determine at all. The second addition
+of `x*a + y*b + z*c` takes the first addition's result — type
+`Add<Mul<'a,'b>.Result, Mul<'a,'b>.Result>.Result` — knowable only in the
+clone, and nothing re-solves an instance body's constraints per stamp. A
+clone is ground, so a marker still naming a variable there has nothing left to
+resolve it; Link reports it. `tests/known-issues/instance-body-projection.fpp`
+holds the repro and four `ptest`s in ClassTests name it.
+
+THE REJECTION IS ARITHMETIC-ONLY, and the hkt gate is why. `=`, `<>` and the
+orderings fall back to the generic STRUCTURAL walker, which is the right
+answer for any type — rejecting a symbolic `=` inside `eval$int` turned a
+working program into a build failure. Arithmetic has no such fallback: it
+lands on the int default and is simply wrong.
+
+## One call site, ONE instantiation
+
+`InstSites` is consumed as `for off, i in inf.InstSites do dictSet ik off i`,
+in three places — so the LAST entry silently wins. An argument is typed more
+than once (the member path takes a `dotDemand` before typing the head, and a
+nested application does it again), so `print (string (a.Dot b))` recorded the
+Dot call FOUR times where `let d = a.Dot b` records it once.
+
+The duplicates are not equal. The names are read at the END of inference,
+after everything that could bind them has run, so a component still symbolic
+there belongs to an ATTEMPT that was abandoned. The last of the four was
+exactly that: `Dot$int$int$#N` collapsed to `Dot$int$int$obj`, a member
+returning a BOXED int while the `string` at the call had been resolved at int
+and read the box pointer as the value — it printed an address. The producer
+now keeps, per offset, the entry with the fewest symbolic components; a site
+that really is generic has only symbolic entries and is unaffected.
+
 ## Defaulting a constraint DECIDES its associated type
 
 Numeric defaulting skips constraints that mention a declaration-level

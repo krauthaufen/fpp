@@ -837,6 +837,9 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
     let stamped = dictNew<string, Decl> ()      // mangled name -> clone
     let queue = vecNew<(string * int) * string list * (string * string) list> ()
     let seen = dictNew<string, bool> ()
+    /// each stamp's PROJECTION substitution, so a second use that names the
+    /// same clone with a different one is caught rather than silently reusing
+    let stampExtras = dictNew<string, (string * string) list> ()
     // A DIVERGENCE CAP. Poisoned member schemes (class vars mutated by a
     // use — the shared-representative hazard) hand the vtable stamper
     // instantiations that GROW each round: IndexList<T> begets
@@ -1189,7 +1192,24 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                             substName sb r
                         else r
                     else t))
-            | EVarI (v, sch, inst0) ->
+            | EVarI (v, sch, inst00) ->
+                // AN INSTANCE MEMBER'S PROJECTION VARIABLES ride here as
+                // NAMED entries (`#42=float`) beside the positional ones.
+                // They are declaration variables the member scheme does not
+                // quantify — the element a `type Result = V3<Mul<'a,'b>.Result>`
+                // projects — so they cannot be positional (`substScheme`
+                // demands the list match `Quantified` exactly) and they are
+                // split off before anything reads the instantiation. They
+                // reach the clone as its explicit substitution, which is what
+                // resolves the `{V3$<#42>|...}` literal and the `+@#43`
+                // operator markers in its body. See the matching comment in
+                // Infer, where the binding is derived.
+                let extraSub =
+                    inst00 |> List.choose (fun (t : string) ->
+                        let i = t.IndexOf '='
+                        if i > 0 && t.StartsWith "#" then Some (t.Substring (0, i), t.Substring (i + 1))
+                        else None)
+                let inst0 = inst00 |> List.filter (fun (t : string) -> not (t.StartsWith "#" && t.Contains "="))
                 // propagate the caller's instantiation into nested demands
                 let inst =
                     inst0 |> List.map (fun t ->
@@ -1380,7 +1400,24 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                       | Some (_, _, _, _) ->
                           if not (dictTryFind seen mangled).IsSome then
                               dictSet seen mangled true
-                              vecAdd queue (key, i, [])
+                              dictSet stampExtras mangled extraSub
+                              vecAdd queue (key, i, extraSub)
+                          else
+                              // THE STAMP NAME IS POSITIONAL, so two uses that
+                              // agree on the head share one clone — and the
+                              // projection variables ride BESIDE the name. They
+                              // are determined by the head in any instance that
+                              // resolves (an undetermined one stays a variable
+                              // and is recorded as nothing), so a disagreement
+                              // here is not a stamp to add, it is a claim that
+                              // one body must be two. Say so rather than
+                              // silently reusing the first.
+                              match dictTryFind stampExtras mangled with
+                              | Some prev when prev <> extraSub ->
+                                  vecAdd errors
+                                    ("'" + v.Name + "' stamps as " + mangled
+                                     + " with two different projections in " + owner)
+                              | _ -> ()
                           EVar ({ Path = v.Path; Offset = stampOffsetOf v.Offset mangled
                                   Name = mangled }, substScheme i sch)
                       | None ->
@@ -1397,6 +1434,41 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
                 (match opTypeName op with
                  | Some n ->
                      let resolved = withOpType op (substName subst n)
+                     // A CLONE IS GROUND, so a marker still naming a variable
+                     // here has nothing left to resolve it — and the fallback
+                     // is not "no code", it is the INT ARITHMETIC DEFAULT. A
+                     // float addition inside an instance body whose operand
+                     // type the stamp could not name therefore compiled to an
+                     // integer add over the bit pattern and printed a number
+                     // no one can recognise, with nothing said anywhere.
+                     //
+                     // It happens when the operand type is a PROJECTION the
+                     // instance's own head does not determine: the second
+                     // addition of `a.M00*b.X + a.M01*b.Y + a.M02*b.Z` in
+                     // `instance Mul<M33<'a>, V3<'b>>` takes the FIRST
+                     // addition's result, which is `Add<Mul<'a,'b>.Result,
+                     // Mul<'a,'b>.Result>.Result` — knowable only once 'a and
+                     // 'b are, which is to say only in the clone, and nothing
+                     // re-solves an instance body's constraints per stamp.
+                     // Rejecting is the honest answer until something does.
+                     // ONLY ARITHMETIC. `=`, `<>` and the orderings fall back
+                     // to the generic STRUCTURAL walker, which is the right
+                     // answer for any type — rejecting those turned a working
+                     // hkt-gate program (`=` inside `eval$int`) into a build
+                     // failure. Arithmetic has no such fallback: it lands on
+                     // the int default and is simply wrong.
+                     let atIdx = resolved.IndexOf "@"
+                     let arith =
+                         atIdx > 0
+                         && (match Classes.operatorClass (resolved.Substring (0, atIdx)) with
+                             | Some ("Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Floating") -> true
+                             | _ -> false)
+                     (if isClone && arith && resolved.Contains "#" then
+                         vecAdd errors
+                           ("cannot specialize the operator '"
+                            + resolved.Substring (0, atIdx)
+                            + "' in " + owner
+                            + ": its operand type is a projection this instantiation does not name"))
                      // still named: the operand type has an instance with a
                      // body, so the operator is a call to it. Only the
                      // homogeneous case is reachable here — a heterogeneous
