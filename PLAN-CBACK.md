@@ -403,13 +403,102 @@ Three traps inside that work, each a different shape of the same lesson:
   pool index 0": `runOf` answers 0 for an empty field run. Writing those slots
   as addresses broke every program.
 
+### DONE: 119 of the 120 conformance suites run natively
+
+`tests/tooling/cback/native-sweep.sh` runs the native gate over every suite in
+ONE pass — one compiler start-up emits all the C, then the oracle/cc/run/diff
+leg goes 8-way parallel. The old shape cost ~30 s per suite in start-up alone,
+an hour for the corpus; this is a debugging loop rather than an overnight job,
+and it is what found everything below. Each failure prints its first diff line,
+so the output is a work list.
+
+The one that still fails is `forexpression`, and it fails on **wasm** — see the
+open list.
+
+### What word 8 found, in one table
+
+Every entry is a place where wasm32 makes two different things look identical,
+and the native target is what told them apart.
+
+| conflated | what broke |
+|---|---|
+| `int` and the word | no integer operation wrapped: `Int32.MaxValue + 1` answered 2147483648, `1 <<< 31` came out positive |
+| a shift count and its width | `i32.shl` takes the count MOD 32 and C's shift is undefined past the width, so `1 <<< 32` was 0 rather than 1 |
+| a signed and an unsigned 4-byte slot | an `I32` read as `uint32_t` handed a negative `int` back as 2147483648 |
+| a reinterpret and nothing at all | int-to-uint32 before `Radix` is free on wasm32, so it was written as nothing and `%x` of -1 grew a digit |
+| a char array and an int array | a char is a uniform WORD, so `ToCharArray` handed back two chars per element |
+| the value stack and a return value | a struct global's initialiser leaves its LEAVES on the wasm stack; LowIR has no multi-value return |
+| a code index and a function pointer | `LCallIndirect` is a CLOSURE call — env plus an index — not a call through a pointer |
+| wrapping and undefined behaviour | signed overflow is UB in C and gcc folds on it: `Int64.MinValue = Int64.MinValue` was FALSE with both sides printing correctly |
+| a catch block's fall-through and a return | an exception no `with` clause matched was SWALLOWED |
+| `obj ()` and the unit value | it lowered to a call THROUGH unit, so any two `obj ()` were reference-EQUAL |
+
+`WrapI32S`/`WrapI32U` and `ShlI32`/`ShrSI32`/`ShrUI32` are how the integer half
+is expressed: they emit NOTHING on wasm32, where an `int` already rides an i32,
+which is what let the whole value model change without moving a byte of the
+wasm module. The corpus fixpoint is the proof, and it stayed byte-exact through
+every one of these.
+
+### A GC bug the native target exposed, and its fix
+
+`FK_TAGGED` is the conservative shape for an object some of whose slots the
+compiler could not classify. It is not conservative: its only exclusion is a
+raw PREFIX, so it also scans the slots that ARE known to hold a raw scalar —
+and in this model an `int` is an UNTAGGED word, which "skip the odd ones" does
+not protect.
+
+`Seq.init 100000 f`'s enumerator is exactly that shape (`[n : int; f : int ->
+'a]`, the stamped clone unable to classify `f`), and the collector chased the
+count 100000 as a pointer. It reproduces on WASM:
+
+    wasmtime … --env FPPRT_HEAP_MB=4 --env FPPRT_ROOTCHECK=2 seqmod.wasm
+    BADFIELD tid=246 kind=tagged slot=1 of=4 val=0x000186a0
+    EXTERNVISIT ref=0x000186a0 hdr=0x00000000
+
+`FK_TAGGED_MAP` (runtime kind 6) is the tagged walk restricted to a MAP of
+slots: the unresolved ones keep the tag test, the known-raw ones are simply not
+in the map. It cannot regress — it strictly removes edges that were chased.
+Both `lowObjR` fallback paths use it. Rebuild the reactors
+(`tests/tooling/gc/build-reactor.sh`) after touching the embedder, or a program
+built against the old one dies with `EMBCRASH unknown kind=6`.
+
+### The diagnostics that found these
+
+Each of these exists because the bug it found was otherwise unattributable, and
+each answers a question the others cannot:
+
+* `FPP_CIDDUMP=1` — the class-id table, for reading a shape key (`s:136:3:…`)
+  back to the type that built it.
+* `FPP_KINDDBG=1` — the ref-kind each field slot was classified as, per
+  construction, with the value expression behind it. A `g` here is what sends
+  an object to the conservative shape.
+* `FPP_CONSDBG=1` — the same for a cons cell's head, which is where a raw
+  scalar in a scanned slot keeps turning up.
+
 ### Still open
 
-* `$showv`, `$isa` and the remaining string methods still route to the old
-  runtime's tagged-scalar implementations. `m1`-`m3` do not reach them; a
-  program using `%A` or `:?` through the generic path will.
-* The stubbed helpers (`$literNew`/`Cur`/`Next`, `$isBuiltinSeq`, `$cbreg`)
-  abort with their own name if reached.
+* **A COMPREHENSION'S ELEMENT BINDER HAS NO TYPE**, so its cons cell declares a
+  raw int head a REFERENCE. Two lines, and it fails on WASM — this is not a
+  native gap:
+
+      let a = [| for i in 0 .. 1000 -> [| for j in 0 .. i -> j |] |]
+      printfn "%d" a.Length
+
+      BADFIELD tid=169 kind=struct refslot=0 off=4 val=0x00000002
+
+  `FPP_CONSDBG=1` names it: the head is `var:_ch:?`, a synthesized binder whose
+  type the backend cannot read, so `refKindOfElemC` falls to its RKRef
+  catch-all. NEITHER EXISTING PATH IS SOUND FOR IT — declaring the head a ref
+  chases a raw int, and the runtime-shape cons decides by the head's TAG, which
+  in the raw-int model cannot tell an even integer from a pointer. The only
+  sound answer is for the binder to carry its element type, which is a
+  Lower/Infer change and wants its own pass. `forexpression` is the suite.
+* `$isa` still names the old runtime's tagged-scalar implementation. Nothing in
+  the corpus reaches it (the wasm backend emits no `$isa` at all), so the entry
+  is a leftover rather than a gap — but it would be wrong if it were reached.
+* `$cbreg`, `$fpwatch`'s queue and `$gcdrain` are stubs: `$cbreg` aborts with
+  its own name if reached, and `$gcdrain` is a no-op because this backend has
+  no cleanup queue yet. The weak/cleanup gates do not run natively.
 * A global is still named TWO ways — `st.Globals` keys it "path:offset" while
   the IR uses `$g<hash>`. Both are declared now (an initialiser target missing
   from both was an undeclared identifier), so the site-named ones are dead

@@ -2734,7 +2734,14 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                       EWhile (notNull (EVar (rv, anonScheme)),
                         EMatch (EVar (rv, anonScheme),
                           [ PCons (PVar (hv, anonScheme), PVar (tv, anonScheme)), None,
-                              ESeq [ EAssign (acc, EPrim ("::", [ EVar (hv, anonScheme); EVar (acc, anonScheme) ]))
+                              // REBUILT FROM THE SOURCE CELL, not from a bare
+                              // head: `hv` is a synthesized binder with no
+                              // type, so a `::` over it classifies its head as
+                              // a REFERENCE and a raw int element ends up in a
+                              // slot the collector follows. `$conslike` takes
+                              // the source cell's own tid, which already
+                              // records what its head is.
+                              ESeq [ EAssign (acc, EPrim ("$conslike", [ EVar (rv, anonScheme); EVar (acc, anonScheme) ]))
                                      EAssign (rv, EVar (tv, anonScheme)) ]
                             PWild, None, ELit LUnit ])))
             | PrefixExpr ->
@@ -3194,7 +3201,9 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                             ESeq [ EWhile (notNull (EVar (restV, anon)),
                                      EMatch (EVar (restV, anon),
                                        [ PCons (PVar (hV, anon), PVar (tV, anon)), None,
-                                           ESeq [ EAssign (outV, EPrim ("::", [ EVar (hV, anon); EVar (outV, anon) ]))
+                                           // the source cell answers for its own
+                                           // head's ref-kind — see `$conslike`
+                                           ESeq [ EAssign (outV, EPrim ("$conslike", [ EVar (restV, anon); EVar (outV, anon) ]))
                                                   EAssign (restV, EVar (tV, anon)) ]
                                          PWild, None, ELit LUnit ]))
                                    EVar (outV, anon) ]))
@@ -3226,7 +3235,9 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                             ESeq [ EWhile (notNull (EVar (restV, anon)),
                                      EMatch (EVar (restV, anon),
                                        [ PCons (PVar (hV, anon), PVar (tV, anon)), None,
-                                           ESeq [ EAssign (outV, EPrim ("::", [ EVar (hV, anon); EVar (outV, anon) ]))
+                                           // the source cell answers for its own
+                                           // head's ref-kind — see `$conslike`
+                                           ESeq [ EAssign (outV, EPrim ("$conslike", [ EVar (restV, anon); EVar (outV, anon) ]))
                                                   EAssign (restV, EVar (tV, anon)) ]
                                          PWild, None, ELit LUnit ]))
                                    EVar (outV, anon) ]))

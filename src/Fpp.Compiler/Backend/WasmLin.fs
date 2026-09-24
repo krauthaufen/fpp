@@ -8687,6 +8687,36 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
             | ">=" -> (if unsigned then GeUL else GeSL)
             | "=" -> EqL | _ -> NeL
         (LPrim (iop, [ ia; ib ]))
+    // `$conslike (src, tail)` — a cons cell of the SAME SHAPE as `src`, with
+    // src's head and a new tail. The reverse loops a comprehension and `yield!`
+    // build have only a synthesized binder for the head, with no type on it, so
+    // an ordinary `::` classified that head a REFERENCE and a raw int element
+    // landed in a slot the collector follows (`forexpression`: a BADFIELD on
+    // every cell of `[| for i in 0 .. 1000 -> [| for j in 0 .. i -> j |] |]`).
+    // The source cell's tid already records what its head is; take it.
+    //
+    // The same shape as `$lappend`: the tid is read BEFORE the allocation (a
+    // plain int, safe to hold across it) and the head re-read AFTER, through
+    // the rooted source, so a collection that moves it is harmless.
+    | EPrim ("$conslike", [ src; t ]) when gc ->
+        let sr = freshTmp ctx
+        let tr = freshTmp ctx
+        let tid = freshTmp ctx
+        let b = freshTmp ctx
+        LDo ([ LSet (wReg sr, coreToLowE ctx src)
+               LSet (wReg tr, coreToLowE ctx t)
+               LSet (wReg tid, LPrim (ShrUW, [ LLoad (W, LGet (wReg sr), 0); LConstW 1 ])) ]
+             @ gcPushAt "conslike-s" (LGet (wReg sr))
+             @ gcPushAt "conslike-t" (LGet (wReg tr))
+             @ [ LSet (wReg b, LCall ("$fpalloc", [ LGet (wReg tid) ])) ]
+             @ gcPopInto (LGet (wReg b)) (HDR + wordBytes)
+             @ [ LSet (wReg sr, LCall ("$spop", []))
+                 LStore (W, LGet (wReg b), HDR, LLoad (W, LGet (wReg sr), HDR)) ],
+             LGet (wReg b))
+    // standalone has no collector and no root table: an ordinary cons is exact
+    | EPrim ("$conslike", [ src; t ]) ->
+        lowObjR ctx CID_LIST 0 [ LLoad (W, coreToLowE ctx src, HDR); coreToLowE ctx t ]
+                (Some [ RKRef; RKRef ]) []
     | EPrim ("::", [ h; t ]) ->
         // concrete head: skip/scan by compile-time ref-kind. GENERIC head: pick
         // the scan map at runtime from the element type's witness refMask
