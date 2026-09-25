@@ -312,7 +312,7 @@ dotnet run  -c Release --project tests/Fpp.Tests      # ~11 min, 714 tests
 tests/conformance/run.sh                              # 120 suites, fsi oracle
 dotnet fsi  tests/bootstrap/fixpoint.fsx              # ~2 min, corpus
 dotnet fsi  tests/bootstrap/fixpoint.fsx self         # ~7 min, THE gate
-./tests/run-gates.sh --full                           # ~18 min, all 45, parallel
+./tests/run-gates.sh --full                           # ~18 min, all 44, parallel
 tests/tooling/perf/regress.sh --timing                # perf, on a QUIET box
 ```
 
@@ -1839,6 +1839,34 @@ that only a DEFINITE clash rejects and a variable anywhere still fits.
 `suites/fnvaluebinding.fpp` and `suites/namedoptionalarg.fpp` pin the four
 single-file shapes against the fsi oracle; the extension collision is
 multi-file and lives in `tooling/crossfile-gate.sh`.
+
+## A gate that runs TWICE runs CONCURRENTLY
+
+`run-gates.sh` registers every `tooling/cback/*-gate.sh` by GLOB, and three of
+them had a `gates+=` line of their own as well. Two copies of one gate then run
+at the same time under the job runner — and `native-selfhost-gate` emitted into
+ONE FIXED directory (`/tmp/fpp-native-selfhost`) whose `build.sh` compiles
+`ls fppmod_*.c`. So the two copies wrote each other's translation units while
+the other was mid-build, and the link came back with 383 undefined
+`f__blam…` symbols — every one of which a normal build defines.
+
+It read as a miscompile that came and went with the prelude's LENGTH, which is
+the oldest false trail in this repo (see the retired
+prelude-offset-collision note). It was two jobs in one directory.
+
+Three things, all of which were wrong on their own:
+
+* the duplicate registrations are gone — the glob is the registration, and a
+  `gates+=` line belongs only to a gate that lives somewhere else;
+* the emit takes `FPP_SELFHOST_OUT` and the gate gives it a per-run directory,
+  which is also EMPTIED of `fppmod_*` first: `ls fppmod_*.c` must only ever see
+  what this run emitted;
+* `build.sh` is GENERATED now. It had been written by hand once and left in
+  the fixed directory, so the gate depended on a leftover — on a machine that
+  had never run the self-host interactively it would have failed outright,
+  which is exactly what happened the moment the directory changed.
+
+Verified by running two copies of the gate concurrently: both green.
 
 ## A type we have MEMBERS for is a type we know
 

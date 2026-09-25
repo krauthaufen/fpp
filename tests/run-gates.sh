@@ -43,6 +43,16 @@ done
 # name|command — conformance counts as one gate (its own runner is serial
 # but cheap per suite; the heavy oracle side is cached in expected/)
 gates=()
+# EVERY `*-gate.sh` UNDER tooling/cback IS REGISTERED HERE, by glob. Adding a
+# `gates+=` line for one of them registers it TWICE — and two copies of the
+# same gate run CONCURRENTLY under the job runner. That is not merely wasted
+# work: `native-selfhost-gate` emits into one fixed directory, so the two
+# copies clobbered each other's translation units mid-build and the link came
+# back with 383 undefined `f__blam…` symbols. It looked like a miscompile that
+# came and went with the prelude's length, and it was two jobs in one
+# directory. (The emit directory is per-run now as well — belt and braces,
+# since a developer running the gate beside a battery would collide the same
+# way.) Register a gate here ONLY if it lives somewhere else.
 for g in "$here"/tooling/cback/*-gate.sh; do
   gates+=("$(basename "$g" .sh)|$g")
 done
@@ -63,7 +73,6 @@ done
 # This is the only gate that runs the value model at a word size other than
 # four, which is what makes it worth its minutes — every bug it has found was
 # a place where wasm32 makes two different things look identical.
-gates+=("native-gate|$here/tooling/cback/native-gate.sh")
 # ...and the SAME gate over every conformance suite. This is the one that
 # proves the native backend rather than sampling it: 120 programs, each built
 # by cc and diffed against the wasm oracle. It is the long pole of this suite
@@ -75,10 +84,8 @@ gates+=("native-sweep|$here/tooling/cback/native-sweep.sh")
 # compiler's byte for byte. The default corpus keeps it to ~3 minutes; run
 # `native-selfhost-gate.sh self` by hand for the full compiler-compiles-itself
 # leg, which is the same check on the largest program there is.
-gates+=("native-selfhost|$here/tooling/cback/native-selfhost-gate.sh")
 # the runtime-facing paths the conformance sweep never touches: cleanup,
 # weak references, pinning. A gap there is invisible to 120 green suites.
-gates+=("native-gc|$here/tooling/cback/native-gc-gate.sh")
 gates+=("gstruct-lowir-gate|$here/tooling/gstruct-lowir-gate.sh")
 gates+=("byref-lowir-gate|$here/tooling/byref-lowir-gate.sh")
 gates+=("mstruct-lowir-gate|$here/tooling/mstruct-lowir-gate.sh")

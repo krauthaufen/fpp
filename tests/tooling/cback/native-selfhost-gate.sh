@@ -21,11 +21,14 @@ trap '[ "$ok" = 1 ] && [ -z "${NATIVE_SELFHOST_OUT:-}" ] && rm -rf "$out" || ech
 
 if [ "$mode" = "self" ]; then corpusArg=""; else corpusArg="corpus=fixcorpus.fpp"; fi
 
-# 1. the compiler as C, at the NATIVE word
+# 1. the compiler as C, at the NATIVE word. ITS OWN DIRECTORY: `build.sh`
+# compiles `ls fppmod_*.c`, so a shared one lets a concurrent run — or a
+# previous one — contribute translation units to this build.
+export FPP_SELFHOST_OUT="$out/src"
 dotnet fsi "$root/tests/bootstrap/native-selfhost.fsx" $corpusArg \
     > "$out/emit.log" 2>&1 || { ok=0; echo "SELFHOST EMIT FAILED"; tail -15 "$out/emit.log"; exit 1; }
 src=$(sed -n 's/^wrote .* files to \(.*\) (.*/\1/p' "$out/emit.log")
-[ -n "$src" ] || src=$(ls -d /tmp/fpp-native-selfhost)
+[ -n "$src" ] || src="$FPP_SELFHOST_OUT"
 
 # 2. build it
 (cd "$src" && ./build.sh) > "$out/build.log" 2>&1 \

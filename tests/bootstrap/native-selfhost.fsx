@@ -14,9 +14,24 @@
 open Fpp
 
 let root = System.IO.Path.GetFullPath (__SOURCE_DIRECTORY__ + "/../..")
+/// ONE FIXED DIRECTORY IS A RACE AND A STALE-FILE TRAP. `build.sh` compiles
+/// `ls fppmod_*.c`, so whatever is lying there joins the build — a previous
+/// run's units, or another run's, written while this one is half done. Two
+/// copies of the self-host gate ran concurrently under the job runner and the
+/// link came back with 383 undefined `f__blam…` symbols; it read as a
+/// miscompile that came and went with the prelude's length.
+///
+/// `FPP_SELFHOST_OUT` names the directory (the gate sets it); otherwise the
+/// default is used and EMPTIED of any previous `fppmod_*` first, so a build
+/// can never inherit units it did not emit.
 let out =
-    let d = System.IO.Path.Combine (System.IO.Path.GetTempPath (), "fpp-native-selfhost")
+    let d =
+        match System.Environment.GetEnvironmentVariable "FPP_SELFHOST_OUT" with
+        | null | "" -> System.IO.Path.Combine (System.IO.Path.GetTempPath (), "fpp-native-selfhost")
+        | v -> v
     System.IO.Directory.CreateDirectory d |> ignore
+    for f in System.IO.Directory.GetFiles (d, "fppmod_*") do System.IO.File.Delete f
+    for f in System.IO.Directory.GetFiles (d, "fppmod.h") do System.IO.File.Delete f
     d
 
 let compilerFiles =
@@ -94,6 +109,44 @@ for (name, lines) in files do
     let text = String.concat "\n" lines
     total <- total + text.Length
     System.IO.File.WriteAllText (out + "/" + name, text)
+// THE BUILD SCRIPT IS PART OF THE EMIT. It used to be a file written by hand
+// once and left in the fixed output directory, which meant the gate depended
+// on a leftover: on any machine that had never run the self-host
+// interactively it would have failed with "./build.sh: No such file or
+// directory". Generated here, the unit list and the runtime paths cannot
+// drift from what was actually emitted.
+//
+// `ls fppmod_*.c` is deliberate — the emit decides how many units there are —
+// and it is safe only because the directory is emptied above and is this
+// run's own.
+let buildSh =
+    String.concat "\n"
+        [ "#!/usr/bin/env bash"
+          "set -e"
+          "root=" + root
+          "OPT=\"${OPT:--O0}\""
+          "JOBS=\"${JOBS:-8}\""
+          "CF=\"$OPT -w -I. -I$root/runtime -I$root/runtime/gc/api -I$root/runtime/gc/src"
+          + " -DNDEBUG -DGC_PRECISE_ROOTS=1"
+          + " -DGC_ATTRS=\\\"$root/runtime/gc/api/semi-attrs.h\\\""
+          + " -DGC_EMBEDDER=\\\"$root/runtime/fpprt-embedder.h\\\"\""
+          "rm -f build.err"
+          "ls fppmod_*.c | xargs -P \"$JOBS\" -I{} sh -c \"gcc $CF -c {} -o {}.o 2>>build.err || echo FAILED {} >> build.err\""
+          "if grep -q \"error\\|FAILED\" build.err 2>/dev/null; then head -20 build.err; exit 1; fi"
+          "gcc $CF -c \"$root/runtime/fpprt.c\" -o rt_fpprt.o"
+          "gcc $CF -c \"$root/runtime/fpprt-lang.c\" -o rt_lang.o"
+          "for f in gc-platform-gnu-linux gc-stack gc-options gc-tracepoint gc-ephemeron gc-finalizer semi; do"
+          "    gcc $CF -c \"$root/runtime/gc/src/$f.c\" -o \"rt_$f.o\""
+          "done"
+          "gcc fppmod_*.o rt_*.o -lm -lpthread -o fppself"
+          "echo \"linked: $(ls -la fppself | awk '{print $5}') bytes\"" ]
+System.IO.File.WriteAllText (out + "/build.sh", buildSh + "\n")
+(try System.IO.File.SetUnixFileMode (out + "/build.sh",
+        System.IO.UnixFileMode.UserRead ||| System.IO.UnixFileMode.UserWrite
+        ||| System.IO.UnixFileMode.UserExecute ||| System.IO.UnixFileMode.GroupRead
+        ||| System.IO.UnixFileMode.GroupExecute ||| System.IO.UnixFileMode.OtherRead
+        ||| System.IO.UnixFileMode.OtherExecute)
+ with _ -> ())
 printfn "wrote %d files to %s (%.1f MB total)" (List.length files) out (float total / 1048576.0)
 for (name, lines) in files |> List.truncate 3 do
     printfn "   %-16s %d lines" name (List.length lines)
