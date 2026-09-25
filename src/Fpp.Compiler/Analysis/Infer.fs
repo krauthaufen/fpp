@@ -1888,9 +1888,24 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
 
     /// the member's parameter names, in order. "" for a parameter that is
     /// not a plain identifier — it can never be named at a call.
-    let paramNames (m : GreenNode) : string list =
-        match nodesOf m |> List.filter (fun p -> p.NodeKind = ParenPat) with
-        | pp :: _ ->
+    /// the binder names of ONE parameter pattern — the `(a, b)` of a member or
+    /// of a constructor. A constructor's parameters are the pattern itself
+    /// (the primary one is a child of the TypeDecl), where a member's are
+    /// wrapped in the member node, so the two callers differ only in how they
+    /// reach the ParenPat.
+    let rec patParamNames (pp : GreenNode) : string list =
+            // `(a, b)` is a ParenPat wrapping ONE TuplePat, where `(a)` is a
+            // ParenPat wrapping the pattern directly. A type's primary
+            // constructor is written the first way as soon as it takes two
+            // parameters, so reading the ParenPat's children gave [""] and
+            // every multi-parameter constructor looked nameless.
+            match nodesOf pp |> List.filter (fun p ->
+                    match p.NodeKind with
+                    | IdentPat | WildcardPat | LiteralPat | TuplePat | StructTuplePat
+                    | ConsPat | AppPat | ParenPat | ListPat | ArrayPat | AndPat | AsPat | TypeTestPat -> true
+                    | _ -> false) with
+            | [ t ] when t.NodeKind = TuplePat -> patParamNames t
+            | _ ->
             nodesOf pp
             // the OTHER children are the ascriptions' type nodes
             |> List.filter (fun p ->
@@ -1907,7 +1922,20 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     match ids with
                     | [ nt ] -> nt.Text
                     | _ -> "")
+
+    let paramNames (m : GreenNode) : string list =
+        match nodesOf m |> List.filter (fun p -> p.NodeKind = ParenPat) with
+        | pp :: _ -> patParamNames pp
         | [] -> []
+
+    /// A CONSTRUCTOR'S PARAMETER NAMES, by the offset `ctors` keys it at.
+    /// `X(name = v)` has two readings in F#: a NAMED ARGUMENT when the name is
+    /// a constructor parameter, and an object-initializer assignment to a
+    /// settable property otherwise. Only the second was implemented, so every
+    /// named constructor argument was reported as "X has no field name" —
+    /// including on the PRIMARY constructor, where the reporter happened to
+    /// hit the secondary one.
+    let ctorParamNames = dictNew<int, string list> ()
 
 
     /// The label of a record-literal field. It may be qualified with the
@@ -4582,16 +4610,16 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      // tuple of bools.
                      // the head must name a TYPE. `LBool (b = "1")` applies a
                      // union CASE to a comparison and looks identical
+                     // `new T<_>(...)` writes its type arguments, so the head
+                     // is an application and its LAST identifier is a type
+                     // ARGUMENT — the name is the first one
+                     let headTok =
+                         if head.NodeKind = AppExpr then
+                             nodesOf head
+                             |> List.tryFind (fun x -> x.NodeKind = IdentExpr)
+                             |> Option.bind (fun x -> Green.tokens (GNode x) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast)
+                         else Green.tokens (GNode head) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
                      let headIsType =
-                         // `new T<_>(...)` writes its type arguments, so the
-                         // head is an application and its LAST identifier is
-                         // a type ARGUMENT — the name is the first one
-                         let headTok =
-                             if head.NodeKind = AppExpr then
-                                 nodesOf head
-                                 |> List.tryFind (fun x -> x.NodeKind = IdentExpr)
-                                 |> Option.bind (fun x -> Green.tokens (GNode x) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast)
-                             else Green.tokens (GNode head) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
                          match headTok with
                          | Some ht ->
                              (match dictTryFind useDefs ht.Offset with
@@ -4616,7 +4644,43 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                           | _ -> None)
                                      | _ -> None
                              let pairs = items |> List.map asPair
+                             // A NAME THAT IS A CONSTRUCTOR PARAMETER IS AN
+                             // ARGUMENT, NOT A FIELD. `X(p = v)` reads two ways
+                             // in F#: a NAMED ARGUMENT when `p` is a parameter
+                             // of some constructor of X, and an object
+                             // initializer assigning a settable property
+                             // otherwise. Only the initializer reading was
+                             // implemented, so every named constructor
+                             // argument was rejected — `Location(value = 13)`
+                             // against `new(value : int)` reported "Location
+                             // has no field value", and the PRIMARY
+                             // constructor's parameters were no better off.
+                             //
+                             // The parameter reading wins where both could
+                             // apply, as it does in F#: a parameter is what
+                             // the constructor DECLARES, a settable property
+                             // merely what the object happens to expose.
+                             let namesAreCtorParams =
+                                 match headTok with
+                                 | Some ht when pairs |> List.forall (fun p -> p.IsSome) ->
+                                     let written = pairs |> List.map (fun p -> (fst p.Value).Text)
+                                     let tn =
+                                         match dictTryFind useDefs ht.Offset with
+                                         | Some d -> (match dictTryFind aliases d.Name with
+                                                      | Some (_, body) ->
+                                                          (match prune body with TCon (t, _) -> t | _ -> d.Name)
+                                                      | None -> d.Name)
+                                         | None -> ht.Text
+                                     arityVariants tn
+                                     |> List.collect (fun v ->
+                                         match dictTryFind ctors v with Some cs -> cs | None -> [])
+                                     |> List.exists (fun (off, _) ->
+                                         match dictTryFind ctorParamNames off with
+                                         | Some ns -> written |> List.forall (fun w -> List.contains w ns)
+                                         | None -> false)
+                                 | _ -> false
                              if not (List.isEmpty pairs) && pairs |> List.forall (fun p -> p.IsSome)
+                                && not namesAreCtorParams
                              then Some (pairs |> List.map (fun p -> p.Value))
                              else None
                          | _ -> None
@@ -4651,9 +4715,89 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      | None ->
                      match ctorChoice with
                      | Some (ht, cs, isAbbrev) ->
+                         // NAMED ARGUMENTS ON AN EXPLICIT CONSTRUCTOR. A type
+                         // with its own `new` is resolved HERE rather than by
+                         // the generic application path, because selection has
+                         // to record WHICH constructor ran — so the reorder the
+                         // generic path does for a named call has to happen
+                         // here as well. Left alone every `name = value` types
+                         // as an equality comparison and no candidate fits.
+                         //
+                         // The candidate is the one whose parameter names cover
+                         // every written label and that takes the written
+                         // count; the spec recorded is the same `$call:` a
+                         // named method call emits, so lowering needs to know
+                         // nothing about constructors.
+                         let ctorElems =
+                             match args |> List.filter (fun a -> isExprish a.NodeKind) with
+                             | [ one ] when one.NodeKind = ParenExpr ->
+                                 (match nodesOf one |> List.filter (fun m -> isExprish m.NodeKind) with
+                                  | [ t ] when t.NodeKind = TupleExpr ->
+                                      nodesOf t |> List.filter (fun m -> isExprish m.NodeKind)
+                                  | ms -> ms)
+                             | xs -> xs
+                         let ctorLabel (a : GreenNode) =
+                             if a.NodeKind <> BinaryExpr then None
+                             else
+                                 match nodesOf a |> List.filter (fun m -> isExprish m.NodeKind), tokensOf a with
+                                 | [ l; r ], [ op ] when op.Text = "=" && l.NodeKind = IdentExpr ->
+                                     (match tokensOf l |> List.filter (fun t -> t.Kind = Ident) with
+                                      | [ nt ] -> Some (nt, r)
+                                      | _ -> None)
+                                 | _ -> None
+                         let namedPlan =
+                             if not (ctorElems |> List.exists (fun a -> (ctorLabel a).IsSome)) then None
+                             else
+                                 let written = ctorElems |> List.choose (fun a -> ctorLabel a |> Option.map (fun (t, _) -> t.Text))
+                                 cs
+                                 |> List.tryPick (fun (coff, _) ->
+                                     match dictTryFind ctorParamNames coff with
+                                     | Some ns when List.length ns = List.length ctorElems
+                                                    && written |> List.forall (fun w -> List.contains w ns) ->
+                                         let slot = dictNew<int, GreenNode> ()
+                                         let from = dictNew<int, int> ()
+                                         let named = dictNew<int, bool> ()
+                                         ctorElems |> List.iteri (fun k a ->
+                                             match ctorLabel a with
+                                             | Some (nt, v) ->
+                                                 let i = List.findIndex (fun x -> x = nt.Text) ns
+                                                 dictSet slot i v; dictSet from i k; dictSet named i true
+                                                 vecAdd namedArgNameOffs nt.Offset
+                                             | None -> ())
+                                         let mutable pos = 0
+                                         ctorElems |> List.iteri (fun k a ->
+                                             if (ctorLabel a).IsNone then
+                                                 while (dictTryFind slot pos).IsSome do pos <- pos + 1
+                                                 dictSet slot pos a; dictSet from pos k
+                                                 pos <- pos + 1)
+                                         if [ 0 .. List.length ns - 1 ] |> List.forall (fun i -> (dictTryFind slot i).IsSome)
+                                         then Some (ns, slot, from, named) else None
+                                     | _ -> None)
+                         (match namedPlan, args |> List.filter (fun m -> m.NodeKind <> TyParams) |> List.tryHead with
+                          | Some (ns, _, from, named), Some a0 ->
+                              // KEYED THE WAY LOWERING LOOKS IT UP: the first
+                              // token of the first ARGUMENT node — the paren,
+                              // not the element inside it. Recorded a token
+                              // deeper, the spec was simply never found and the
+                              // label reached the backend as an unknown value.
+                              let off =
+                                  match Green.tokens (GNode a0) |> List.tryHead with
+                                  | Some t -> t.Offset
+                                  | None -> ht.Offset
+                              vecAdd fieldOwnersRaw
+                                  (off, "$call:" + String.concat ","
+                                       [ for i in 0 .. List.length ns - 1 ->
+                                           (if (dictTryFind named i) = Some true then "P" else "p")
+                                           + string (match dictTryFind from i with Some k -> k | None -> 0) ])
+                          | _ -> ())
                          let argTys =
-                             args |> List.filter (fun a -> isExprish a.NodeKind)
-                                  |> List.map (fun a -> exprType (GNode a))
+                             match namedPlan with
+                             | Some (ns, slot, _, _) ->
+                                 [ for i in 0 .. List.length ns - 1 ->
+                                     exprType (GNode (dictTryFind slot i).Value) ]
+                             | None ->
+                                 args |> List.filter (fun a -> isExprish a.NodeKind)
+                                      |> List.map (fun a -> exprType (GNode a))
                          let argTy =
                              match argTys with
                              | [] -> tUnit
@@ -4981,6 +5125,84 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                        | Some fi when fi.TypeName = tn -> Some fi
                                        | _ -> None)
                                   | None -> None)
+                             |> fun found ->
+                                    // A CONSTRUCTOR HAS PARAMETER NAMES TOO.
+                                    // `M(a = 1, b = 3)` is a named-argument call
+                                    // like any other, but a constructor is not a
+                                    // member and has no `$sig:` entry — so the
+                                    // labels were never recognised, each
+                                    // `name = value` stayed an equality
+                                    // comparison, and the call was rejected
+                                    // ("unbound value 'a'", "int vs bool") or,
+                                    // where the name happened to be a field,
+                                    // silently read as an object initializer.
+                                    //
+                                    // Synthesised here, the reorder below is the
+                                    // one named METHOD calls already use, and
+                                    // lowering consumes the same `$call:` spec.
+                                    // Only when a label is actually written: a
+                                    // positional construction must keep whatever
+                                    // the ordinary path found.
+                                    match found with
+                                    | Some _ -> found
+                                    | None ->
+                                        let written =
+                                            args |> List.filter (fun a -> isExprish a.NodeKind)
+                                            |> List.collect (fun a ->
+                                                let rec elems (x : GreenNode) =
+                                                    if x.NodeKind = ParenExpr || x.NodeKind = TupleExpr then
+                                                        nodesOf x |> List.filter (fun y -> isExprish y.NodeKind)
+                                                        |> List.collect elems
+                                                    else [ x ]
+                                                elems a)
+                                            |> List.choose (fun a ->
+                                                if a.NodeKind <> BinaryExpr then None
+                                                else
+                                                    match nodesOf a |> List.filter (fun m -> isExprish m.NodeKind), tokensOf a with
+                                                    | [ l; _ ], [ op ] when op.Text = "=" && l.NodeKind = IdentExpr ->
+                                                        (match tokensOf l |> List.filter (fun t -> t.Kind = Ident) with
+                                                         | [ nt ] -> Some nt.Text
+                                                         | _ -> None)
+                                                    | _ -> None)
+                                        if List.isEmpty written then None
+                                        else
+                                            // `G<int>(first = 1)` writes its type
+                                            // ARGUMENTS, so the head is an
+                                            // application whose LAST identifier is
+                                            // `int` — the type's name is the FIRST.
+                                            // Taking the last looked the constructor
+                                            // up under the argument's name and found
+                                            // nothing, so the labels stayed unbound.
+                                            let ht =
+                                                if head.NodeKind = AppExpr then
+                                                    match nodesOf head
+                                                          |> List.tryFind (fun x -> x.NodeKind = IdentExpr)
+                                                          |> Option.bind (fun x ->
+                                                              Green.tokens (GNode x)
+                                                              |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast) with
+                                                    | Some t -> t
+                                                    | None -> ht
+                                                else ht
+                                            let tn =
+                                                match dictTryFind useDefs ht.Offset with
+                                                | Some d when d.Kind = Resolve.DefType ->
+                                                    (match dictTryFind aliases d.Name with
+                                                     | Some (_, body) ->
+                                                         (match prune body with TCon (t, _) -> t | _ -> d.Name)
+                                                     | None -> d.Name)
+                                                | _ -> ht.Text
+                                            arityVariants tn
+                                            |> List.collect (fun v ->
+                                                match dictTryFind ctors v with Some cs -> cs | None -> [])
+                                            |> List.tryPick (fun (coff, (csch : Scheme)) ->
+                                                match dictTryFind ctorParamNames coff with
+                                                | Some ns when not (List.isEmpty ns)
+                                                               && written |> List.forall (fun w -> List.contains w ns) ->
+                                                    Some { TypeName = tn; Params = []; Quantified = csch.Quantified
+                                                           FieldType = csch.Body; DefKey = None; IsStatic = true
+                                                           Optionals = 0; ParamNames = ns
+                                                           Constraints = csch.Constraints; Access = 0 }
+                                                | _ -> None)
                              |> fun bySigOrOwner ->
                                     // A WRITTEN LABEL PICKS THE OVERLOAD.
                                     //
@@ -8852,6 +9074,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      setScheme off csch
                      dictSet predeclaredCtorOffsets off false
                      dictSet ctors name (prior @ [ off, csch ])
+                     dictSet ctorParamNames off (paramNames m)
                      dictSet explicitCtorTypes name true
                  | None -> ())
             | MemberDecl ->
@@ -8962,6 +9185,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      if not (prior |> List.exists (fun (o, _) -> o = nameTok.Offset)) then
                          dictSet predeclaredCtorOffsets nameTok.Offset false
                          dictSet ctors name (prior @ [ nameTok.Offset, sch ])
+                         dictSet ctorParamNames nameTok.Offset (patParamNames m)
                  | _ -> ())
             | _ -> ()
         inMemberBody <- wasBody
@@ -9589,6 +9813,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         if not (prior |> List.exists (fun (o, _) -> o = nk.Offset)) then
                             dictSet predeclaredCtorOffsets nk.Offset true
                             dictSet ctors key (prior @ [ nk.Offset, sch ])
+                            dictSet ctorParamNames nk.Offset (patParamNames p)
                     | _ -> ()
             (match nodesOf n |> List.tryFind (fun m -> isPatKind m.NodeKind) with
              | Some p ->
@@ -9611,6 +9836,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  if not (prior |> List.exists (fun (o, _) -> o = nameTok.Offset)) then
                      dictSet predeclaredCtorOffsets nameTok.Offset true
                      dictSet ctors key (prior @ [ nameTok.Offset, sch ])
+                     dictSet ctorParamNames nameTok.Offset (patParamNames p)
              | None -> ())
         | _ -> ()
 

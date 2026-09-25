@@ -1868,6 +1868,48 @@ Three things, all of which were wrong on their own:
 
 Verified by running two copies of the gate concurrently: both green.
 
+## A constructor has PARAMETER NAMES too
+
+`X(p = v)` reads two ways in F#: a NAMED ARGUMENT when `p` is a parameter of
+some constructor of X, and an object-initializer assignment to a settable
+property otherwise. Only the initializer reading was implemented, so EVERY
+named constructor argument was rejected — and the two readings fail
+differently, which is why it looked like two unrelated bugs:
+
+* where the name is not a field, `Location has no field value`;
+* where it IS one — a primary constructor's parameters are fields — the label
+  had already been typed as an equality COMPARISON, so it read `int vs bool`
+  and `unbound value 'a'`.
+
+The parameter reading wins where both could apply, as in F#: a parameter is
+what the constructor DECLARES, a settable property merely what the object
+happens to expose.
+
+TWO PATHS RESOLVE A CONSTRUCTION, and both needed the reorder. A type with
+only a primary constructor goes down the ordinary application path, where a
+synthesized `FieldInfo` (the constructor's scheme plus its parameter names) is
+all the existing named-argument machinery needs. A type with its own `new` is
+resolved by `ctorChoice` instead — selection there has to record WHICH
+constructor ran — so it reorders for itself. Both emit the same `$call:` spec
+a named METHOD call does, and lowering knows nothing about constructors.
+
+Three details, each of which cost a round:
+
+* **`(a, b)` is a ParenPat wrapping ONE TuplePat**, where `(a)` wraps the
+  pattern directly. Reading the ParenPat's children gave `[""]` the moment a
+  constructor took two parameters, so every multi-parameter one looked
+  nameless and fell back to the initializer reading.
+* **the spec is keyed at the first token of the first ARGUMENT node** — the
+  paren, not the element inside it. A token deeper and lowering never finds
+  it, so the label reaches the backend as an unknown value.
+* **`G<int>(first = 1)` writes its type ARGUMENTS**, so the head is an
+  application whose last identifier is `int`. The type's name is the FIRST
+  one; taking the last looked the constructor up under `int`.
+
+`suites/namedctorarg.fpp` pins nine shapes against the fsi oracle: named,
+reordered, mixed with positional, primary, secondary, two constructors, and
+generic with written type arguments.
+
 ## A type we have MEMBERS for is a type we know
 
 The missing-member check consulted four registers — `knownTypes`,
