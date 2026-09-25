@@ -660,6 +660,20 @@ and private item1 (b : CeBuilder) (explicit : bool) (item : GreenNode) (rest : G
     // A bare expression. With no `yield` or `return` anywhere in the body it
     // is an implicit yield — unless the probe found it has no value, which
     // is exactly what makes it a statement instead.
+    // AN ASSIGNMENT IS ALWAYS A STATEMENT, whatever the probe saw. The probe
+    // types the body's TOP-LEVEL items, so an item inside a nested body — a
+    // `try`, a `while`, a loop — answers false to `statementAt` for want of
+    // having been looked at, and a bare expression that is not a statement is
+    // an implicit yield. So `final <- final + 10` beside an implicit `"try"`
+    // in the same try-block was handed to `Yield`, which takes a string:
+    // "string vs unit", pointing at a synthesized offset. `x <- e` has no
+    // value in any reading, so it needs no probe to say so.
+    | BinaryExpr when not explicit
+                      && item.Children |> List.exists (fun c ->
+                            match c with
+                            | GToken t -> t.Kind = Operator && (t.Text = "<-" || t.Text = ":=")
+                            | _ -> false) ->
+        sequential ()
     | _ when not explicit && not (statementAt (offsetOf item)) ->
         // a bare RANGE splices: `seq { a .. b }` yields the range's
         // ELEMENTS — F#'s reading — where a Yield would hand the builder

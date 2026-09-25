@@ -1840,6 +1840,22 @@ that only a DEFINITE clash rejects and a variable anywhere still fits.
 single-file shapes against the fsi oracle; the extension collision is
 multi-file and lives in `tooling/crossfile-gate.sh`.
 
+## An assignment in a CE body is a statement, probe or no probe
+
+With no `yield` anywhere, a bare expression in a computation-expression body
+is an implicit yield UNLESS the probe typed it and found it has no value. The
+probe types the body's TOP-LEVEL items — so an item inside a `try`, a `while`
+or a `for` answers false to `statementAt` for want of having been looked at,
+and `final <- final + 10` beside an implicit `"try"` in the same block went to
+`Yield`, which takes a string. "string vs unit", reported at a synthesized
+offset naming nothing in the source. The EXPLICIT spelling of the same body
+always worked, which is what made it read as an implicit-yield rule rather
+than a probe gap.
+
+`x <- e` has no value in any reading, so it needs no probe to say so.
+`suites/ceimperative.fpp` pins both spellings against the fsi oracle and
+demands they agree — if one of them is ever wrong again, so is the other.
+
 ## ONE parameter is the bare type, not a one-tuple
 
 Every path that reasoned about a member's parameter list matched `TTuple ps`
