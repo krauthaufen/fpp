@@ -542,6 +542,32 @@ gcc can only resolve with optimization on, so -O1 fails the BUILD with
 
 All four match the wasm oracle line for line.
 
+### How fast the native compiler is, measured
+
+The compiler's own 30 sources plus the drive file — 64,793 lines, 3.5 MB —
+compiled by each of the three things that can compile them. Quiet box
+(i7-9700E), best of two, and all three outputs are BYTE-IDENTICAL
+(21,832,009 bytes of wasm for the two F++ legs), which is what makes the
+comparison mean anything.
+
+| compiler | host | time |
+|---|---|---|
+| F++ stage-0 | .NET | **24.4 s** |
+| fsc (the F# compiler, same sources to IL) | .NET | **33.7 s** (Fsc task; ~35 s wall) |
+| F++ native, cc `-O2` | native ELF | **39.5 s** |
+| F++ native, cc `-O0` | native ELF | 144 s |
+
+So the native compiler is **1.17x fsc** and **1.62x the same compiler running
+on .NET**. The gap to .NET is the interesting number — it is the cost of this
+backend's output, not of the language: the same F++ code is 1.4x FASTER than
+fsc when .NET runs it.
+
+QUOTE THE `-O2` NUMBER. `build.sh` defaults to `-O0` and that is the right
+default FOR THE GATE — `-O2` on 114 MB of generated C takes 400 s to compile
+against 62 s, which is six minutes added to a gate to save a hundred seconds
+in it. But a compiler built that way runs 3.6x slow, and reading 144 s as
+"the native compiler's speed" is wrong by a factor of nearly four.
+
 ### Still open
 
 * A global is still named TWO ways — `st.Globals` keys it "path:offset" while

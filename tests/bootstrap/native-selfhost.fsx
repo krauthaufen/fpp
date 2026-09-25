@@ -124,6 +124,12 @@ let buildSh =
         [ "#!/usr/bin/env bash"
           "set -e"
           "root=" + root
+          // -O0 IS A GATE DEFAULT, NOT A PERFORMANCE STATEMENT. `-O2` on 114 MB
+          // of generated C costs 400 s of gcc against 62 s, to save ~100 s of
+          // run time — the wrong trade for a gate and the right one for a
+          // measurement. A compiler built here runs 3.6x slower than the same
+          // sources at -O2 (144 s against 39.5 s on its own 64k lines), so do
+          // not quote a timing taken from a gate build. `OPT=-O2 ./build.sh`.
           "OPT=\"${OPT:--O0}\""
           "JOBS=\"${JOBS:-8}\""
           "CF=\"$OPT -w -I. -I$root/runtime -I$root/runtime/gc/api -I$root/runtime/gc/src"
