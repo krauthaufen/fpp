@@ -1968,7 +1968,16 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                          let node = if tag = 'P' || tag = 'S' then rhsOf node else node
                                          let e = lowerExpr (GNode node)
                                          if tag = 's' || tag = 'S' then ECtor ("Some", optTy, [ e ]) else e)
-                             [ ETuple slots ]
+                             // one parameter is the BARE type, not a one-tuple —
+                             // the same shape the `$optargs` fill below needs.
+                             // A single named argument to a single-parameter
+                             // member (`P.Teapot(color = 3)`) reordered
+                             // correctly and then handed the callee a TUPLE
+                             // object where it reads an Option, and the module
+                             // trapped.
+                             match slots with
+                             | [ one ] -> [ one ]
+                             | many -> [ ETuple many ]
                          | Some m when m.StartsWith "$optargs:" ->
                              let parts = (m.Substring 9).Split ':'
                              let k = int parts.[0]
@@ -1984,10 +1993,19 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                  match given with
                                  | [ ETuple ys ] -> ys
                                  | other -> other
+                             // `Teapot()` hands lowering a unit literal that
+                             // stands for NO arguments; the marker carries the
+                             // count inference actually saw, so a zero there
+                             // drops it rather than passing () as a value
+                             let xs =
+                                 if parts.Length > 2 && parts.[2] = "0" then [] else xs
                              let xs =
                                  xs |> List.mapi (fun i x ->
                                      if List.contains i wraps then ECtor ("Some", optTy, [ x ]) else x)
-                             [ ETuple (xs @ nones) ]
+                             // one parameter is the bare type, not a one-tuple
+                             match xs @ nones with
+                             | [ one ] -> [ one ]
+                             | many -> [ ETuple many ]
                          | _ -> given
                      // a type with several constructors: inference chose one
                      let overloaded =

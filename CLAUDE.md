@@ -1840,6 +1840,65 @@ that only a DEFINITE clash rejects and a variable anywhere still fits.
 single-file shapes against the fsi oracle; the extension collision is
 multi-file and lives in `tooling/crossfile-gate.sh`.
 
+## ONE parameter is the bare type, not a one-tuple
+
+Every path that reasoned about a member's parameter list matched `TTuple ps`
+and fell through otherwise — so a member with EXACTLY ONE parameter took a
+different road at four separate places, and a member with two or more never
+showed any of it. That is why the whole cluster read as "optional arguments
+are broken" rather than as one shape nobody had covered.
+
+* **selection never padded it.** `static member Teapot(?color : int)` called
+  as `P.Teapot()` compared `Option<int> -> int` against `unit -> 'r`, failed,
+  and dropped out; the other overload dropped out too, the set came out EMPTY
+  and the fallback took the FIRST declaration — `Teapot(color : string)`,
+  which requires an argument. Rejected "string vs unit".
+* **the reorder never ran.** A single named argument to a single-parameter
+  member was left reading as an equality comparison.
+* **lowering built a one-tuple.** Both the `$call:` spec and the `$optargs:`
+  fill emitted `ETuple [x]` where the callee reads a bare `Option<int>`, so
+  the module built and then trapped.
+* **and the fill skipped the full-arity call.** An optional given its VALUE
+  positionally still has to become `Some v`, and the fill only ran when the
+  call left something OFF — which a member with two optionals effectively
+  always does. `P.Teapot(7)` was selected correctly and rejected
+  "Option<int> vs int".
+
+REBUILDING THE DEMAND WHEN NOTHING CHANGES IS NOT A NO-OP. Taking the
+full-arity case unconditionally replaced `result` with a freshly built type
+and the corpus fixpoint went out of bounds — 8 gates red. It is taken only
+when some argument really has to be wrapped.
+
+Two more from the same cluster, neither about arity:
+
+* **a named argument must not REPORT as a comparison.** `t = 8` reads as one
+  until the reorder runs, and the demand already masked its bogus `bool` —
+  but the TYPING that produced it had already spoken. With a value of the
+  label's own name in scope it spoke loudly: `let color = "red"` beside
+  `P.Teapot(color = 3)` reported "string vs int" at the 3, naming a
+  comparison nobody wrote. That pass's diagnostics are rolled back now
+  (`vecTruncate`); the reorder types the same nodes a moment later, and the
+  ordinary argument loop reports when no reorder runs.
+* **a paren carrying an ASCRIPTION is a leaf.** `(e : T)` is a ParenExpr whose
+  type sits beside the expression as a non-exprish child, so the element walk
+  descended through it and threw the annotation away. A record literal
+  resolves by field-name SET, so `({Radius=1.0} : Shape)` typed as `Other` —
+  the other record declaring a Radius — and neither overload fitted.
+
+## A record literal's INSTANTIATION comes from its expectation
+
+`{ Value = { Radius = 1.0 } } : Cell<Shape>` told the inner literal nothing.
+Each of the outer record's type parameters was bound to a FRESH variable, so
+the field type `Value : 'a` expected a variable rather than `Shape` — and a
+record literal resolves by field-name set, so the inner one typed as `Other`,
+the unrelated record that also declares a `Radius`. Rejected "float32 vs
+float", where F# accepts it.
+
+The literal is unified with its expectation moments later in any case;
+seeding the substitution from it only makes the instantiation available to
+the FIELDS, which is where a nested literal needs it. A wrong expectation
+still reports exactly where it did before.
+
 ## One call site, ONE instantiation
 
 `InstSites` is consumed as `for off, i in inf.InstSites do dictSet ik off i`,

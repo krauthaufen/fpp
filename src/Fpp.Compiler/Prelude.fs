@@ -108,6 +108,10 @@ let inline vecSet (v : Vec<'a>) (i : int) (x : 'a) : unit = v.[i] <- x
 let inline vecAdd (v : Vec<'a>) (x : 'a) : unit = v.Add x
 let inline vecInsert (v : Vec<'a>) (i : int) (x : 'a) : unit = v.Insert(i, x)
 let inline vecClear (v : Vec<'a>) : unit = v.Clear ()
+/// drop everything past `n` — for ROLLING BACK a speculative pass's
+/// diagnostics, where the same nodes are typed again for real afterwards
+let vecTruncate (v : Vec<'a>) (n : int) : unit =
+    if n < v.Count then v.RemoveRange (n, v.Count - n)
 let inline vecToList (v : Vec<'a>) : 'a list = List.ofSeq v
 let inline vecToArray (v : Vec<'a>) : 'a[] = v.ToArray()
 let vecOfList (xs : 'a list) : Vec<'a> = Vec<'a>(xs)

@@ -87,6 +87,11 @@ let vecInsert (v : Vec<'a>) (i : int) (x : 'a) : unit =
 
 let vecClear (v : Vec<'a>) : unit = v.Count <- 0
 
+/// drop everything past `n` — for ROLLING BACK a speculative pass's
+/// diagnostics, where the same nodes are typed again for real afterwards
+let vecTruncate (v : Vec<'a>) (n : int) : unit =
+    if n < v.Count then v.Count <- n
+
 let vecToArray (v : Vec<'a>) : 'a[] =
     let a : 'a[] = Array.zeroCreate v.Count
     let mutable i = 0

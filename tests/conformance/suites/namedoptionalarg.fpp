@@ -34,6 +34,29 @@ type S private () =
     static member Make(radius : float, ?label : string, ?count : int) =
         radius, defaultArg label "-", defaultArg count 0
 
+// ONE parameter is the bare type, not a one-tuple — every path that reasoned
+// about the parameter list matched `TTuple` only, so a member with exactly one
+// optional was never padded, never reordered and never collapsed back.
+[<AbstractClass; Sealed>]
+type P private () =
+    static member Teapot(color : string) = 1
+    static member Teapot(?color : int) = defaultArg color 2
+
+// a record literal resolves by field-name SET, so an ASCRIPTION is the only
+// thing telling these apart — and it lives on the paren the element walk used
+// to descend through
+type Shape = { Radius : float }
+type Other = { Radius : float32 }
+type Cell<'a> = { Value : 'a }
+[<AbstractClass; Sealed>]
+type C private () =
+    static member Cylinder(shape : Cell<Shape>, ?tessellation : int) = 100 + defaultArg tessellation 64
+    static member Cylinder(shape : Shape, ?tessellation : int) = defaultArg tessellation 64
+
+// a LOCAL of the label's own name: `color = 3` reads as a comparison against it
+// until the reorder runs, and the comparison used to report first
+let color = "red"
+
 // the value's type is a VARIABLE at the call; it must settle to the INNER type
 let make blocked = D.Before((fun (_ : string) -> true), preventDefault=blocked)
 // two of them, so nothing can be decided by there being only one
@@ -71,6 +94,18 @@ let run () : unit =
     eq "skip-label" (string r2 + "," + l2 + "," + string c2) "2,-,3"
     let r3, l3, c3 = S.Make(count=4, radius=3.0, label="z")
     eq "reordered" (string r3 + "," + l3 + "," + string c3) "3,z,4"
+
+    // the only overload that can take ZERO arguments is the all-optional one
+    eq "zero-arg" (string (P.Teapot())) "2"
+    eq "zero-arg-given" (string (P.Teapot(7))) "7"
+    eq "zero-arg-other" (string (P.Teapot("red"))) "1"
+    // the label picks the int overload, and the same-named local is untouched
+    eq "label-vs-local" (string (P.Teapot(color = 3))) "3"
+    eq "local-intact" color "red"
+
+    // the ASCRIPTION on the argument picks the overload
+    eq "ascribed" (string (C.Cylinder(({ Radius = 1.0 } : Shape), tessellation = 8))) "8"
+    eq "ascribed-cell" (string (C.Cylinder(({ Value = { Radius = 1.0 } } : Cell<Shape>), tessellation = 8))) "108"
 
 run ()
 printfn "DONE tests=%d failures=%d" ntests failures

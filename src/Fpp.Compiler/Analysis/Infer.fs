@@ -1148,8 +1148,12 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         let optJoinDemand (memT : Type) (demanded : Type) (appOff : int option) (result : Type) : Type =
             match prune memT, prune demanded, appOff with
             | TFun (pt, _), TFun (dArg, dRes), Some ao ->
-                (match prune pt with
-                 | TTuple ps ->
+                // the same one-parameter shape the selection padding had to
+                // learn: a single `?p` is the bare Option type, not a tuple,
+                // and the fill has to record its omission too or the call is
+                // selected and then lowered without the None
+                (match (match prune pt with TTuple xs -> Some xs | TCon ("Option", _) as one -> Some [ one ] | _ -> None) with
+                 | Some ps ->
                      let supplied =
                          match prune dArg with
                          | TTuple ys -> ys
@@ -1164,9 +1168,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              | TCon ("Option", _) -> true
                              | _ -> false)
                          |> List.length
-                     if have < need && need - have <= omit then
-                         let firstOpt = need - omit
-                         let wraps =
+                     let firstOpt = need - omit
+                     let wrapsAt =
+                         if have > need then []
+                         else
                              supplied
                              |> List.mapi (fun i x -> i, x)
                              |> List.filter (fun (i, x) ->
@@ -1187,13 +1192,38 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                          && (Types.unifyTrial false inner x).IsNone
                                      | _ -> false))
                              |> List.map fst
+                     // `have = need` REACHES THIS TOO, but ONLY to wrap. Nothing
+                     // is omitted there, and rebuilding the demand when there is
+                     // nothing to change is not a no-op — it replaces `result`
+                     // with a freshly built type, and the corpus fixpoint went
+                     // out of bounds when it did. So the full-arity case is taken
+                     // only when some argument really has to become `Some v`:
+                     // `Teapot(?color : int)` called `P.Teapot(7)` was selected
+                     // correctly and then rejected "Option<int> vs int", because
+                     // the fill only ever ran when the call left something OFF.
+                     // A member with two optionals always leaves one off in
+                     // practice, which is why only the single-optional shape
+                     // showed it.
+                     if (have < need && need - have <= omit)
+                        || (have = need && not (List.isEmpty wrapsAt)) then
+                         let wraps = wrapsAt
                          let filled =
                              supplied
                              |> List.mapi (fun i x ->
                                  if List.contains i wraps then List.item i ps else x)
-                         vecAdd fieldOwnersRaw
-                             (ao, "$optargs:" + string (need - have) + ":"
-                                  + String.concat "," (List.map (fun i -> string i) wraps))
+                         // the SUPPLIED count rides the marker: a call that
+                         // wrote no arguments at all still hands lowering a
+                         // unit literal, and with one optional parameter
+                         // (`Teapot(?color)` called as `Teapot()`) that unit
+                         // is the empty argument list, not a value to pass.
+                         // Lowering cannot tell the two apart on its own —
+                         // it built `((), None)` for a single `Option<int>`
+                         // parameter and the module trapped.
+                         if need - have > 0 || not (List.isEmpty wraps) then
+                             vecAdd fieldOwnersRaw
+                                 (ao, "$optargs:" + string (need - have) + ":"
+                                      + String.concat "," (List.map (fun i -> string i) wraps)
+                                      + ":" + string have)
                          // FPP_OPTARG_DBG=1 shows what an omitted optional
                          // filled to, and which written arguments were
                          // WRAPPED — the two decisions this path makes
@@ -1201,7 +1231,8 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              eprintfn "OPTFILL ao=%d have=%d need=%d wraps=%s -> %s" ao have need
                                  (String.concat "," (List.map string wraps))
                                  (typeString (TFun (TTuple (filled @ List.skip have ps), dRes))))
-                         TFun (TTuple (filled @ List.skip have ps), dRes)
+                         let all = filled @ List.skip have ps
+                         TFun ((match all with [ one ] -> one | many -> TTuple many), dRes)
                      else result
                  | _ -> result)
             | _ -> result
@@ -1505,26 +1536,70 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                  | None ->
                                      match prune ft, prune demanded with
                                      | TFun (pt, _), TFun (dArg, dRes) ->
-                                         (match prune pt with
-                                          | TTuple ps ->
-                                              let sup =
-                                                  match prune dArg with
-                                                  | TTuple ys -> ys
-                                                  | TCon ("unit", []) -> []
-                                                  | one -> [ one ]
-                                              let omit =
-                                                  ps |> List.rev
-                                                  |> List.takeWhile (fun p2 ->
-                                                      match prune p2 with
-                                                      | TCon ("Option", _) -> true
-                                                      | _ -> false)
-                                                  |> List.length
-                                              let have = List.length sup
-                                              let need = List.length ps
-                                              if have < need && need - have <= omit
-                                              then TFun (TTuple (sup @ List.skip have ps), dRes)
-                                              else demanded
-                                          | _ -> demanded)
+                                         // ONE OPTIONAL PARAMETER IS NOT A TUPLE.
+                                         // The padding matched `TTuple ps` only, so
+                                         // `static member Teapot(?color : int)`
+                                         // called as `P.Teapot()` was never padded:
+                                         // the trial compared `Option<int> -> int`
+                                         // against `unit -> 'r`, failed, and the
+                                         // candidate was dropped. With the other
+                                         // overload dropped too the set was EMPTY
+                                         // and the fallback took the first
+                                         // declaration — `Teapot(color : string)`,
+                                         // which requires an argument, so a
+                                         // zero-argument call was rejected "string
+                                         // vs unit". Two or more parameters make a
+                                         // tuple and always worked, which is why
+                                         // this only ever showed on a member with
+                                         // exactly one.
+                                         let ps = match prune pt with TTuple xs -> xs | one -> [ one ]
+                                         let sup =
+                                             match prune dArg with
+                                             | TTuple ys -> ys
+                                             | TCon ("unit", []) -> []
+                                             | one -> [ one ]
+                                         let omit =
+                                             ps |> List.rev
+                                             |> List.takeWhile (fun p2 ->
+                                                 match prune p2 with
+                                                 | TCon ("Option", _) -> true
+                                                 | _ -> false)
+                                             |> List.length
+                                         let have = List.length sup
+                                         let need = List.length ps
+                                         // A SUPPLIED OPTIONAL IS WRAPPED, TOO. The
+                                         // padding fills what the call left OFF; a
+                                         // value written AT an optional position has
+                                         // to become `Some v` for the trial to fit,
+                                         // and without that `P.Teapot(7)` matched
+                                         // neither `Teapot(color : string)` nor
+                                         // `Teapot(?color : int)` — the set came out
+                                         // empty and the fallback took the first
+                                         // declaration. `optJoinDemand` has always
+                                         // done this for the JOIN; selection never
+                                         // did, and only a member whose optionals
+                                         // can also be reached positionally shows it.
+                                         let firstOpt = need - omit
+                                         let wrapAt (i : int) (x : Type) =
+                                             if i < firstOpt then x
+                                             else
+                                                 match List.tryItem i ps with
+                                                 | Some p2 ->
+                                                     (match prune p2 with
+                                                      // `unifyTrial` answers Some ERROR, so
+                                                      // IsSome is "does NOT fit" — the same
+                                                      // polarity the wrap tests beside it use
+                                                      | TCon ("Option", [ inner ]) when
+                                                            (Types.unifyTrial false p2 x).IsSome
+                                                            && (Types.unifyTrial false inner x).IsNone -> p2
+                                                      | _ -> x)
+                                                 | None -> x
+                                         if have <= need && need - have <= omit then
+                                             let filled = (sup |> List.mapi wrapAt) @ List.skip have ps
+                                             // a one-element parameter list is the
+                                             // bare type, not a one-tuple
+                                             TFun ((match filled with [ one ] -> one | many -> TTuple many), dRes)
+                                         else demanded
                                      | _ -> demanded
                              match Types.unifyTrialScore true ft demanded with
                              | None -> None
@@ -4736,6 +4811,20 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      let mutable demandArg : (int * Type) option = None
                      (match memberDemandTok head, args |> List.filter (fun a -> isExprish a.NodeKind) with
                       | Some mt, ([ only ] as argNodes) ->
+                          // A NAMED ARGUMENT MUST NOT REPORT AS A COMPARISON.
+                          // `t = 8` reads as one until the reorder runs, and
+                          // the masking below already keeps its bogus `bool`
+                          // out of the demand — but the TYPING that produced it
+                          // has already spoken. With a same-named value in
+                          // scope it speaks loudly: `let color = "red"` beside
+                          // `P.Teapot(color = 3)` reported "string vs int" at
+                          // the 3, naming a comparison the writer never wrote.
+                          // The diagnostics from this speculative pass are
+                          // rolled back; the reorder types the same nodes a
+                          // moment later, and anything genuinely wrong is
+                          // reported there (or by the ordinary argument loop,
+                          // which runs when no reorder does).
+                          let diagMark = vecLen diags
                           let argTys = argNodes |> List.map (fun a -> exprType (GNode a))
                           let argTy0 = match argTys with [ one ] -> one | many -> TTuple many
                           // A NAMED ARGUMENT HAS NO TYPE YET. `t = 8` reads as
@@ -4766,6 +4855,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                               && (match nodesOf a |> List.filter (fun m -> isExprish m.NodeKind), tokensOf a with
                                   | [ l; _ ], [ op ] -> op.Text = "=" && l.NodeKind = IdentExpr
                                   | _ -> false)
+                          if List.exists looksNamed elemNodes then vecTruncate diags diagMark
                           let argTy =
                               match prune argTy0, elemNodes with
                               | TTuple ys, ns when List.length ys = List.length ns
@@ -4913,8 +5003,27 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                     // demand — and a call that names nothing
                                     // keeps whatever the lookup found.
                                     let writtenElems =
+                                        // A PAREN CARRYING AN ASCRIPTION IS A LEAF.
+                                        // `(e : T)` is a ParenExpr whose type sits
+                                        // beside the expression as a non-exprish
+                                        // child, so descending into it threw the
+                                        // annotation away — and a record literal
+                                        // resolves by field-name SET, so
+                                        // `({Radius=1.0} : Shape)` typed as `Other`,
+                                        // the OTHER record declaring a Radius.
+                                        // Neither overload then fitted, both
+                                        // `covers` failed, and the fallback took the
+                                        // first declaration.
+                                        let ascribed (a : GreenNode) =
+                                            a.NodeKind = ParenExpr
+                                            && nodesOf a |> List.exists (fun x ->
+                                                match x.NodeKind with
+                                                | NamedType | VarType | AnonType | TupleType
+                                                | StructTupleType | FunType | AppType | AssocType
+                                                | PostfixType | ParenType -> true
+                                                | _ -> false)
                                         let rec elems (a : GreenNode) =
-                                            if a.NodeKind = ParenExpr || a.NodeKind = TupleExpr then
+                                            if (a.NodeKind = ParenExpr && not (ascribed a)) || a.NodeKind = TupleExpr then
                                                 nodesOf a |> List.filter (fun x -> isExprish x.NodeKind)
                                                 |> List.collect elems
                                             else [ a ]
@@ -4963,6 +5072,20 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                     // the set here — this picks the signature
                                     // whose LABELS to read, it does not
                                     // replace overload selection.
+                                    /// each written label WITH its value node — the
+                                    /// type check below needs the value, and `labels`
+                                    /// keeps only the names
+                                    let labelValues =
+                                        writtenElems
+                                        |> List.choose (fun a ->
+                                            if a.NodeKind <> BinaryExpr then None
+                                            else
+                                                match nodesOf a |> List.filter (fun m -> isExprish m.NodeKind), tokensOf a with
+                                                | [ l; r ], [ op ] when op.Text = "=" && l.NodeKind = IdentExpr ->
+                                                    (match tokensOf l |> List.filter (fun t -> t.Kind = Ident) with
+                                                     | [ nt ] -> Some (nt.Text, r)
+                                                     | _ -> None)
+                                                | _ -> None)
                                     let isLabelledElem (a : GreenNode) =
                                         a.NodeKind = BinaryExpr
                                         && (match nodesOf a |> List.filter (fun m -> isExprish m.NodeKind), tokensOf a with
@@ -5018,7 +5141,24 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                             let mutable ok = true
                                             for i in 0 .. n - 1 do
                                                 let filled =
-                                                    if Set.contains i labelled then true
+                                                    if Set.contains i labelled then
+                                                        // A LABELLED SLOT HAS A TYPE TOO. Only the
+                                                        // POSITIONAL elements were checked, so two
+                                                        // overloads that both declare the label were
+                                                        // indistinguishable however badly the written
+                                                        // value fitted: `P.Teapot(color = 3)` against
+                                                        // `Teapot(color : string)` beside
+                                                        // `Teapot(?color : int)` covered the STRING
+                                                        // one, and the reorder then unified 3 with
+                                                        // string.
+                                                        (match labelValues
+                                                               |> List.tryPick (fun (l, v) ->
+                                                                   if List.tryItem i fi.ParamNames = Some l then Some v else None),
+                                                               List.tryItem i ptys with
+                                                         | Some v, Some pty ->
+                                                             if not (compatible pty (exprType (GNode v))) then ok <- false
+                                                         | _ -> ())
+                                                        true
                                                     else
                                                         match rest with
                                                         | a :: tl ->
@@ -5125,7 +5265,24 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                 for fv in freeVars fi.FieldType do
                                     if (dictTryFind subst (prunedId fv)).IsNone then
                                         dictSet subst (prunedId fv) (st.Fresh ())
-                                unify funTy (substVars subst fi.FieldType) |> ignore
+                                let pinned = substVars subst fi.FieldType
+                                // TAKE THE SIGNATURE, do not merely try it on.
+                                // `funTy` here is whatever the demand settled —
+                                // and with a label written the demand is built
+                                // from an argument that still READS AS A
+                                // COMPARISON, so it can name a different
+                                // overload entirely. When the two do not unify
+                                // the demand's is the wrong one: the labels
+                                // being read are THIS signature's, and
+                                // reordering against the other one typed the
+                                // written value against a parameter it was
+                                // never going to fill (`P.Teapot(color = 3)`
+                                // against `Teapot(color : string)`, rejected
+                                // "string vs int"). Left unifying, the failure
+                                // was silent and funTy simply stayed wrong.
+                                match unify funTy pinned with
+                                | Some _ -> funTy <- pinned
+                                | None -> ()
                             | None -> ())
                      let mutable handled = false
                      (if anyNamed then
@@ -5135,8 +5292,17 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                 (typeString (prune funTy)))
                         match prune funTy with
                         | TFun (pt, rt) ->
-                            (match prune pt with
-                             | TTuple ps when List.length ps = List.length names ->
+                            // ONE PARAMETER IS THE BARE TYPE, not a one-tuple.
+                            // The reorder matched `TTuple ps` only, so a single
+                            // named argument to a single-parameter member never
+                            // reordered and never wrapped: `P.Teapot(color = 3)`
+                            // against `Teapot(?color : int)` was left reading as
+                            // an equality comparison.
+                            (match (match prune pt with
+                                    | TTuple ps -> Some ps
+                                    | one when List.length names = 1 -> Some [ one ]
+                                    | _ -> None) with
+                             | Some ps when List.length ps = List.length names ->
                                  // each written element takes the slot its name
                                  // gives it; the rest fill the slots left over,
                                  // in order, as F# reads them
@@ -5223,7 +5389,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                              vecAdd spec "n"
                                          else ok <- false)
                                  if ok then
-                                     unifyArg off pt (TTuple (vecToList built))
+                                     unifyArg off pt
+                                         (match vecToList built with
+                                          | [ one ] -> one
+                                          | many -> TTuple many)
                                      // KEYED AT THE ARGUMENTS, not at `off`.
                                      // `off` is the head's FIRST TOKEN, and in
                                      // `C().H(x, t = 8)` the inner `C()` is an
@@ -7143,6 +7312,31 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  | Some info ->
                      let subst = dictNew<int, Type> ()
                      for pv in info.Params do dictSet subst pv.Id (st.Fresh ())
+                     // SEED THE INSTANTIATION FROM THE EXPECTATION. The field
+                     // types are what a nested literal is told to expect, and
+                     // through a generic record they are the PARAMETERS — so
+                     // with every parameter a fresh variable, `{ Value = {
+                     // Radius = 1.0 } } : Cell<Shape>` told the inner literal
+                     // nothing, and a record literal resolves by field-name
+                     // SET: it typed as `Other`, the other record declaring a
+                     // Radius, and the call was rejected "float32 vs float".
+                     // The literal is unified with the expectation moments
+                     // later in any case; seeding only makes it available to
+                     // the fields, and a wrong expectation still reports
+                     // exactly where it did before.
+                     (match expected with
+                      | Some et ->
+                          (match prune et with
+                           | TCon (en, eargs) when en = info.TypeName
+                                                   && List.length eargs = List.length info.Params ->
+                               List.iteri
+                                   (fun i (pv : Var) ->
+                                       match List.tryItem i eargs with
+                                       | Some a -> dictSet subst pv.Id a
+                                       | None -> ())
+                                   info.Params
+                           | _ -> ())
+                      | None -> ())
                      let recTy = TCon (info.TypeName, info.Params |> List.map (fun pv -> substVars subst (TVar pv)))
                      // remember which instantiation this literal builds, so
                      // the stamped record (and its layout) is the one used
