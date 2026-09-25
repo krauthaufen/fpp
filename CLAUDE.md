@@ -1840,6 +1840,28 @@ that only a DEFINITE clash rejects and a variable anywhere still fits.
 single-file shapes against the fsi oracle; the extension collision is
 multi-file and lives in `tooling/crossfile-gate.sh`.
 
+## A type we have MEMBERS for is a type we know
+
+The missing-member check consulted four registers — `knownTypes`,
+`recordsReg`, `structTypes`, `unionCasesReg` — and all four are filled while
+walking THIS FILE's declarations. So every PRELUDE type fell straight through:
+`m.Nonsense` on a Map, a list, a string or a HashSet compiled clean under
+`--strict` and then TRAPPED, while the identical misspelling on a user record
+is reported. `Map.Count` is how it surfaced (fpp.base snags) — F# has the
+member, this prelude did not, and the access died at run time saying nothing.
+
+The member table is the evidence: if it knows what a type declares, it can say
+what it does not. Safe under the empty-prelude dogfooding gate for the same
+reason the `Num` test beside it is — with no prelude there are no entries, so
+nothing is knowable and nothing is reported.
+
+IT FOUND TWO MORE THE MOMENT IT WAS SWITCHED ON, which is the point of turning
+a silent trap into a diagnostic: the adaptive port calls
+`GC.WaitForFullGCComplete` and `GC.GetTotalMemory`, and neither existed here.
+Both are implemented now (`GetTotalMemory` returns int64, as .NET does — the
+callers subtract two readings). `Map.Count` and `Map.IsEmpty` went in beside
+them.
+
 ## An assignment in a CE body is a statement, probe or no probe
 
 With no `yield` anywhere, a bare expression in a computation-expression body

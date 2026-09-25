@@ -10465,6 +10465,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     // and floats have no member Zero. Only concrete named receivers say
     // so: a variable may still resolve at a stamp, and the empty-prelude
     // dogfooding gate types everything through variables.
+    /// every type the member table knows anything about, built once — the
+    /// parked list is short, but `fields` is not
+    let typeHasMembers = dictNew<string, bool> ()
+    for _, (fi : FieldInfo) in dictPairs fields do
+        if fi.TypeName <> "" then dictSet typeHasMembers fi.TypeName true
     for offset, recvTy, result, name in parked do
         if not (tryResolveDot true offset recvTy result name) then
             match prune recvTy with
@@ -10489,6 +10494,20 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                       || (dictTryFind recordsReg tn).IsSome
                       || (dictTryFind structTypes tn).IsSome
                       || (dictTryFind unionCasesReg tn).IsSome
+                      // A TYPE WE HAVE MEMBERS FOR IS A TYPE WE KNOW. The four
+                      // registers above are filled while walking THIS file's
+                      // declarations, so every PRELUDE type fell straight
+                      // through: `m.Nonsense` on a Map, a list, a string or a
+                      // HashSet compiled clean and trapped, where the same
+                      // misspelling on a user record is reported. The member
+                      // table is the evidence — if it knows what this type
+                      // declares, it can say what it does not.
+                      //
+                      // Safe under the empty-prelude dogfooding gate for the
+                      // same reason the `Num` test beside it is: with no
+                      // prelude there are no entries, so nothing is knowable
+                      // and nothing is reported.
+                      || (dictTryFind typeHasMembers tn).IsSome
                       || List.contains tn
                           [ "int"; "float"; "float32"; "float16"; "int64"
                             "uint32"; "uint64"; "int16"; "uint16"; "byte"

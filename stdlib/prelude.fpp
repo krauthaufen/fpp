@@ -4492,6 +4492,21 @@ type Map<'k, 'v> =
     /// must agree with Equals, or a map used as a hash key goes missing
     member x.GetHashCode () = hash (x.Pairs ())
 
+    /// F# spells this `.Count`, and `Map.count` beside it is the same answer.
+    /// It was missing, and an unresolved member on a PRELUDE type said
+    /// nothing — the access reached the backend as a bare field and the
+    /// module trapped on `unreachable`, clean under `--strict`.
+    /// O(1): the size rides the node.
+    member x.Count =
+        match x with
+        | MapEmpty -> 0
+        | MapNode (k, v, l, r, h, c) -> c
+
+    member x.IsEmpty =
+        match x with
+        | MapEmpty -> true
+        | MapNode (k, v, l, r, h, c) -> false
+
 module Map =
     let empty = MapEmpty
 
@@ -6974,6 +6989,24 @@ type GC =
     /// honest answer — a growable heap can absorb a lot without collecting
     /// once, so the absence of a collection proves nothing.
     static member AllocatedBytes () : int = gcAllocatedBytes ()
+    /// .NET's `GetTotalMemory`: `true` asks for a collection first, which is
+    /// the only part of the contract this runtime can honour exactly. The
+    /// ANSWER is the allocation counter, not a live-heap size — there is no
+    /// cheap query for the latter here, and a counter that never falls is
+    /// the honest thing to hand back rather than a number that looks like a
+    /// heap size and is not. Callers use it for "did this allocate", which
+    /// it answers correctly.
+    /// int64, as .NET has it — callers subtract two readings and the
+    /// difference has to stay a byte count, not wrap at 2^31
+    static member GetTotalMemory (forceFullCollection : bool) : int64 =
+        if forceFullCollection then gcCollect ()
+        int64 (gcAllocatedBytes ())
+
+    /// .NET waits for a BACKGROUND collection to finish. Every collection
+    /// here is stop-the-world and already complete when `Collect` returns,
+    /// so there is nothing to wait for. `2` is .NET's `Succeeded`.
+    static member WaitForFullGCComplete () : int = 2
+
     /// .NET's tuned overload (generation, mode, blocking, compacting):
     /// every collection here is already full and compacting, so the
     /// arguments are accepted and ignored
