@@ -2567,9 +2567,27 @@ let deadCodeEliminate (decls : Decl list) : Decl list =
         | EVar (_, _) -> ()
         | ELam (_, b) -> walk b
         | EApp (f, args) ->
+            // THE EDGE FOLLOWS THE NAME, SO THE NAME MUST HOLD THE CODE. A
+            // binding whose body is not a lambda is an ALIAS — `let g = f`
+            // reads as pure here (reading a name is pure, whatever it holds),
+            // so `g ()` had no callee with effects, the statement was not a
+            // root, and DCE deleted f, g and the call. The program printed
+            // nothing where it should have printed, `--strict` clean.
+            //
+            // Calling through such a name is a call to whatever it holds,
+            // which is the "computed callee" case one indirection along — so
+            // it takes the same conservative answer. This can only KEEP code.
+            let known (v : VarId) =
+                match dictTryFind bodies (v.Path, v.Offset) with
+                | Some (ELam _) -> true
+                | Some _ -> false
+                // no binding here at all (a parameter, a builtin): the
+                // propagation below already treats that as opaque
+                | None -> true
             (match f with
-             | EVar (v, _) -> vecAdd callAcc (v.Path, v.Offset)
-             | EVarI (v, _, _) -> vecAdd callAcc (v.Path, v.Offset)
+             | EVar (v, _) | EVarI (v, _, _) ->
+                 if known v then vecAdd callAcc (v.Path, v.Offset)
+                 else sawEffect <- true
              // calling something computed — a parameter holding a function,
              // a field, a closure out of a list — has an unknown target
              | _ -> sawEffect <- true; walk f)

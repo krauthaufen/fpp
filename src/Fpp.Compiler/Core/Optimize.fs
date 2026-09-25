@@ -525,9 +525,35 @@ let inlineCalls (decls : Decl list) : Decl list =
         match d with
         | DExport (v, "$inline") -> dictSet inlineMarked (v.Path, v.Offset) true
         | _ -> ()
+    // A REASSIGNED BINDING IS NOT ITS INITIAL VALUE. `let mutable action :
+    // unit -> unit = fun () -> printfn "old"` is an ordinary lambda-valued
+    // DLet, so it looked like every other inline candidate — and copying the
+    // body to each call site makes the later `action <- fun () -> printfn
+    // "new"` write a global nothing reads. It printed "old" after the
+    // assignment, with no diagnostic anywhere: the program ran the code it was
+    // written to replace.
+    //
+    // The BACKEND already knew (`assigned` gates the DLet-as-function
+    // registration in WasmLin); this pass runs before it and had no such set.
+    // `let inline` does NOT override it — the marker relaxes the size and
+    // budget tests, never a soundness one, and a mutable function binding is
+    // not a thing the writer can ask to have copied.
+    let assignedAnywhere = dictNew<string * int, bool> ()
     for d in decls do
         match d with
-        | DLet (false, v, vsch, ELam (ps, body)) ->
+        | DLet (_, _, _, e) ->
+            mapExpr
+                (fun x ->
+                    (match x with
+                     | EAssign (av, _) -> dictSet assignedAnywhere (av.Path, av.Offset) true
+                     | _ -> ())
+                    x)
+                e |> ignore
+        | _ -> ()
+    for d in decls do
+        match d with
+        | DLet (false, v, vsch, ELam (ps, body)) when
+                (dictTryFind assignedAnywhere (v.Path, v.Offset)).IsNone ->
             // ONLY a fully CONCRETE signature. A call is where the uniform-ABI
             // coercion happens: a generic parameter takes a boxed word, and a
             // raw scalar argument is boxed on the way in. The inliner replaces

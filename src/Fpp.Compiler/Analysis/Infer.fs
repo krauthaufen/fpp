@@ -4973,15 +4973,37 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                         match prune fi.FieldType with
                                         | TFun (d, _) -> (match prune d with TTuple xs -> xs | one -> [ one ])
                                         | _ -> []
+                                    // A FUNCTION ARGUMENT IS A DISCRIMINATOR TOO.
+                                    // `TFun` fell through the `| _ -> true`
+                                    // catch-all, so two overloads taking
+                                    // `string -> bool` and `string -> unit` were
+                                    // indistinguishable here and the lookup's own
+                                    // first answer won. With a label written —
+                                    // the only shape that reaches this pick —
+                                    // `D.Before((fun _ -> ()), preventDefault=true)`
+                                    // therefore chose the BOOL overload and was
+                                    // rejected "bool vs unit", while the same call
+                                    // without the label picked correctly.
+                                    //
+                                    // Compared structurally, keeping the rule the
+                                    // comment above states: only a DEFINITE clash
+                                    // rejects, and a variable anywhere still fits.
+                                    // The Option unwrap stays at the TOP level —
+                                    // an optional PARAMETER is written as its
+                                    // value, but an `Option` nested inside a
+                                    // function type is an ordinary type.
+                                    let rec cmp (pty : Type) (aty : Type) =
+                                        match prune pty, prune aty with
+                                        | TVar _, _ | _, TVar _ -> true
+                                        | TFun (pa, pr), TFun (aa, ar) -> cmp pa aa && cmp pr ar
+                                        | TCon (pn, _), TCon (an, _) -> pn = an || isSupertypeOf pn an
+                                        | _ -> true
                                     let compatible (pty : Type) (aty : Type) =
                                         let unwrap (t : Type) =
                                             match prune t with
                                             | TCon ("Option", [ inner ]) -> prune inner
                                             | other -> other
-                                        match unwrap pty, prune aty with
-                                        | TVar _, _ | _, TVar _ -> true
-                                        | TCon (pn, _), TCon (an, _) -> pn = an || isSupertypeOf pn an
-                                        | _ -> true
+                                        cmp (unwrap pty) aty
                                     let covers (fi : FieldInfo) =
                                         let n = List.length fi.ParamNames
                                         let required = n - fi.Optionals
@@ -5163,8 +5185,27 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                              && (dictTryFind passThrough i) <> Some true
                                              && (match prune pty with
                                                  | TCon ("Option", [ inner ]) ->
-                                                     (Types.unifyTrial false pty vt).IsSome
-                                                     && (Types.unifyTrial false inner vt).IsNone
+                                                     ((Types.unifyTrial false pty vt).IsSome
+                                                      && (Types.unifyTrial false inner vt).IsNone)
+                                                     // AN OPEN VALUE TYPE DECIDES NOTHING. The
+                                                     // test above asks "does it fit the option
+                                                     // but not the inner", and against a type
+                                                     // that is still a VARIABLE both trials
+                                                     // succeed — so it answered "do not wrap"
+                                                     // and the variable then unified with the
+                                                     // OPTION. `let make blocked = D.Before(cb,
+                                                     // preventDefault=blocked)` inferred
+                                                     // `blocked : Option<bool>` and rejected
+                                                     // `make true`, where F# infers bool.
+                                                     //
+                                                     // A NAMED argument names the inner type;
+                                                     // `?name=` is the spelling that passes an
+                                                     // option through, and it is `passThrough`
+                                                     // above. So when the value's type is open
+                                                     // and the slot was written by name, wrap —
+                                                     // which is also what `exprExpect` already
+                                                     // told the argument it would be.
+                                                     || (isNamed && not (List.isEmpty (freeVars vt)))
                                                  | _ -> false)
                                          (if wrap then
                                             (match prune pty with
@@ -9726,7 +9767,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             |> List.distinctBy (fun t -> t.Text)
             |> List.length
         | None -> 0
-    let rec aritySweep (g : Green) : unit =
+    // the MODULE a declaration sits in, threaded through the sweep. An
+    // extension is resolved against its own module's declaration of the name
+    // (see the collision note below), and the module is the only thing that
+    // says which one that is — the parser collapses a dotted type-declaration
+    // name to its last segment, so `type Second.Event with` arrives spelled
+    // exactly like the bare form.
+    let rec aritySweepIn (modName : string) (g : Green) : unit =
         match g with
         | GToken _ -> ()
         | GNode n ->
@@ -9749,8 +9796,28 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     // the base name already carries the ARITY decoration
                     // (Pair`1) — the collision ordinal composes on top
                     let baseName = arityName t.Text (tyParamCount n)
+                    // AN EXTENSION EXTENDS ITS OWN MODULE'S TYPE. The
+                    // exemption below is right — `type X with` adds members to
+                    // the one type and must not mint a second identity — but
+                    // taking the BARE name for it is not: once two modules
+                    // declare `Event` at the same arity, the bare name belongs
+                    // to whichever was seen FIRST, and the extension's members
+                    // landed on that stranger. `Second.Event(12).Extended`
+                    // then resolved to nothing, reached the backend as a bare
+                    // field, and the module traps on an unconditional
+                    // `unreachable` — a build that is clean under `--strict`
+                    // and dies at run time. Removing `First.Event` made it
+                    // work, which is what named the collision.
+                    let extOwnerKey = "$extowner:" + modName + ":" + t.Text + ":" + string (tyParamCount n)
                     let decorated =
-                        if isExtension then baseName
+                        if isExtension then
+                            match dictTryFind aliases extOwnerKey with
+                            | Some (_, TCon (own, _)) -> own
+                            // no declaration of this name in this module: the
+                            // extension targets whatever the bare name means,
+                            // which is the behaviour every non-colliding
+                            // program already had
+                            | _ -> baseName
                         else
                             match dictTryFind aliases dupKey with
                             | None ->
@@ -9777,6 +9844,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     // where each type name is declared, for the orphan rule —
                     // recorded in the sweep so the table is complete for a
                     // file before any of its instances register
+                    // record what this module's own `Event` is called, for an
+                    // extension in the same module to find
+                    (if not isExtension then
+                        dictSet aliases extOwnerKey ([], TCon (decorated, [])))
                     Classes.addTypePath classes decorated path
                     // per-DECLARATION arity, so a BARE use — `Inner.GetCount`
                     // has no written arguments — can still find the variant
@@ -9789,7 +9860,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                             |> List.choose (fun x -> match prune x with TVar v -> Some v | _ -> None)
                         dictSet aliases seat (vs, TCon (decorated, []))
                 | None -> ()
-            elif n.NodeKind = ModuleDef then n.Children |> List.iter aritySweep
+            elif n.NodeKind = ModuleDef then
+                let inner =
+                    match tokensOf n |> List.tryFind (fun t -> t.Kind = Ident) with
+                    | Some t -> if modName = "" then t.Text else modName + "." + t.Text
+                    | None -> modName
+                n.Children |> List.iter (aritySweepIn inner)
+    let aritySweep = aritySweepIn ""
     root.Children |> List.iter aritySweep
 
     root.Children |> List.iter preScanAliases

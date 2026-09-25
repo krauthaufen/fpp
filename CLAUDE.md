@@ -1785,6 +1785,61 @@ answer for any type — rejecting a symbolic `=` inside `eval$int` turned a
 working program into a build failure. Arithmetic has no such fallback: it
 lands on the int default and is simply wrong.
 
+## A function reaches a call through a NAME, and the name may not hold code
+
+Four bugs in one family, all found by the fpp.dom library work, none of which
+said anything under `--strict`.
+
+* **`let g = f` then `g ()` ran NOTHING.** Dead-code elimination decides
+  whether a top-level statement has effects to deliver by following the callee
+  NAME into `calleesOf`. Reading a name is pure whatever it holds, so a binding
+  whose body is not a lambda contributed no effects — `g` looked pure, the
+  statement was not a root, and f, g and the call were all deleted. The
+  `EApp (EVar v, _)` edge now asks whether `v`'s body IS a lambda; anything
+  else is the "computed callee" case one indirection along and takes the same
+  conservative answer. It can only keep code.
+* **a reassigned binding was inlined at its INITIAL value.** `let mutable
+  action : unit -> unit = fun () -> printfn "old"` is an ordinary lambda-valued
+  DLet, so the inliner copied the body to every call site and the later
+  `action <- ...` wrote a global nothing read. It printed "old" after the
+  assignment — the program ran the code it was written to replace. The BACKEND
+  already had an `assigned` set (it gates the DLet-as-function registration);
+  `inlineCalls` runs before it and had none. `let inline` does NOT override
+  this: the marker relaxes the size and budget tests, never a soundness one.
+* **an extension landed on another module's type of the same name.** A second
+  declaration of a name at the same arity gets a decorated identity (`Event@2`)
+  — and `type X with` is exempted from the decoration, correctly, because an
+  extension must not mint a second identity. Taking the BARE name for it is
+  what was wrong: once `First.Event` and `Second.Event` both exist, the bare
+  name belongs to whichever was seen FIRST, so Second's extension members were
+  added to First's type. `Second.Event(12).Extended` resolved to nothing,
+  reached the backend as a bare field and trapped on `unreachable`. An
+  extension now resolves against its own MODULE's declaration of the name —
+  the module is the only thing that can say which one, because the parser
+  collapses a dotted type-declaration name (`type Second.Event with`) to its
+  last segment before any of this runs, which is why qualifying did not help.
+* **a named argument to an optional parameter inferred the OPTION.** The wrap
+  test asks "does the value fit the option but not the inner type", and against
+  a type that is still a VARIABLE both trials succeed — so it answered "do not
+  wrap" and the variable then unified with `Option<bool>`. `let make blocked =
+  D.Before(cb, preventDefault=blocked)` rejected `make true`. A named argument
+  names the INNER type (`?name=` is the pass-through spelling), so an open
+  value type at a named slot wraps.
+
+And the overload half of the last one: **a FUNCTION argument was not a
+discriminator.** The pick that decides whose LABELS to read compared parameter
+types with a `| _ -> true` catch-all that `TFun` fell straight through, so
+`string -> bool` and `string -> unit` were indistinguishable and the lookup's
+own first answer won. `D.Before((fun _ -> ()), preventDefault=true)` chose the
+bool overload and was rejected "bool vs unit" — while the same call WITHOUT
+the label picked correctly, which is what made it read as an optional-argument
+bug rather than an overload one. Compared structurally now, keeping the rule
+that only a DEFINITE clash rejects and a variable anywhere still fits.
+
+`suites/fnvaluebinding.fpp` and `suites/namedoptionalarg.fpp` pin the four
+single-file shapes against the fsi oracle; the extension collision is
+multi-file and lives in `tooling/crossfile-gate.sh`.
+
 ## One call site, ONE instantiation
 
 `InstSites` is consumed as `for off, i in inf.InstSites do dictSet ik off i`,

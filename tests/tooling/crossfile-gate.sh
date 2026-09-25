@@ -97,7 +97,34 @@ let tok : Tok = Tok.Top
 let t5 = printfn "tok %d %d" tok.N (Tok.OfInt 4).N
 FPP
 
-"$fpp" build --strict -o "$out/x.wasm" "$out/lib.fpp" "$out/use.fpp"
+# TWO MODULES DECLARING THE SAME TYPE NAME, and an EXTENSION on the second.
+# A second declaration at the same arity gets a decorated identity (Event@2),
+# and the extension was exempted from that decoration — so `type Event with`
+# in Second added its members to FIRST's Event. The use then resolved to
+# nothing, reached the backend as a bare field, and the module died on an
+# unconditional `unreachable`: clean under --strict, dead at run time.
+cat > "$out/first.fpp" <<'FPP'
+module XFirst
+type Ev(value : int) =
+    member x.Value = value
+FPP
+cat > "$out/second.fpp" <<'FPP'
+module XSecond
+type Ev(value : int) =
+    member x.Value = value
+type Ev with
+    member x.Extended = x.Value + 1
+FPP
+cat > "$out/collide.fpp" <<'FPP'
+module XCollide
+open XSecond
+let ev = XSecond.Ev(12)
+let c1 = printfn "own %d" ev.Value
+let c2 = printfn "ext %d" ev.Extended
+FPP
+
+"$fpp" build --strict -o "$out/x.wasm" "$out/lib.fpp" "$out/use.fpp" \
+    "$out/first.fpp" "$out/second.fpp" "$out/collide.fpp"
 "$wt" run -W gc=y,exceptions=y "$out/x.wasm" > "$out/got.txt" 2>&1
 
 cat > "$out/want.txt" <<'EXP'
@@ -106,9 +133,11 @@ class=x
 pair 5
 ce Diffuse Linear
 tok 7 4
+own 12
+ext 13
 EXP
 if diff -u "$out/want.txt" "$out/got.txt"; then
-    echo "CROSSFILE OK (alias ctor, autoopen type, active pattern, custom op, static)"
+    echo "CROSSFILE OK (alias ctor, autoopen type, active pattern, custom op, static, same-name extension)"
 else
     echo "CROSSFILE MISMATCH"; exit 1
 fi
