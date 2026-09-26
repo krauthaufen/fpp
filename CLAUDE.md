@@ -1910,6 +1910,31 @@ Three details, each of which cost a round:
 reordered, mixed with positional, primary, secondary, two constructors, and
 generic with written type arguments.
 
+### The OTHER reading: `T(Prop = v)` assigns through the SETTER
+
+A settable property is not a field, and the initializer syntax exists FOR
+properties — so writing a raw field of the property's name found no such field
+and the module trapped on `unreachable`, clean under `--strict`. `member val`
+and an explicit `with get, set` were both affected. A `val mutable` FIELD is
+the one case the old shape was right for, and it still takes it.
+
+THE POSITIONAL PREFIX IS THE CONSTRUCTOR CALL. F# reads `R(5, Extra = 9)` as
+"construct with 5, then set Extra". Only the all-labels form was recognised, so
+the mixed one went to the constructor path and its label typed as an equality
+comparison; and lowering passed `unit` to the constructor regardless, which for
+one taking arguments cannot build at all.
+
+WHICH READING APPLIES IS DECIDED BY THE LABELS AND THE COUNT, and getting that
+wrong breaks the other feature: requiring EVERY element to be labelled before
+consulting the constructor's parameters made `M(1, b = 3)` — a mixed
+named-ARGUMENT call — look like an initializer, and `b` was reported as a
+missing field. The test is: the labels name parameters of a candidate that
+takes the written element COUNT. That is what separates `M(1, b = 3)`, which
+fills both of M's parameters, from `R(5, Extra = 9)`, where `Extra` is no
+parameter of R at all.
+
+`suites/objectinitializer.fpp` pins ten shapes, the mixed ones included.
+
 ## A type we have MEMBERS for is a type we know
 
 The missing-member check consulted four registers — `knownTypes`,

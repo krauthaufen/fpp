@@ -4660,10 +4660,19 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              // apply, as it does in F#: a parameter is what
                              // the constructor DECLARES, a settable property
                              // merely what the object happens to expose.
+                             // ONLY THE LABELS ARE ASKED ABOUT. Requiring every
+                             // element to be one made `M(1, b = 3)` — a MIXED
+                             // named-argument call — look like an initializer,
+                             // and `b` was reported as a missing field. And the
+                             // candidate has to take the written COUNT: that is
+                             // what separates `M(1, b = 3)`, which fills both of
+                             // M's parameters, from `R(5, Extra = 9)`, where
+                             // `Extra` is no parameter of R at all.
                              let namesAreCtorParams =
                                  match headTok with
-                                 | Some ht when pairs |> List.forall (fun p -> p.IsSome) ->
-                                     let written = pairs |> List.map (fun p -> (fst p.Value).Text)
+                                 | Some ht ->
+                                     let written =
+                                         pairs |> List.choose (fun p -> p) |> List.map (fun (t, _) -> t.Text)
                                      let tn =
                                          match dictTryFind useDefs ht.Offset with
                                          | Some d -> (match dictTryFind aliases d.Name with
@@ -4676,20 +4685,60 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                          match dictTryFind ctors v with Some cs -> cs | None -> [])
                                      |> List.exists (fun (off, _) ->
                                          match dictTryFind ctorParamNames off with
-                                         | Some ns -> written |> List.forall (fun w -> List.contains w ns)
+                                         | Some ns ->
+                                             not (List.isEmpty written)
+                                             && List.length ns = List.length items
+                                             && written |> List.forall (fun w -> List.contains w ns)
                                          | None -> false)
                                  | _ -> false
-                             if not (List.isEmpty pairs) && pairs |> List.forall (fun p -> p.IsSome)
-                                && not namesAreCtorParams
-                             then Some (pairs |> List.map (fun p -> p.Value))
+                             // CONSTRUCTOR ARGUMENTS MAY COME FIRST. F# reads
+                             // `R(5, Extra = 9)` as "construct with 5, then set
+                             // Extra" — the positional prefix is the call, the
+                             // trailing labels are property assignments. Only
+                             // the all-labels form was recognised, so the mixed
+                             // one went to the constructor path and its label
+                             // typed as an equality comparison ("int vs
+                             // int * bool").
+                             //
+                             // The split is a SUFFIX of labels: everything up to
+                             // the first one is positional. A label that names a
+                             // constructor parameter is not one of these at all
+                             // — `namesAreCtorParams` above has already claimed
+                             // that reading.
+                             let prefix =
+                                 items |> List.filter (fun m -> (asPair m).IsNone)
+                             let suffix = items |> List.filter (fun m -> (asPair m).IsSome)
+                             let labelsLast =
+                                 List.length prefix + List.length suffix = List.length items
+                                 && (items |> List.skip (List.length prefix)
+                                           |> List.forall (fun m -> (asPair m).IsSome))
+                             if not (List.isEmpty suffix) && labelsLast && not namesAreCtorParams
+                             then Some (prefix, suffix |> List.map (fun m -> (asPair m).Value))
                              else None
                          | _ -> None
                      match initPairs with
-                     | Some pairs ->
+                     | Some (prefix, pairs) ->
+                         let headTy = prune (exprType (GNode head))
                          let selfTy =
-                             match prune (exprType (GNode head)) with
+                             match headTy with
                              | TFun (_, res) -> res
                              | other -> other
+                         // the positional prefix IS the constructor call, so it
+                         // has to fit the constructor's argument type — the head
+                         // carries it, and with no prefix that is `unit`, which
+                         // is what the all-labels form has always passed
+                         (match headTy with
+                          | TFun (ctorArg, _) ->
+                              let ptys = prefix |> List.map (fun m -> exprType (GNode m))
+                              let want =
+                                  match ptys with
+                                  | [] -> tUnit
+                                  | [ one ] -> one
+                                  | many -> TTuple many
+                              (match prefix |> List.tryHead |> Option.bind (fun m -> Green.tokens (GNode m) |> List.tryHead) with
+                               | Some t -> unifyArg t.Offset ctorArg want
+                               | None -> ())
+                          | _ -> ())
                          (match prune selfTy with
                           | TCon (tn, _) ->
                               for nameTok, valueNode in pairs do

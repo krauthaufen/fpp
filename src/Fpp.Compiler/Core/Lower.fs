@@ -1499,14 +1499,59 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              | Some nt -> Some (nt.Text, lowerExpr (GNode r))
                              | None -> None)
                         | _ -> None)
+                // THE POSITIONAL PREFIX IS THE CONSTRUCTOR CALL. `R(5, Extra =
+                // 9)` constructs with 5 and then sets Extra; passing unit
+                // regardless built the wrong object (and for a constructor that
+                // takes arguments, one that cannot be built at all).
+                let ctorArgs =
+                    nodesOf n
+                    |> List.filter (fun m -> m.NodeKind = ParenExpr)
+                    |> List.collect (fun pe ->
+                        match nodesOf pe |> List.filter (fun m -> isExprish m.NodeKind) with
+                        | [ t ] when t.NodeKind = TupleExpr ->
+                            nodesOf t |> List.filter (fun m -> isExprish m.NodeKind)
+                        | ms -> ms)
+                    |> List.filter (fun m ->
+                        // not a `name = value` label — those are the assignments
+                        not (m.NodeKind = BinaryExpr
+                             && (match nodesOf m, tokensOf m with
+                                 | [ _; _ ], [ op ] -> op.Text = "="
+                                 | _ -> false)))
+                    |> List.map (fun m -> lowerExpr (GNode m))
                 // a class is built by CALLING its constructor, the way `E()`
                 // is — `ECtor` builds a union case, which this is not
                 let built =
                     match Green.tokens (GNode n) |> List.tryHead |> Option.bind (fun t -> dictTryFind useDefs t.Offset) with
-                    | Some d -> EApp (EVar (varIdOf d, schemeOf d), [ ELit LUnit ])
+                    | Some d ->
+                        EApp (EVar (varIdOf d, schemeOf d),
+                              [ (match ctorArgs with
+                                 | [] -> ELit LUnit
+                                 | [ one ] -> one
+                                 | many -> ETuple many) ])
                     | None -> ECtor (tn, sch, [])
+                // A SETTABLE PROPERTY IS NOT A FIELD. `T(Prop = v)` assigns
+                // through the SETTER, exactly as `t.Prop <- v` does — and that
+                // is the whole point of the form, since the initializer syntax
+                // exists for properties. Writing a raw field of the property's
+                // name instead found no such field and the module trapped on
+                // `unreachable`, clean under `--strict`. `member val` and an
+                // explicit `with get, set` were both affected; a `val mutable`
+                // FIELD is the one case the old shape was right for, and it
+                // still takes it.
+                let assign (f : string) (v : Expr) : Expr =
+                    let sd =
+                        match dictTryFind fieldsTable (tn + ".set_" + f) with
+                        | Some fi when fi.DefKey.IsSome ->
+                            let dp, doff = fi.DefKey.Value
+                            Some ({ Name = "set_" + f; Kind = Resolve.DefMember
+                                    Path = dp; Offset = doff
+                                    Length = strLen f; Access = 0 } : Resolve.Definition)
+                        | _ -> dictTryFind memberIndex (tn + ".set_" + f)
+                    match sd with
+                    | Some sd -> EApp (EVar (varIdOf sd, schemeOf sd), [ EVar (tmp, sch); v ])
+                    | None -> EFieldSet (EVar (tmp, sch), f, tn, v)
                 ELet (false, tmp, sch, built,
-                      ESeq ((pairs |> List.map (fun (f, v) -> EFieldSet (EVar (tmp, sch), f, tn, v)))
+                      ESeq ((pairs |> List.map (fun (f, v) -> assign f v))
                             @ [ EVar (tmp, sch) ]))
             | AppExpr when
                 (match nodesOf n |> List.filter (fun m -> isExprish m.NodeKind) with
