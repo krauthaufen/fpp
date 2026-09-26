@@ -739,6 +739,26 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                           record (List.last spine) d
                           tryRecord env head
                       | None -> tryRecord env head)
+                 | Some spine when
+                        List.length spine >= 2
+                        && (let head = List.head spine
+                            let last = List.last spine
+                            let prefix = spine |> List.take (List.length spine - 1) |> List.map (fun t -> t.Text) |> String.concat "."
+                            let owner = if List.length spine = 2 then lookupType env head.Text else findQualifiedType prefix
+                            (Map.tryFind head.Text env |> Option.forall (fun d -> d.Kind <> DefLet && d.Kind <> DefParam))
+                            && (match owner with
+                                | Some d when d.Kind = DefType -> (dictTryFind typeCases (d.Name + "." + last.Text)).IsSome
+                                | _ -> false)) ->
+                     // A case declared by THIS type wins over the by-name
+                     // member fallback. An unrelated Sg.On must not turn
+                     // SceneAttribute.On into a missing static member.
+                     let last = List.last spine
+                     let ty = spine |> List.item (List.length spine - 2)
+                     let prefix = spine |> List.take (List.length spine - 1) |> List.map (fun t -> t.Text) |> String.concat "."
+                     let owner = if List.length spine = 2 then lookupType env ty.Text else findQualifiedType prefix
+                     let owner = owner.Value
+                     record ty owner
+                     record last (dictTryFind typeCases (owner.Name + "." + last.Text)).Value
                  | Some spine0 when
                         List.length spine0 >= 3
                         && (spine0 |> List.take (List.length spine0 - 2)

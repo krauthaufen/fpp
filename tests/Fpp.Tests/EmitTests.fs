@@ -669,6 +669,47 @@ let qualifiedCasePatternTests =
     // Getting that wrong typed the pattern off the MODULE name, so the
     // payload binder had no type and everything read out of it was unknown.
     testList "qualified union-case patterns" [
+        test "qualified case expressions win over unrelated member names" {
+            let out = runProgram (String.concat "\n" [
+                "module CaseProbe"
+                "type Attribute = | On of int | Off"
+                "type Sg ="
+                "    static member On(value : int) : int = value + 10"
+                "    static member Off : int = 20"
+                "let value a = match a with On n -> n | Off -> -1"
+                "module Consumer"
+                "open CaseProbe"
+                "let a = print (string (value (Attribute.On 3)))"
+                "let b = print (string (value (CaseProbe.Attribute.On 4)))"
+                "let c = print (string (value Attribute.Off))"
+                "let d = print (string (Sg.On 5))"
+                "let e = print (string Sg.Off)"
+                "" ])
+            Expect.equal out "3\n4\n-1\n15\n20\n" "case ownership beats unrelated members; real static members still bind"
+        }
+        test "a union companion module keeps its qualified cases" {
+            let out = runProgram (String.concat "\n" [
+                "module M"
+                "type Kind = | Down | Move"
+                "module Kind ="
+                "    let Default = Kind.Move"
+                "let name k = match k with Kind.Down -> \"down\" | Kind.Move -> \"move\""
+                "let a = print (name Kind.Default)"
+                "let b = print (name Kind.Down)"
+                "" ])
+            Expect.equal out "move\ndown\n" "the type and companion module both remain usable"
+        }
+        test "a local receiver still wins over a union type name" {
+            let out = runProgram (String.concat "\n" [
+                "module M"
+                "type Choice = | On of int | Off"
+                "type Control() ="
+                "    member x.On(value : int) = value + 20"
+                "let read (Choice : Control) = Choice.On(7)"
+                "let r = print (string (read (Control())))"
+                "" ])
+            Expect.equal out "27\n" "a value shadow is an instance, not a union constructor"
+        }
         test "a qualified case pattern types its payload binder" {
             let ws = Fpp.Workspace()
             ws.SetFileText "other.fpp" (String.concat "\n" [
