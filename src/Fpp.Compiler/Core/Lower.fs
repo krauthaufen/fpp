@@ -1060,15 +1060,15 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  PCtor (ctorName, ctorSch, subs2)
              | [] -> PWild)
         | TypeTestPat ->
-            // a test against a GENERIC parameter carries the symbolic name
-            // inference recorded, so stamping can substitute the argument
+            // Use inference's resolved target, including module-collision
+            // identities. Generic targets retain their symbolic name for stamping.
             let tyNode = nodesOf n |> List.tryFind (fun m -> isTypeKind m.NodeKind)
             let recorded =
                 tyNode
                 |> Option.bind (fun m -> Green.tokens (GNode m) |> List.tryHead)
                 |> Option.bind (fun t -> dictTryFind fieldOwners t.Offset)
             (match recorded, tyNode |> Option.bind ifaceKeyOf with
-             | Some o, _ when o.StartsWith "#" -> PTypeTest o
+             | Some o, _ -> PTypeTest o
              | _, Some tn -> PTypeTest tn
              | _ -> PWild)
         | TuplePat -> PTuple (nodesOf n |> List.filter (fun m -> isPatKind m.NodeKind) |> List.map lowerPat)
@@ -4020,13 +4020,14 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 let operand = nodesOf n |> List.tryFind (fun m -> isExprish m.NodeKind)
                 let targetNode = nodesOf n |> List.tryFind (fun m -> isTypeKind m.NodeKind)
                 let target = targetNode |> Option.bind ifaceKeyOf
-                // a test against a GENERIC parameter uses the symbolic name
-                // inference recorded, so stamping can substitute the argument
+                // Use the resolved target rather than the written short name:
+                // distinct modules may declare classes with the same spelling.
+                // Generic targets retain their symbolic name for stamping.
                 let target =
                     match targetNode
                           |> Option.bind (fun m -> Green.tokens (GNode m) |> List.tryHead)
                           |> Option.bind (fun t -> dictTryFind fieldOwners t.Offset) with
-                    | Some o when o.StartsWith "#" -> Some o
+                    | Some o -> Some o
                     | _ -> target
                 let isDown = tokensOf n |> List.exists (fun t -> t.Kind = Operator && t.Text = ":?>")
                 let isTest = tokensOf n |> List.exists (fun t -> t.Kind = Operator && t.Text = ":?")

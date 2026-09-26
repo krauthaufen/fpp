@@ -6677,6 +6677,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     match nodesOf n |> List.tryFind (fun m -> isTypeKind m.NodeKind) with
                     | Some tn ->
                         let ty = typeFromNode cvars tn
+                        // Lowering needs the resolved identity, including a
+                        // module-collision suffix, for explicit casts too.
+                        (match Green.tokens (GNode tn) |> List.tryHead with
+                         | Some t -> vecAdd pendingOwners (t.Offset, ty)
+                         | None -> ())
                         // AN UPCAST'S TYPE ARGUMENTS COME FROM THE CLASS.
                         // `ConstantVal<'T>(v) :> aval<_>` is an `aval<'T>` and
                         // nothing else — the class declares which

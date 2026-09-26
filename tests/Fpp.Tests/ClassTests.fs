@@ -755,6 +755,41 @@ let userClassTests =
 [<Tests>]
 let typeTestTests =
     testList "type tests against builtins and interfaces" [
+        test "qualified class tests and casts retain module identity" {
+            let out =
+                run [ "module Browser"
+                      ""
+                      "type Event(value : int) ="
+                      "    member x.Value = value"
+                      "and KeyboardEvent(value : int) ="
+                      "    inherit Event(value)"
+                      ""
+                      "module Port"
+                      ""
+                      "type Event(value : int) ="
+                      "    member x.Value = value"
+                      "type KeyboardEvent(value : int) ="
+                      "    inherit Event(value)"
+                      ""
+                      "module Test"
+                      "let key = Port.KeyboardEvent(1)"
+                      "let other = Browser.KeyboardEvent(2)"
+                      "printfn \"%b\" ((key :> Port.Event) :? Port.KeyboardEvent)"
+                      "printfn \"%b\" ((other :> Browser.Event) :? Browser.KeyboardEvent)"
+                      "printfn \"%d %d\" key.Value other.Value"
+                      "let portBox = key :> obj"
+                      "let browserBox = other :> obj"
+                      "printfn \"%d\" (portBox :?> Port.KeyboardEvent).Value"
+                      "printfn \"%d\" (browserBox :?> Browser.KeyboardEvent).Value"
+                      "let classify (value : obj) ="
+                      "    match value with"
+                      "    | :? Port.KeyboardEvent as e -> e.Value + 10"
+                      "    | :? Browser.KeyboardEvent as e -> e.Value + 20"
+                      "    | _ -> -1"
+                      "printfn \"%d %d\" (classify portBox) (classify browserBox)"
+                      "printfn \"%b %b\" (portBox :? Browser.KeyboardEvent) (browserBox :? Port.KeyboardEvent)" ]
+            Expect.equal out "true\ntrue\n1 2\n1\n2\n11 22\nfalse false\n" "resolved target for tests, casts and patterns"
+        }
         test "builtin collections answer :? by representation" {
             let out =
                 run [ "let show (o : obj) ="
