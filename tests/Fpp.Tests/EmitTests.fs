@@ -2229,3 +2229,59 @@ let openedCompanionConstructorTests =
             Expect.equal out "11\n21\n21\n" "open order governs both namespaces"
         }
     ]
+
+[<Tests>]
+let unionCaseLayoutOwnershipTests =
+    testList "union case layout ownership" [
+        test "wide payload and nullary cases with the same name coexist" {
+            let out = runProgram """
+module First
+type Message = | Rendered of float | Nothing
+let update (m : Message) = match m with Rendered now -> now | Nothing -> 0.0
+let make x : Message = Rendered x
+module Second
+type Other = | Rendered | Nothing | Set of float
+let update (m : Other) = match m with Rendered -> 2.0 | Nothing -> 0.0 | Set x -> x
+module Main
+let a = print (string (First.update (First.make 3.0)))
+let b = print (string (Second.update Second.Other.Rendered))
+let c = print (string (Second.update (Second.Other.Set 4.0)))
+"""
+            Expect.equal out "3\n2\n4\n" "layouts and payload binders retain their union owner"
+        }
+        test "generic Set survives an unrelated concrete multi-field Set" {
+            let out = runProgram """
+module First
+type Operation<'a> = | Set of 'a | Remove
+let get (op : Operation<'a>) fallback = match op with Set x -> x | Remove -> fallback
+let make x : Operation<'a> = Set x
+module Second
+type Message = | Set of float * float * float | Nothing
+let sum (m : Message) = match m with Set(a,b,c) -> a+b+c | Nothing -> 0.0
+module Main
+let a = print (First.get (First.make "node") "missing")
+let b = print (string (First.get (First.make 42) 0))
+let c = print (string (Second.sum (Second.Message.Set(1.0,2.0,3.0))))
+let d = print (First.get First.Operation.Remove "removed")
+"""
+            Expect.equal out "node\n42\n6\nremoved\n" "generic payloads are not read using the concrete union layout"
+        }
+        test "colliding cases retain first-class constructors and comparison" {
+            let out = runProgram """
+module First
+type FirstValue = | Empty | Item of float
+let make = Item
+let read (v : FirstValue) = match v with Empty -> -1.0 | Item x -> x
+let equal (a : FirstValue) (b : FirstValue) = a = b
+module Second
+type Value = | Item of float * float | Empty
+let read (v : Value) = match v with Item(a,b) -> a+b | Empty -> 0.0
+module Main
+let a = print (string (First.read (First.make 7.0)))
+let b = print (string (Second.read (Second.Value.Item(2.0,3.0))))
+let c = print (string (First.equal (First.make 7.0) (First.make 7.0)))
+let d = print (string (First.equal (First.make 7.0) First.FirstValue.Empty))
+"""
+            Expect.equal out "7\n5\nTrue\nFalse\n" "identity is carried through constructor eta expansion and structural comparison"
+        }
+    ]
