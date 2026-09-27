@@ -737,7 +737,11 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                      (match picked with
                       | Some d ->
                           record (List.last spine) d
-                          tryRecord env head
+                          // A resolved module function is not a static field
+                          // access on its companion type (e.g. Frustum.near).
+                          match lookupValue env head.Text with
+                          | Some hd when hd.Kind = DefModule && d.Kind = DefLet -> record head hd
+                          | _ -> tryRecord env head
                       | None -> tryRecord env head)
                  | Some spine when
                         List.length spine >= 2
@@ -1622,15 +1626,21 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                     collectAuto ownExports
                     let inject (e : Env) (tbl : Dict<string, Definition>) : Env =
                         let mutable acc = e
-                        for full, d in dictPairs tbl do
-                            if full.StartsWith prefix then
-                                let rest = substr full (strLen prefix) (strLen full - strLen prefix)
+                        for key, d in dictPairs tbl do
+                            // Types have a separate export key so a companion
+                            // module cannot erase them. Import that namespace
+                            // too, preserving temporal shadowing between opens.
+                            let isType = key.StartsWith "type "
+                            let full = if isType then substr key 5 (strLen key - 5) else key
+                            let add (rest : string) =
                                 if not (rest.Contains ".") then
-                                    acc <- Map.add rest d acc
+                                    let name = if isType then typeKey rest else rest
+                                    acc <- Map.add name d acc
+                            if full.StartsWith prefix then
+                                add (substr full (strLen prefix) (strLen full - strLen prefix))
                             for ap in vecToList autoPrefixes do
                                 if full.StartsWith ap then
-                                    let rest = substr full (strLen ap) (strLen full - strLen ap)
-                                    if not (rest.Contains ".") then acc <- Map.add rest d acc
+                                    add (substr full (strLen ap) (strLen full - strLen ap))
                         acc
                     inject (inject env imports) ownExports
             | AttributeList ->

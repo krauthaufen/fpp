@@ -2163,3 +2163,69 @@ let tupleArbTests =
             Expect.equal out "24\n10\n-1\ntrue\n2\n" "all five dispatch paths draw values"
         }
     ]
+
+[<Tests>]
+let openedCompanionConstructorTests =
+    testList "opened companion constructors" [
+        test "opened record companion function wins over its same-named field" {
+            let out = runProgram (String.concat "\n" [
+                "module Library"
+                "type Frustum = { near : int }"
+                "module Frustum ="
+                "    let near (f : Frustum) = f.near + 10"
+                "module Consumer"
+                "open Library"
+                "let value : Frustum = { near = 2 }"
+                "let a = print (string (Frustum.near value))"
+            ])
+            Expect.equal out "12\n" "the qualified let is a function, not an instance field"
+        }
+
+        test "cross-file open preserves the constructor and companion module" {
+            let ws = Workspace()
+            ws.SetFileText "a.fpp" (String.concat "\n" [
+                "module Library"
+                "type Camera(value : int) ="
+                "    member x.Value = value"
+                "module Camera ="
+                "    let create value = Camera(value)"
+            ])
+            ws.SetFileText "b.fpp" (String.concat "\n" [
+                "module Consumer"
+                "open Library"
+                "let a = print (string (Camera(3)).Value)"
+                "let b = print (string (new Camera(4)).Value)"
+                "let c = print (string (Camera.create 5).Value)"
+                "let local () ="
+                "    let Camera n = n + 10"
+                "    Camera 2"
+                "let d = print (string (local()))"
+            ])
+            let bytes, errors = ws.EmitProgramWasmPreload ()
+            Expect.isEmpty errors "emission errors"
+            let code, out, err = Fpp.Tests.WasmRun.run bytes
+            Expect.equal code 0 err
+            Expect.equal out "3\n4\n5\n12\n" "types, companion functions and local shadows coexist"
+        }
+        test "later opens replace earlier companion constructors" {
+            let out = runProgram (String.concat "\n" [
+                "module First"
+                "type Camera(value : int) ="
+                "    member x.Value = value + 10"
+                "module Camera ="
+                "    let create value = Camera(value)"
+                "module Second"
+                "type Camera(value : int) ="
+                "    member x.Value = value + 20"
+                "module Camera ="
+                "    let create value = Camera(value)"
+                "module Consumer"
+                "open First"
+                "let a = print (string (Camera(1)).Value)"
+                "open Second"
+                "let b = print (string (Camera(1)).Value)"
+                "let c = print (string (Camera.create 1).Value)"
+            ])
+            Expect.equal out "11\n21\n21\n" "open order governs both namespaces"
+        }
+    ]
