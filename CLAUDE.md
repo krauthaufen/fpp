@@ -1868,6 +1868,48 @@ Three things, all of which were wrong on their own:
 
 Verified by running two copies of the gate concurrently: both green.
 
+## A function argument's DOMAIN is contravariant, in the SAFE direction
+
+A lambda whose body calls a helper taking the BASE type IS a `Pointer -> unit`,
+and unification demands equality — so neither `OnTap(Tap -> bool)` nor
+`OnTap(Tap -> unit)` fitted it. Both overloads return bool, so nothing else
+could tell them apart, and the FIRST won by declaration order: rejected
+"bool vs unit". `fun e -> ()`, `fun e -> true` and an annotated
+`fun (e : Tap) -> ...` all worked, which is what made it look like a callback
+problem rather than a variance one.
+
+The callee only ever passes the PARAMETER's own type, so a lambda whose domain
+is a SUPERTYPE of it fits. THE OTHER DIRECTION STAYS REFUSED and is a different
+thing entirely: `(<>) "a"` is `string -> bool` and cannot stand where any `obj`
+may be passed — that is the unsafe direction this file already records, and the
+source is adapted there rather than the compiler.
+
+Both halves need it: the overload TRIAL adapts the demand before scoring (the
+same place trailing optionals are padded), and `unifyArg` accepts the
+supertype domain afterwards. Fixing only the trial picks the right candidate
+and then rejects it.
+
+## An abstract signature may LABEL its parameters
+
+`abstract Capture : state : obj * pointerId : int -> unit` is F#'s spelling,
+and the labels are documentation exactly as a union case payload's are. The
+signature loop met `state`, took it for the whole type, stopped at the `:` and
+went round again — producing THREE types where the member has one. The member
+kept the last of them (`int -> unit`) and every call was rejected
+"int vs obj * int". `parseCasePayload` already had the label rule; a signature
+type is that plus the arrow.
+
+## `System.Object` is `obj`
+
+The constructor reached the backend as an unresolved `System` and was stubbed,
+so a program that spelled it out built clean under `--strict` and TRAPPED. The
+ReferenceEquals/Equals statics beside it were routed in LOWERING — but nothing
+TYPED them, so the result was a free variable that defaulted to int. `%b` of it
+printed correctly (the value is a 0/1 word either way) and `string` of it
+printed "0": two spellings of one thing disagreeing, which is the shape this
+file keeps warning about. Typed `bool` now, and the constructor lowers to
+`obj ()`.
+
 ## A constructor has PARAMETER NAMES too
 
 `X(p = v)` reads two ways in F#: a NAMED ARGUMENT when `p` is a parameter of

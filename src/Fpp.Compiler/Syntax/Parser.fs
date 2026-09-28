@@ -918,6 +918,24 @@ let parseSeeded (apSeed : ApDef list) (src : string) : ParseResult =
             Green.node ParenType (vecToList pre @ [ first ])
         else first
 
+    /// An ABSTRACT MEMBER'S SIGNATURE may LABEL its parameters, exactly as a
+    /// union case's payload may: `abstract Capture : state : obj * pointerId :
+    /// int -> unit`. The labels are documentation — the tokens stay in the
+    /// tree and the TYPES drive everything — so this is `parseCasePayload`
+    /// plus the arrow.
+    ///
+    /// Without it the signature loop met `state`, took it for the whole type,
+    /// stopped at the `:`, and went round again — producing THREE types where
+    /// the member has one. `Capture` ended up with the last of them
+    /// (`int -> unit`) and the call was rejected "int vs obj * int".
+    and parseSigType (ctx : int) : Green =
+        let lhs = parseCasePayload ctx
+        if s.IsOp "->" && not (offside ctx) then
+            let arrow = s.Bump ()
+            let rhs = parseSigType ctx
+            Green.node FunType [ lhs; arrow; rhs ]
+        else lhs
+
     and parsePostfixType (ctx : int) : Green =
         // `int list`, `'a option`, `int[]` — postfix applications
         let mutable t = parseAppType ctx
@@ -2497,7 +2515,7 @@ let parseSeeded (apSeed : ApDef list) (src : string) : ParseResult =
                 sigMore <- false
                 if s.IsOp ":" then
                     vecAdd acc (s.Bump ())
-                    vecAdd acc (parseType mcol)
+                    vecAdd acc (parseSigType mcol)
                     sigMore <- true
                 while s.IsKw "when" && (s.SameLine || s.CurCol > mcol) do
                     sigMore <- true

@@ -553,7 +553,12 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         // is also all that `#IOpReader<...>` in a declared callback result
         // needs, since the flexible marker itself is dropped at parse
         | TFun (p1, r1), TFun (p2, r2) ->
-            unifyAt offset p1 p2
+            // the domain the same way round as the trial above: the ARGUMENT's
+            // may be a SUPERTYPE of the parameter's, because the callee only
+            // ever passes the parameter's own type
+            (match prune p1, prune p2 with
+             | TCon (n1, _), TCon (n2, _) when n1 <> n2 && isSupertypeOf n2 n1 -> ()
+             | _ -> unifyAt offset p1 p2)
             unifyArg offset r1 r2
         | _ -> unifyAt offset paramTy argTy
 
@@ -1600,6 +1605,41 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                              // bare type, not a one-tuple
                                              TFun ((match filled with [ one ] -> one | many -> TTuple many), dRes)
                                          else demanded
+                                     | _ -> demanded
+                             // A FUNCTION ARGUMENT'S DOMAIN IS CONTRAVARIANT,
+                             // in the SAFE direction. The callee passes what the
+                             // PARAMETER's domain says — a `Tap` — and a lambda
+                             // whose own domain is a SUPERTYPE (`Pointer -> unit`,
+                             // because its body calls a helper taking the base)
+                             // accepts that, so it fits. Unification demands
+                             // equality, so neither overload of
+                             // `OnTap(Tap -> bool)` / `OnTap(Tap -> unit)` fitted
+                             // `Pointer -> unit`; both return bool, so nothing
+                             // else could tell them apart and the FIRST won by
+                             // declaration order. Rejected "bool vs unit".
+                             //
+                             // The other direction is refused and stays refused:
+                             // a lambda that only accepts strings cannot stand
+                             // where any obj may be passed (see the `(<>) "a"`
+                             // note — that is the UNSAFE direction).
+                             let demanded =
+                                 match Types.unifyTrialScore true ft demanded with
+                                 | Some _ -> demanded
+                                 | None ->
+                                     let widenDom (pty : Type) (aty : Type) : Type =
+                                         match prune pty, prune aty with
+                                         | TFun (pd, _), TFun (ad, ar) ->
+                                             (match prune pd, prune ad with
+                                              | TCon (pn, _), TCon (an, _) when
+                                                    pn <> an && isSupertypeOf an pn -> TFun (pd, ar)
+                                              | _ -> aty)
+                                         | _ -> aty
+                                     match prune ft, prune demanded with
+                                     | TFun (pt, _), TFun (dArg, dRes) ->
+                                         (match prune pt, prune dArg with
+                                          | TTuple ps, TTuple das when List.length ps = List.length das ->
+                                              TFun (TTuple (List.map2 widenDom ps das), dRes)
+                                          | one, da -> TFun (widenDom one da, dRes))
                                      | _ -> demanded
                              match Types.unifyTrialScore true ft demanded with
                              | None -> None
@@ -4361,6 +4401,27 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                               | None -> false)
                          | _ -> false
                      if sysStringMark then tString else
+                     // `System.Object.ReferenceEquals (a, b)` and `.Equals`.
+                     // LOWERING has always intercepted these, but nothing
+                     // TYPED them — `System` never resolves, so the result was
+                     // a free variable that defaulted to int. `%b` of it
+                     // printed correctly (the value is a 0/1 word either way)
+                     // and `string` of it printed "0", which is the shape this
+                     // repo calls a silent wrong answer: two spellings of one
+                     // thing disagreeing.
+                     let sysObjEqMark =
+                         match head.NodeKind, args with
+                         | DotExpr, [ onlyArg ] when
+                               (match Green.tokens (GNode head)
+                                      |> List.filter (fun t -> t.Kind = Ident)
+                                      |> List.map (fun t -> t.Text) with
+                                | [ "System"; "Object"; "ReferenceEquals" ]
+                                | [ "System"; "Object"; "Equals" ] -> true
+                                | _ -> false) ->
+                             exprType (GNode onlyArg) |> ignore
+                             true
+                         | _ -> false
+                     if sysObjEqMark then tBool else
                      // `System.String.Join (sep, xs)` — same story as
                      // `System.String (chars)`: `System` never resolves, so
                      // without this the call has no type at all.

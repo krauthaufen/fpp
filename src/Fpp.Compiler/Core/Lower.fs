@@ -2181,6 +2181,24 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              | [ "Environment"; "GetEnvironmentVariable" ] ->
                                  dictTryFind memberIndex "EnvOps.Get"
                              | _ -> None
+                     // `System.Object ()` IS `obj ()`. The bare spelling has
+                     // allocated a real object since `obj ()` stopped being a
+                     // call through unit; the qualified one reached the backend
+                     // as an unresolved `System` and was stubbed, so a program
+                     // that spelled it out built clean and trapped. The
+                     // ReferenceEquals/Equals statics beside it were already
+                     // routed — only the CONSTRUCTOR was missing.
+                     let sysObject =
+                         let names =
+                             if head.NodeKind = DotExpr then
+                                 Green.tokens (GNode head)
+                                 |> List.filter (fun t -> t.Kind = Ident)
+                                 |> List.map (fun t -> t.Text)
+                             else []
+                         match names with
+                         | [ "System"; "Object" ] -> true
+                         | _ -> false
+                     if sysObject then EApp (EUnknown "obj", [ ELit LUnit ]) else
                      match sysEnv with
                      | Some d -> EApp (EVar (varIdOf d, schemeOf d), loweredArgs)
                      | None ->
