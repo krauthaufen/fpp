@@ -1868,6 +1868,38 @@ Three things, all of which were wrong on their own:
 
 Verified by running two copies of the gate concurrently: both green.
 
+## An overload is chosen through the INHERITED base, and widening RANKS LOWER
+
+`CVal<string>` inherits `AVal<string>`, and a builder declares
+`Yield(AVal<seq<Attribute>>)` beside `Yield(AVal<string>)`. Neither fitted —
+plain unification refuses `CVal` against `AVal` — so the candidate set came out
+EMPTY and declaration order took the FIRST. The committing path then widened it
+by NAME and paired the arguments positionally, so `string` (which widens to
+`seq<char>`) met `seq<Attribute>`: **"Attribute vs char"**, at a synthetic
+offset naming nothing in the source.
+
+Widening is COMMITTING-only on purpose, and Types.fs records why: letting a seq
+subsume into a HashSet parameter made the wrong `Overlaps` overload fit. That
+is the UNSAFE direction — an argument widening into a MORE SPECIFIC parameter.
+This is the other one, where the parameter is the SUPERTYPE, and it is safe for
+the same reason the contravariant domain above is.
+
+Two things make it correct, and each was a separate round:
+
+* **the DECLARED instantiation, not a name-only guess.** `subsumeHook` ends
+  with "the value widens, the arguments stay the interface's own business",
+  which answers the parameter unified with ITSELF. Committing, that is fine.
+  In a TRIAL it makes EVERY candidate of the right constructor fit — both
+  Yields scored 0 — which is the same wrong answer by another route.
+  `declaredAncestor` walks `implTys` and `bases`, substituting at each step,
+  and has NO fallback: `CVal<string>` answers `AVal<string>`, so the seq
+  candidate stays correctly rejected.
+* **a widened fit RANKS BELOW an exact one.** `M(Base)` beside `M(Derived)`
+  given a Derived fits both once widening is allowed, and an exact fit binds no
+  variables — so both scored 0 and declaration order handed it to `M(Base)`.
+  `suites/overloads.fpp` caught that immediately. Adapted candidates carry a
+  penalty; among themselves they compete as before.
+
 ## A function argument's DOMAIN is contravariant, in the SAFE direction
 
 A lambda whose body calls a helper taking the BASE type IS a `Pointer -> unit`,

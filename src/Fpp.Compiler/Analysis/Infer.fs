@@ -464,6 +464,47 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      else None)
             | _ -> None)
 
+    /// The DECLARED instantiation of `target` that `t`'s class provides, walking
+    /// the inheritance and interface chain and substituting the arguments at
+    /// each step: a `CVal<string>` whose class says `inherit AVal<'T>` answers
+    /// `AVal<string>`.
+    ///
+    /// Unlike `subsumeHook` this has NO NAME-ONLY FALLBACK. The hook ends with
+    /// "the value widens, the arguments stay the interface's own business",
+    /// which answers the parameter unified with ITSELF — fine when committing,
+    /// useless in a TRIAL, where it makes every candidate of the right
+    /// constructor fit. That is exactly what went wrong: both
+    /// `Yield(AVal<seq<Attribute>>)` and `Yield(AVal<string>)` "fitted" a
+    /// `CVal<string>` and declaration order took the first.
+    let declaredAncestor (target : string) (t0 : Type) : Type option =
+        let rec go (fuel : int) (t : Type) : Type option =
+            if fuel <= 0 then None
+            else
+                match prune t with
+                | TCon (cname, cargs) when cname = target -> Some (TCon (cname, cargs))
+                | TCon (cname, cargs) ->
+                    let step (ps : Var list) (ity : Type) : Type option =
+                        if List.length ps <> List.length cargs then None
+                        else
+                            let subst = dictNew<int, Type> ()
+                            List.zip ps cargs |> List.iter (fun (pv, ca) -> dictSet subst (prunedId pv) ca)
+                            for fv in freeVars ity do
+                                if (dictTryFind subst (prunedId fv)).IsNone then
+                                    dictSet subst (prunedId fv) (st.Fresh ())
+                            go (fuel - 1) (substVars subst ity)
+                    let viaImpl =
+                        match dictTryFind implTys cname with
+                        | Some entries -> entries |> List.tryPick (fun (ps, ity) -> step ps ity)
+                        | None -> None
+                    (match viaImpl with
+                     | Some r -> Some r
+                     | None ->
+                         match dictTryFind bases cname with
+                         | Some (ps, bt) -> step ps bt
+                         | None -> None)
+                | _ -> None
+        go 16 t0
+
     /// Unify an argument against a parameter, allowing the argument to be a
     /// subtype — F# inserts the upcast, and the representation is identical.
     /// a value of this type is a RAW 32-bit word at rest, so widening it to a
@@ -1535,6 +1576,15 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              let ft = substVars subst c.FieldType
                              // a call may leave TRAILING Option parameters
                              // off — pad the demand before judging the fit
+                             // WIDENING IS LESS SPECIFIC, and has to rank that
+                             // way. `M(Base)` beside `M(Derived)` given a Derived
+                             // fits BOTH once a derived argument may widen — and
+                             // an exact fit binds no variables, so both scored 0
+                             // and declaration order handed it to `M(Base)`. The
+                             // adapted candidates carry a penalty so any
+                             // unwidened fit outranks them; among themselves they
+                             // compete as before.
+                             let mutable widened = false
                              let demanded =
                                  match Types.unifyTrialScore true ft demanded with
                                  | Some _ -> demanded
@@ -1626,6 +1676,43 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                  match Types.unifyTrialScore true ft demanded with
                                  | Some _ -> demanded
                                  | None ->
+                                     // A DERIVED VALUE FITS A BASE PARAMETER, and
+                                     // the trial cannot see it. Widening is
+                                     // COMMITTING-only on purpose (Types.fs says
+                                     // why: letting a seq subsume into a HashSet
+                                     // parameter made the wrong overload fit) —
+                                     // but that is the UNSAFE direction, the
+                                     // argument widening into a more specific
+                                     // parameter. This is the other one: the
+                                     // parameter is the SUPERTYPE, and a `CVal<'T>`
+                                     // that inherits `AVal<'T>` really is an
+                                     // `AVal<'T>`.
+                                     //
+                                     // Without it neither `Yield(AVal<seq<Attribute>>)`
+                                     // nor `Yield(AVal<string>)` fitted a
+                                     // `CVal<string>` — different constructors, so
+                                     // plain unification refuses both — the set came
+                                     // out empty and declaration order took the
+                                     // FIRST. The committing path then widened it by
+                                     // NAME and paired the arguments, so `string`
+                                     // (which widens to `seq<char>`) met
+                                     // `seq<Attribute>`: "Attribute vs char", at a
+                                     // synthetic offset naming nothing in the source.
+                                     //
+                                     // The DECLARED instantiation is what makes this
+                                     // precise rather than positional: the hook
+                                     // answers `AVal<string>` for a `CVal<string>`,
+                                     // so the seq candidate is still correctly
+                                     // REJECTED — it is not a different reading of
+                                     // the same call, it is the wrong overload.
+                                     let widenBase (pty : Type) (aty : Type) : Type =
+                                         match prune pty, prune aty with
+                                         | TCon (pn, _), TCon (an, _) when
+                                               pn <> an && pn <> "obj" && isSupertypeOf pn an ->
+                                             (match declaredAncestor pn (prune aty) with
+                                              | Some declared -> declared
+                                              | None -> aty)
+                                         | _ -> aty
                                      let widenDom (pty : Type) (aty : Type) : Type =
                                          match prune pty, prune aty with
                                          | TFun (pd, _), TFun (ad, ar) ->
@@ -1633,13 +1720,17 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                               | TCon (pn, _), TCon (an, _) when
                                                     pn <> an && isSupertypeOf an pn -> TFun (pd, ar)
                                               | _ -> aty)
-                                         | _ -> aty
+                                         | _ -> widenBase pty aty
                                      match prune ft, prune demanded with
                                      | TFun (pt, _), TFun (dArg, dRes) ->
+                                         let mark (p2 : Type) (a2 : Type) : Type =
+                                             let r = widenDom p2 a2
+                                             (if not (System.Object.ReferenceEquals (r, a2)) then widened <- true)
+                                             r
                                          (match prune pt, prune dArg with
                                           | TTuple ps, TTuple das when List.length ps = List.length das ->
-                                              TFun (TTuple (List.map2 widenDom ps das), dRes)
-                                          | one, da -> TFun (widenDom one da, dRes))
+                                              TFun (TTuple (List.map2 mark ps das), dRes)
+                                          | one, da -> TFun (mark one da, dRes))
                                      | _ -> demanded
                              match Types.unifyTrialScore true ft demanded with
                              | None -> None
@@ -1653,10 +1744,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                          | None -> (true, [], true)
                                  match prune ft, prune demanded with
                                  | TFun (p1, _), TFun (p2, _) ->
+                                     let penalty = if widened then 1000 else 0
                                      (match Types.unifyTrialScore true p1 p2 with
-                                      | Some n -> Some (n, coninfo)
+                                      | Some n -> Some (n + penalty, coninfo)
                                       | None -> Some (1000000, coninfo))
-                                 | _ -> Some (0, coninfo)
+                                 | _ -> Some ((if widened then 1000 else 0), coninfo)
                          let scored =
                              many |> List.choose (fun (o, c) -> score c |> Option.map (fun (n, ci) -> n, ci, (o, c)))
                          // a candidate whose declared context CANNOT hold is
