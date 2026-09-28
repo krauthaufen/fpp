@@ -718,7 +718,16 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                 (match flattenSpine g with
                  | Some (head0 :: _ as spine0) when
                         (qualifiedSuffix spine0).IsSome
-                        && (Map.tryFind head0.Text env |> Option.forall (fun d -> d.Kind <> DefLet && d.Kind <> DefParam)) ->
+                        && (Map.tryFind head0.Text env |> Option.forall (fun d -> d.Kind <> DefLet && d.Kind <> DefParam))
+                        // a TYPE in scope that declares the member shadows a
+                        // same-named module elsewhere: inside `module Html`,
+                        // whose own `type Dom` has a static `Wrap`, the
+                        // global `module Dom`'s type `Wrap` was taken and the
+                        // call reported "no constructors for 'Wrap'"
+                        && not (match Map.tryFind head0.Text env, spine0 with
+                                | Some d, [ _; last ] when d.Kind = DefType ->
+                                    (dictTryFind memberDefs (d.Name + "." + last.Text)).IsSome
+                                | _ -> false) ->
                      // qualified access: the spine (with any namespace heads
                      // dropped) names something real, and the head is not a
                      // local shadowing it
@@ -870,7 +879,7 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                      // EMISSION-OWNED names are exempt: the backend
                      // resolves `Fpp.Prelude.doubleBits` by NAME under the
                      // self-host, where the module never declares it. The
-                     // list mirrors CEmit's builtinNames (plus its `mem`
+                     // list mirrors the old C emitter's builtinNames (plus its `mem`
                      // prefix rule); everything else is a real error —
                      // before this diagnostic the use silently lowered to
                      // ZERO, which is also how a cross-file use of a
@@ -903,10 +912,19 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                  // (~/claude/fpp-base-snags.md #39). A module is never a
                  // value: hand the access to the TYPE of that name and let
                  // inference bind the member by the receiver's type.
-                 | Some (head :: _ :: _) when
+                 | Some (head :: second :: _) when
                         (match Map.tryFind head.Text env with
                          | Some d -> d.Kind = DefModule
                          | None -> false)
+                        // …unless the MODULE exports the next segment:
+                        // `NanoTime.second.Value` reads the module's let and
+                        // then its field. Handed to the type, `second` was
+                        // never recorded and inference reported "NanoTime has
+                        // no member second" — while `let y = NanoTime.second`
+                        // (a two-segment spine, claimed above) worked.
+                        && (match findQualified (head.Text + "." + second.Text) with
+                            | Some d -> d.Kind = DefModule || d.Kind = DefType
+                            | None -> true)
                         // a TYPE, strictly: findQualifiedType falls back to
                         // the plain export key, which for a name that is only
                         // a module answers the module again — and recording

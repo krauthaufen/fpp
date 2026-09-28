@@ -1310,6 +1310,19 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 (match currentSelf with
                  | Some (sv, ssch) -> EVar (sv, ssch)
                  | None -> note (offsetOf n) "base outside a member")
+            // a bare OVERLOADED static of an auto-opened type: inference
+            // selected the overload like `Type.Member` and filed it at this
+            // token — the resolver's by-name binding is only one of them
+            | IdentExpr when
+                    (match tokensOf n with
+                     | [ t ] when t.Kind = Ident ->
+                         (match memberAt t, dictTryFind useDefs t.Offset with
+                          | Some (_, md), Some ud -> ud.Kind = Resolve.DefMember && (md.Path, md.Offset) <> (ud.Path, ud.Offset)
+                          | _ -> false)
+                     | _ -> false) ->
+                let t = List.head (tokensOf n)
+                let _, md = (memberAt t).Value
+                EVar (varIdOf md, schemeOf md)
             | IdentExpr ->
                 (match tokensOf n |> List.tryFind (fun t -> t.Kind = Ident) with
                  | Some t ->
@@ -5462,6 +5475,15 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 let bt = match baseTok with Some t -> t | None -> Green.tokens (GNode i) |> List.filter (fun t -> t.Kind = Ident) |> List.head
                 let bareBn = if bn.Contains "`" then bn.Substring (0, bn.IndexOf "`") else bn
                 let bdef =
+                    // the CONSTRUCTOR inference chose for these arguments —
+                    // a secondary `new` is its own function
+                    match dictTryFind ctorSites bt.Offset
+                          |> Option.bind (fun coff ->
+                              match dictTryFind defsAt coff with
+                              | Some d -> Some d
+                              | None -> dictTryFind foreignCtors coff) with
+                    | Some d -> Some d
+                    | None ->
                     match dictTryFind typeDeclDefs (bareBn + "`" + string baseWrittenArity) with
                     | Some d -> Some d
                     | None -> dictTryFind useDefs bt.Offset

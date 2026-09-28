@@ -5,7 +5,7 @@
 /// tree the gated wasm backend emits, so the two cannot disagree about what
 /// the language means. A divergence between their outputs is an emitter bug.
 ///
-/// This replaces the old `CEmit`, which consumed post-Link Core and re-derived
+/// It replaced the old `CEmit` (deleted), which consumed post-Link Core and re-derived
 /// every lowering decision itself — a second lowering of the language, and the
 /// reason it accumulated 520 `fpp_not_emitted` traps on the adaptive port
 /// while the wasm path compiled the same programs.
@@ -191,6 +191,12 @@ let rec private simple (e : LExpr) : bool =
     | LPrim (_, xs) | LCall (_, xs) | LTailCall (_, xs) -> List.forall simple xs
     | LCallIndirect (_, f, xs) | LCallIdx (_, f, xs) -> simple f && List.forall simple xs
     | LDo _ -> false
+
+/// Only a program that starts the worker pool ever has a second mutator, and
+/// only then can a loop that never allocates hold a collection hostage. A
+/// poll per iteration costs up to 15% on a tight loop (sort, matmul, nbody),
+/// so a single-threaded program does not pay it. Set per module.
+let mutable private pollLoops = false
 
 type CBuf =
     { Out : Vec<string>
@@ -381,6 +387,16 @@ and private runtimeName (f : string) : string option =
     // is a LINK error rather than a wrong answer — but only for a program
     // that pins, which no conformance suite does.
     | "$fppin" -> Some "fpprt_pin"
+    // the NATIVE externs — monitors, heap-edge count, the pool — wrap runtime
+    // services whose C types are not the uniform word (see the thread layer)
+    | "$fpmonenter" -> Some "fpp_clow_monenter_"
+    | "$fpmonexit" -> Some "fpp_clow_monexit_"
+    | "$fpmontry" -> Some "fpp_clow_montry_"
+    | "$fpmonis" -> Some "fpp_clow_monis_"
+    | "$fpheaprefs" -> Some "fpp_clow_heaprefs_"
+    | "$fppfor" -> Some "fpp_pfor_"
+    | "$fppphased" -> Some "fpp_pphased_"
+    | "$fpmonons" -> Some "fpp_clow_monons_"
     | "$fppunpin" -> Some "fpprt_unpin"
     // weak references and the ephemeron table are runtime services under their
     // own names — a rename, not new code
@@ -482,6 +498,15 @@ and private stmt (b : CBuf) (s : LStmt) : unit =
         // inside the loop rather than in the `while` header
         line b "for (;;) {"
         b.Indent <- b.Indent + 1
+        // A SAFEPOINT PER ITERATION. Collection is stop-the-world across every
+        // attached thread, and a thread is only stopped where it POLLS — an
+        // allocation polls, a loop that never allocates does not. Without this
+        // one worker spinning in `for i in 0 .. n do acc <- acc + i` held every
+        // other thread's collection hostage until the loop ended. Single-
+        // threaded it is a load and a never-taken branch. The flag POINTER is
+        // read once per function (`fpp_spf_`): re-reading the thread-local
+        // every iteration cost 15% on sort, matmul and nbody.
+        if pollLoops then line b "FPPRT_POLL_AT(fpp_spf_);"
         line b ("if (!(" + expr b c + ")) break;")
         for x in body do stmt b x
         b.Indent <- b.Indent - 1
@@ -546,6 +571,36 @@ and private curLabel (b : CBuf) (lbl : string) : string =
     | Some c -> c
     | None -> labelOf lbl
 
+/// Does any statement or expression under `st` satisfy `ps`/`pe`?
+let rec stmtAny (ps : LStmt -> bool) (pe : LExpr -> bool) (st : LStmt) : bool =
+    ps st ||
+    (match st with
+     | LIf (c, t, g) -> exprAny ps pe c || List.exists (stmtAny ps pe) t || List.exists (stmtAny ps pe) g
+     | LWhile (c, bd) -> exprAny ps pe c || List.exists (stmtAny ps pe) bd
+     | LBlock (_, bd) -> List.exists (stmtAny ps pe) bd
+     | LTryStmt (bd, _, _, h) -> exprAny ps pe bd || List.exists (stmtAny ps pe) h
+     | LSet (_, e) | LSetMany (_, e) | LSetGlobal (_, e) | LEval e
+     | LBreakIf (_, e) | LThrow e | LReturn e -> exprAny ps pe e
+     | LStore (_, a, _, v) -> exprAny ps pe a || exprAny ps pe v
+     | LCallVoidS (_, xs) -> List.exists (exprAny ps pe) xs
+     | LMemFill (a, v, n) -> exprAny ps pe a || exprAny ps pe v || exprAny ps pe n
+     | _ -> false)
+and exprAny (ps : LStmt -> bool) (pe : LExpr -> bool) (e : LExpr) : bool =
+    pe e ||
+    (match e with
+     | LDo (ss, v) -> List.exists (stmtAny ps pe) ss || exprAny ps pe v
+     | LLoad (_, a, _) | LAlloc a -> exprAny ps pe a
+     | LPrim (_, xs) | LCall (_, xs) | LTailCall (_, xs) -> List.exists (exprAny ps pe) xs
+     | LCallIndirect (_, g, xs) | LCallIdx (_, g, xs) -> exprAny ps pe g || List.exists (exprAny ps pe) xs
+     | _ -> false)
+
+let private isLoop (st : LStmt) : bool = match st with LWhile _ -> true | _ -> false
+
+let private usesPool (st : LStmt) : bool =
+    match st with
+    | LCallVoidS (n, _) -> n = "$fppfor" || n = "$fppphased"
+    | _ -> false
+
 /// One function, as C. Registers are declared up front from their types —
 /// LowIR's `LReg` is already a dense typed index, so there is no allocation
 /// to do here (the wasm backend needs one, C does not).
@@ -596,6 +651,7 @@ let emitFunc (f : LFunc) : string list =
         if i >= nparams then
             let t = tyOf i
             line b (cTy t + " " + regName { Id = i; RTy = t } + " = 0;"))
+    if pollLoops && List.exists (stmtAny isLoop (fun _ -> false)) f.LBody then line b "int *fpp_spf_ = fpprt_sp_flag_;"
     for s in f.LBody do stmt b s
     b.Indent <- 0
     line b "}"
@@ -950,14 +1006,17 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     // UPDATES it; the host holds the slot's ADDRESS, which is why the tag the
     // runtime carries had to become pointer-wide. A freed slot goes on a
     // freelist, marked by an odd link so nothing mistakes it for a closure.
+    // The slots are shared by every thread, so the freelist is under a lock.
     L "static uintptr_t fpp_cbreg(uintptr_t clo){"
     L "    uintptr_t p = 0;"
+    L "    pthread_mutex_lock(&fpp_cb_mu_);"
     L "    if (g_cbfree) { p = g_cbfree; g_cbfree = fpp_ld_(p, 0) & ~(uintptr_t)1; }"
     L "    if (!p) {"
     L "        if (g_cbnext >= FPP_CB_SLOTS) { fputs(\"fpp: out of callback slots\\n\", stderr); abort(); }"
     L "        p = g_roots + (uintptr_t)FPP_CB_BASE*FPPW + g_cbnext*FPPW;"
     L "        g_cbnext++; }"
     L "    *(uintptr_t *)p = clo;"
+    L "    pthread_mutex_unlock(&fpp_cb_mu_);"
     L "    return p; }"
     // pop dead cleanup tags and invoke each parked closure once. The slot is
     // recycled BEFORE the call: the closure already rides a local, and a
@@ -966,9 +1025,11 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "    for (;;) {"
     L "        uintptr_t t = fpprt_drain1(1), clo;"
     L "        if (!t) break;"
+    L "        pthread_mutex_lock(&fpp_cb_mu_);"
     L "        clo = fpp_ld_(t, 0);"
     L "        *(uintptr_t *)t = g_cbfree | 1;"
     L "        g_cbfree = t;"
+    L "        pthread_mutex_unlock(&fpp_cb_mu_);"
     L "        fpp_vcall2_(fpp_ld_(clo, 2*FPPW), clo, 0); } }"
     L ("#define FPP_ARRITERTID " + string md.MArrIterTid)
     // THE BUILT-IN SEQ TEST IS BY CLASS ID. A cons cell's tid is chosen per
@@ -1339,6 +1400,7 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
 /// to, and a single unit is both slow and un-parallelisable — so the pieces
 /// are kept apart here and `emitModule` simply concatenates them.
 let emitModuleParts (md : LModule) : string list * string list * string list * (LFunc * string list) list =
+    pollLoops <- md.MFuncs |> List.exists (fun f -> List.exists (stmtAny usesPool (fun _ -> false)) f.LBody)
     cword <- md.MWord
     globalTys <- dictNew ()
     emittedNames <- dictNew ()
@@ -1353,6 +1415,7 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     line b "#include \"fpprt.h\""
     line b "#include \"fpprt-lang.h\""
     line b "#include <pthread.h>"
+    line b "#include <time.h>"
     line b ""
     // THE SHADOW STACK. One flat array registered once, exactly as the wasm
     // shim does — `$roots` is its ADDRESS and `$sp` a BYTE offset into it, so
@@ -1374,12 +1437,34 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // first unit. Everything else here is `static`, so a split module simply
     // gives each translation unit its own copy — which is why the synthetic-row
     // test above is an index test rather than a comparison of addresses.
+    // THE SHADOW STACK IS PER THREAD; THE ROOT TABLE IS NOT. `$roots` is one
+    // shared base — globals, constants, closure singletons and callback slots
+    // all live at FIXED offsets from it, and any thread reads them the same way.
+    // `$sp` is a byte offset FROM `$roots` to the top of the CALLING thread's own
+    // stack: on the main thread that is inside FPP_ROOTS as it always was, and
+    // on a pool worker it reaches into that worker's own registered array (the
+    // offset wraps, which unsigned arithmetic makes exact). So `$roots + $sp` —
+    // the only way lowered code ever addresses the stack — lands on the right
+    // array without a single generated function changing.
     line b "extern fpprt_ref FPP_ROOTS[FPP_ROOT_SLOTS];"
     line b "extern uintptr_t g_roots;"
-    line b "extern uintptr_t g_sp;"
+    line b "extern _Thread_local uintptr_t g_sp;"
+    line b "extern _Thread_local uintptr_t fpp_stk_end_;"
+    line b "extern _Thread_local int fpp_tready_;"
+    line b "extern fpprt_ref **fpp_wstk_;"
+    line b "extern int fpp_wstk_n_;"
+    line b "extern int fpp_wstk_next_;"
+    line b "extern pthread_mutex_t fpp_cb_mu_;"
     line d "fpprt_ref FPP_ROOTS[FPP_ROOT_SLOTS];"
     line d "uintptr_t g_roots;"
-    line d "uintptr_t g_sp;"
+    line d "_Thread_local uintptr_t g_sp;"
+    // where THIS thread's stack ends — rootswipe clears up to it
+    line d "_Thread_local uintptr_t fpp_stk_end_;"
+    line d "_Thread_local int fpp_tready_;"
+    line d "fpprt_ref **fpp_wstk_;"
+    line d "int fpp_wstk_n_;"
+    line d "int fpp_wstk_next_;"
+    line d "pthread_mutex_t fpp_cb_mu_ = PTHREAD_MUTEX_INITIALIZER;"
     line b ""
     // the shadow-stack helpers, which are the one group that is NOT a rename:
     // with a flat array they are two slot operations. `spop` clears the slot
@@ -1421,7 +1506,7 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // clear the shadow stack ABOVE the live region, so a later collection
     // cannot scan a stale reference left by a deeper call
     line b "static void fpp_rootswipe(void){"
-    line b "    memset((void *)(g_roots + g_sp), 0, (FPP_ROOT_SLOTS * sizeof(uintptr_t)) - g_sp);"
+    line b "    memset((void *)(g_roots + g_sp), 0, fpp_stk_end_ - (g_roots + g_sp));"
     line b "}"
     // ---- services this emitter does not implement yet --------------------
     //
@@ -1462,8 +1547,8 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     line b "static uintptr_t fpp_str_of_int(uintptr_t n){ char b[24]; int k = snprintf(b, sizeof b, \"%lld\", (long long)(intptr_t)n); return (uintptr_t)fpp_str_c(b, (size_t)k); }"
     line b "static uintptr_t fpp_str_of_char(uintptr_t c){ char b[8]; int k = snprintf(b, sizeof b, \"%c\", (int)c); return (uintptr_t)fpp_str_c(b, (size_t)k); }"
     line b "extern char *getenv(const char *);"
-    line b "extern char fpp_envbuf_[256]; extern const char *fpp_envval_;"
-    line d "char fpp_envbuf_[256]; const char *fpp_envval_;"
+    line b "extern _Thread_local char fpp_envbuf_[256]; extern _Thread_local const char *fpp_envval_;"
+    line d "_Thread_local char fpp_envbuf_[256]; _Thread_local const char *fpp_envval_;"
     line b "static uintptr_t fpp_fpenvget(uintptr_t p, uintptr_t n){"
     line b "    uintptr_t i; const uint16_t *src = (const uint16_t *)p;"
     line b "    if (n >= sizeof fpp_envbuf_) return (uintptr_t)-1;"
@@ -1574,6 +1659,90 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
         d.Indent <- 0
         line d "};"
         line d ""
+    // THE NATIVE EXTERNS: monitors, the heap-edge count, and the worker pool.
+    // The runtime owns all three; what this layer owes is the MUTATOR side of
+    // a thread. `$roots` is one shared table (globals, constants, callback
+    // slots), so a worker cannot push onto it — each gets a stack of its own,
+    // registered as a static root range, and its `$sp` is the OFFSET from
+    // `$roots` that lands there (unsigned wraparound makes the arithmetic
+    // exact whichever side of the table the calloc landed). The stacks are
+    // registered from the DISPATCHING thread, once, before any worker runs:
+    // `fpprt_add_static_roots` grows an unlocked table.
+    //
+    // The pool is not reentrant — it has one job slot — so a dispatch made
+    // from inside a kernel runs its range inline on the calling thread, and
+    // so does every dispatch under a collector that cannot stop a second
+    // mutator (semi). That is still the same program: the prelude's own
+    // sequential schedule.
+    line b "static uintptr_t fpp_clow_monenter_(uintptr_t o){ fpp_monitor_enter((V)o); return 0; }"
+    line b "static uintptr_t fpp_clow_monexit_(uintptr_t o){ fpp_monitor_exit((V)o); return 0; }"
+    line b "static uintptr_t fpp_clow_montry_(uintptr_t o){ return (uintptr_t)(fpp_monitor_try_enter((V)o) != 0); }"
+    line b "static uintptr_t fpp_clow_monis_(uintptr_t o){ return (uintptr_t)(fpp_monitor_is_entered((V)o) != 0); }"
+    line b "static uintptr_t fpp_clow_heaprefs_(uintptr_t o){ return (uintptr_t)fpprt_heap_refs_upto2((fpprt_ref)o); }"
+    line b "static uintptr_t fpp_clow_monons_(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);"
+    line b "    return (uintptr_t)((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec); }"
+    line b "#define FPP_WSTK_SLOTS 262144"
+    line b "extern int fpp_inpar_;"
+    line d "int fpp_inpar_;"
+    line b "static void fpp_workers_ready_(void){"
+    line b "    if (__atomic_load_n(&fpp_wstk_n_, __ATOMIC_ACQUIRE)) return;"
+    line b "    { int n = fpp_pool_size() + 1, i; fpprt_ref **a = calloc((size_t)n, sizeof *a);"
+    line b "      if (!a) abort();"
+    line b "      for (i = 0; i < n; i++) {"
+    line b "          a[i] = calloc(FPP_WSTK_SLOTS, sizeof(fpprt_ref)); if (!a[i]) abort();"
+    line b "          fpprt_add_static_roots(a[i], FPP_WSTK_SLOTS); }"
+    line b "      fpp_wstk_ = a; __atomic_store_n(&fpp_wstk_n_, n, __ATOMIC_RELEASE); } }"
+    line b "static void fpp_thread_enter_(void){"
+    line b "    if (fpp_tready_) return;"
+    line b "    { int k = __atomic_fetch_add(&fpp_wstk_next_, 1, __ATOMIC_ACQ_REL); fpprt_ref *s;"
+    line b "      if (k >= __atomic_load_n(&fpp_wstk_n_, __ATOMIC_ACQUIRE)) { fputs(\"fpp: out of worker stacks\\n\", stderr); abort(); }"
+    line b "      s = fpp_wstk_[k];"
+    line b "      g_sp = (uintptr_t)(s + 1) - g_roots;"
+    line b "      fpp_stk_end_ = (uintptr_t)(s + FPP_WSTK_SLOTS);"
+    line b "      fpp_tready_ = 1; } }"
+    if List.isEmpty md.MFnTable then
+        line b "static uintptr_t fpp_clocall1_(uintptr_t clo, uintptr_t a){ (void)clo; (void)a; abort(); }"
+    else
+        line b "static uintptr_t fpp_clocall1_(uintptr_t clo, uintptr_t a){"
+        line b "    return ((uintptr_t (*)(uintptr_t, uintptr_t))FPP_FNTAB[*(uintptr_t *)(clo + 2*sizeof(uintptr_t))])(clo, a); }"
+    // the closure rides a slot on the DISPATCHER's stack, and every kernel
+    // re-reads it per call: a collection during the dispatch moves it
+    line b "static void fpp_pfor_kernel_(void *env, int lo, int hi){"
+    line b "    int i; fpp_thread_enter_();"
+    line b "    for (i = lo; i < hi; i++) { fpp_clocall1_(*(uintptr_t *)env, (uintptr_t)(intptr_t)i); FPPRT_POLL(); } }"
+    line b "static uintptr_t fpp_pfor_(uintptr_t n, uintptr_t chunk, uintptr_t clo){"
+    line b "    int nn = (int)(intptr_t)n, ch = (int)(intptr_t)chunk; uintptr_t slot;"
+    line b "    if (nn <= 0) return 0;"
+    line b "    slot = g_roots + g_sp; *(uintptr_t *)slot = clo; g_sp += sizeof(uintptr_t);"
+    line b "    if (!fpprt_threads_ok() || __atomic_exchange_n(&fpp_inpar_, 1, __ATOMIC_ACQ_REL)) {"
+    line b "        fpp_pfor_kernel_((void *)slot, 0, nn);"
+    line b "    } else {"
+    line b "        fpp_workers_ready_();"
+    line b "        if (ch <= 0) ch = nn / (fpp_pool_size() * 8) + 1;"
+    line b "        fpp_pool_dispatch(nn, ch, fpp_pfor_kernel_, (void *)slot);"
+    line b "        __atomic_store_n(&fpp_inpar_, 0, __ATOMIC_RELEASE); }"
+    line b "    g_sp -= sizeof(uintptr_t); *(uintptr_t *)slot = 0; return 0; }"
+    // a phased kernel is curried: applying it to the phase builds a closure,
+    // which is rooted on THIS thread's stack while the chunk runs
+    line b "static void fpp_pphased_kernel_(void *env, int phase, int lo, int hi){"
+    line b "    int i; uintptr_t s;"
+    line b "    fpp_thread_enter_();"
+    line b "    s = g_roots + g_sp; g_sp += sizeof(uintptr_t);"
+    line b "    *(uintptr_t *)s = fpp_clocall1_(*(uintptr_t *)env, (uintptr_t)(intptr_t)phase);"
+    line b "    for (i = lo; i < hi; i++) { fpp_clocall1_(*(uintptr_t *)s, (uintptr_t)(intptr_t)i); FPPRT_POLL(); }"
+    line b "    g_sp -= sizeof(uintptr_t); *(uintptr_t *)s = 0; }"
+    line b "static uintptr_t fpp_pphased_(uintptr_t n, uintptr_t chunk, uintptr_t groups, uintptr_t phases, uintptr_t clo){"
+    line b "    int nn = (int)(intptr_t)n, np = (int)(intptr_t)phases, p; uintptr_t slot;"
+    line b "    if (nn <= 0 || np <= 0) return 0;"
+    line b "    slot = g_roots + g_sp; *(uintptr_t *)slot = clo; g_sp += sizeof(uintptr_t);"
+    line b "    if (!fpprt_threads_ok() || __atomic_exchange_n(&fpp_inpar_, 1, __ATOMIC_ACQ_REL)) {"
+    line b "        for (p = 0; p < np; p++) fpp_pphased_kernel_((void *)slot, p, 0, nn);"
+    line b "    } else {"
+    line b "        fpp_workers_ready_();"
+    line b "        fpp_pool_dispatch_phased(nn, (int)(intptr_t)chunk, (int)(intptr_t)groups, np, fpp_pphased_kernel_, (void *)slot);"
+    line b "        __atomic_store_n(&fpp_inpar_, 0, __ATOMIC_RELEASE); }"
+    line b "    g_sp -= sizeof(uintptr_t); *(uintptr_t *)slot = 0; return 0; }"
+    line b ""
     // THE STRUCTURAL TRIO. `$eqv`/`$cmpv`/`$hashv` are HAND-EMITTED by the wasm
     // backend, not runtime routines, so this emitter owes its own — and the
     // runtime's `fpp_eqv` beside it is NOT a substitute: it belongs to the old
@@ -1665,6 +1834,8 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     line b ("g_" + cident "$alim" + " = (uintptr_t)fpprt_inline_limit_addr();")
     line b "g_roots = (uintptr_t)FPP_ROOTS;"
     line b "g_sp = (uintptr_t)(FPP_ROOT_SLOTS_FIXED * sizeof(uintptr_t));"
+    line b "fpp_stk_end_ = (uintptr_t)(FPP_ROOTS + FPP_ROOT_SLOTS);"
+    line b "fpp_tready_ = 1;"
     line b "fpprt_add_static_roots(FPP_ROOTS, FPP_ROOT_SLOTS);"
     line b "fpp_register_types();"
     // THE DESCRIPTOR POOL. Witnesses are POINTERS INTO IT, so it must exist,

@@ -33,7 +33,6 @@
     <Compile Include="Backend/EmitBin.fs" />
     <Compile Include="Backend/WasmLin.fs" />
     <Compile Include="Backend/CLow.fs" />
-    <Compile Include="Backend/CEmit.fs" />
     <Compile Include="Query.fs" />
     <Compile Include="Pkg.fs" />
     <Compile Include="Project.fs" />

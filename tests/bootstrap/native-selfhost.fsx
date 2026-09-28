@@ -84,6 +84,8 @@ let onBigStack (f : unit -> 'a) : 'a =
 
 let sw = System.Diagnostics.Stopwatch.StartNew ()
 let ws = Workspace()
+// the configuration `fpp build -o x.c` uses
+ws.Defines <- [ "NATIVE" ]
 for path, text in sources do ws.SetFileText path text
 let md, errs = onBigStack (fun () -> ws.CaptureProgramLowIR ())
 if not (List.isEmpty errs) then

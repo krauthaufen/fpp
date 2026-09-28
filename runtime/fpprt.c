@@ -757,6 +757,12 @@ static void *pool_main_(void *arg) {
   return NULL;
 }
 
+/* a collector with no cooperative safepoint cannot stop a second mutator
+ * (semi refuses one outright), so a pool dispatch must run inline there */
+int fpprt_threads_ok(void) {
+  return gc_cooperative_safepoint_kind() != GC_COOPERATIVE_SAFEPOINT_NONE;
+}
+
 int fpp_pool_size(void) {
   long c = sysconf(_SC_NPROCESSORS_ONLN);
   int p = (int)c - 1;

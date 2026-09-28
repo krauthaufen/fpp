@@ -1,5 +1,70 @@
 # Working in this repo
 
+## `fpp build -o x.c` is CLow, and NATIVE threads are real
+
+The Core-level C emitter (`CEmit.fs`, 195 KB) is DELETED. `-o x.c` captures
+the same LowIR the wasm backend emits (`CaptureProgramLowIR`, word 8) and
+prints it with `CLow.fs`; `--strict` now applies to C builds too. The old
+emitter could not even run an allocating `Parallel.iter` kernel
+(`not emitted: op $conslike`).
+
+The `#if NATIVE` externs — `lock`, `Parallel.iter`/`dispatchPhased`,
+`GC.HeapRefs` — had no LowIR arm, so their functions were STUBBED and the
+binary segfaulted at the first `lock`. They lower to runtime calls now, and
+the pool is the runtime's real one. What the C side owes a worker thread:
+
+* its own SHADOW STACK. `$roots` is one shared table; `$sp` is thread-local,
+  and a worker's is the offset from `$roots` that lands in a calloc'd array
+  registered as a static root range. Registered from the DISPATCHING thread,
+  before any worker runs — `fpprt_add_static_roots` grows an unlocked table.
+* the closure rides a slot on the dispatcher's stack and every kernel call
+  re-reads it: a collection mid-dispatch moves it.
+* the callback-slot freelist is under a lock; the env scratch is per thread.
+* the pool has ONE job slot, so a dispatch from inside a kernel runs inline —
+  and so does every dispatch under `semi`, which cannot stop a second mutator
+  (`fpprt_threads_ok`). Both are the prelude's own sequential schedule.
+* loops POLL the safepoint flag, or one spinning worker holds every other
+  thread's collection hostage — but ONLY in a module that starts the pool.
+  A poll per iteration cost up to 15% on sort/matmul/nbody, and a program
+  without the pool has no second mutator to wait for.
+
+Measured on 8 cores: a compute kernel 5.7x; an allocation-heavy one is
+collector-bound at the default heap (no gain) and 3.6x at 64 MB.
+`tooling/cback/native-par-gate.sh` runs the whole set through the CLI path
+under mmc on a 2 MB fixed heap, and under semi inline.
+
+Two more things only the native word showed: the monotonic clock read a WASI
+scratch ADDRESS (it has its own C call now), and `a < b` on two `nativeint`s
+took the structural walk, which reads `a + 8` as a boxed int64 — wasm reads
+low memory and happened to answer, natively it faults.
+
+## Nine library gaps, one suite (`suites/libgaps3.fpp`)
+
+Each built clean and then answered wrong, trapped, or was rejected where F#
+accepts. The two worth remembering as SHAPES:
+
+* `select` evaluates BOTH arms. `selectSafe` excluded integer divide and
+  missed the float->int truncations (`FToW`/`FToL`), which trap out of range —
+  so `if x < lo then c else int64 x` trapped on exactly the value the guard
+  was written for. Anything that can trap is not select-safe.
+* a record label PARKED on an unknown receiver must not be generalized.
+  `fun o -> o.soCalls` resolves only when the file's dots are retried, after
+  the enclosing `let` has generalized — so the receiver and everything hanging
+  off it (a `sumBy`'s result and its Zero) were quantified, freshened per use,
+  and defaulted to obj. `generalizeBinding` now pins those variables to the
+  binding's level. Resolving the label EAGERLY instead was tried and broke the
+  dogfooding gates: this checker does not know every type F# does (the LSP
+  server's protocol types, other files under the empty prelude), so "only one
+  record declares it" is not evidence of which type the receiver is.
+
+The rest: a stamped clone's generic `float v` takes its source kind from the
+binder (`stampedConvKind`); a companion module's export beats the same-named
+type for `N.second.Value`; `inherit B(x)` chooses among B's constructors by
+argument type (recorded in `ctorSites`, Lower calls that one); an abstract
+signature's labels are its parameter names; a bare overloaded static of an
+`[<AutoOpen>]` type is selected like `Type.Member`; and a type in scope that
+declares the member shadows a same-named module's path.
+
 ## A diagnostic names the sub-expression that is wrong
 
 `let x : int = "s"` used to be reported at `x`, which is correct as written —

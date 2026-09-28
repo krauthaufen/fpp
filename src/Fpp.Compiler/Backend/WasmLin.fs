@@ -739,6 +739,22 @@ let private importFpprt (m : Mod) : unit =
     // Array.pin's zero-copy contract needs the object to stop moving
     importFn m "fpprt" "fpprt_pin" "$fppin" [ "i32" ] []
     importFn m "fpprt" "fpprt_unpin" "$fppunpin" [ "i32" ] []
+    // THE NATIVE-ONLY RUNTIME SERVICES — locks, the worker pool and the
+    // uniqueness query. The prelude binds them under `#if NATIVE`, so the C
+    // backend is their only consumer, and the reactor does not export them:
+    // declared in a real wasm build they would stop EVERY module from
+    // instantiating. Under capture the module's bytes are thrown away and only
+    // the lowered tree is kept, so these exist to give the calls a name the C
+    // emitter maps (see `runtimeName` in CLow.fs).
+    if captureLowIR then
+        importFn m "fpprt" "fpp_monitor_enter" "$fpmonenter" [ "i32" ] []
+        importFn m "fpprt" "fpp_monitor_exit" "$fpmonexit" [ "i32" ] []
+        importFn m "fpprt" "fpp_monitor_try_enter" "$fpmontry" [ "i32" ] [ "i32" ]
+        importFn m "fpprt" "fpp_monitor_is_entered" "$fpmonis" [ "i32" ] [ "i32" ]
+        importFn m "fpprt" "fpprt_heap_refs_upto2" "$fpheaprefs" [ "i32" ] [ "i32" ]
+        importFn m "fpprt" "fpp_parallel_for" "$fppfor" [ "i32"; "i32"; "i32" ] []
+        importFn m "fpprt" "fpp_parallel_phased" "$fppphased" [ "i32"; "i32"; "i32"; "i32"; "i32" ] []
+        importFn m "fpprt" "fpp_mono_ns" "$fpmonons" [] [ "i64" ]
     importMem m "fpprt" "memory" 258 32768
 
 // the slot key for an interface method uses the interface's BARE name: the
@@ -7756,6 +7772,9 @@ let rec private selectSafe (e : LExpr) : bool =
         (match op with
          | DivSW | RemSW | DivUW | RemUW
          | DivSL | RemSL | DivUL | RemUL -> false
+         // float -> int TRAPS out of range: `if ns < lo then lo else int64 ns`
+         // as a select converted ns before the guard could stop it
+         | FToW | FToL -> false
          | _ -> true)
         && List.forall selectSafe xs
     | _ -> false
@@ -8202,6 +8221,35 @@ let private podElemFlat (st : St) (ek : string) (flds : (string * Expr) list) : 
     | Some (layout, _) ->
         let order = match dictTryFind st.RecFields ek with Some o -> o | None -> []
         podFlatFields st layout order 0 flds
+
+/// A numeric conversion whose source kind was NOT recorded (`float#`) on an
+/// operand whose binder a stamp specialized: the letter the conversion needs.
+/// `let inline toFloat (v : ^a) = float v` is inferred once, generically, so
+/// the kind is empty; its clone `toFloat$float` binds `v : float`, and without
+/// this the conversion read the BOX POINTER as an int (2.5 -> 28818976.0).
+let private stampedConvKind (st : St) (n : string) (a : Expr) : string =
+    let conv =
+        strLen n > 1 && n.EndsWith "#"
+        && (match substr n 0 (strLen n - 1) with
+            | "float" | "double" | "float32" | "single" | "int" | "int64" | "uint64"
+            | "uint32" | "byte" | "sbyte" | "int16" | "uint16" | "nativeint" -> true
+            | _ -> false)
+    if not conv then "" else
+    let letter (t : Type) =
+        match prune t with
+        | TCon (_, []) ->
+            (match typeConName (prune t) with
+             | "float" -> "f" | "float32" -> "s" | "float16" -> "h" | "int64" -> "l"
+             | "uint32" -> "w" | "uint64" -> "v" | "nativeint" -> "p"
+             | "int" | "byte" | "sbyte" | "int16" | "uint16" -> "i"
+             | _ -> "")
+        | _ -> ""
+    match a with
+    | EVar (sv, s2) | EVarI (sv, s2, _) ->
+        let k = letter s2.Body
+        if k <> "" then k
+        else (match dictTryFind st.BinderTys (key sv) with Some t -> letter t | None -> "")
+    | _ -> ""
 
 let rec private coreToLowE (ctx : LowCtx) (e : Expr) : LExpr =
     let r = coreToLowEBody ctx e
@@ -8913,6 +8961,11 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
          let b0 = if hasAt then op.Substring (0, op.IndexOf "@") else baseOp op
          let cb = if (not hasAt) && b0.EndsWith "t" then b0.Substring (0, b0.Length - 1) else b0
          (match cb with "<" | ">" | "<=" | ">=" | "=" | "<>" -> true | _ -> false)
+         // `<p` compares two NATIVEINTS: raw words, whatever the operand
+         // expressions look like. Unrecognised, the shape fell to the
+         // structural walk, which natively read `a + 8` as a boxed int64
+         // and faulted (wasm read low memory and happened to answer)
+         && not ((not hasAt) && baseOp op <> op && op.EndsWith "p")
          && (hasAt || (baseOp op).EndsWith "t" || needsStructCmp (mergeShape (shapeOfExprF st a) (shapeOfExprF st b)))) ->
         let hasAt = op.Contains "@"
         let b0 = if hasAt then op.Substring (0, op.IndexOf "@") else baseOp op
@@ -10297,6 +10350,8 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         else LConstW (layoutOf ctx.LSt (TCon (tn, []))).Size
     | EUnknown n when n.StartsWith "$zero" -> lowInt 0
     | EApp (EUnknown "fixed6", [ a ]) -> LCall ("$ftoa6", [ coreToLowE ctx a ])
+    | EApp (EUnknown n, [ a ]) when stampedConvKind ctx.LSt n a <> "" ->
+        coreToLowE ctx (EApp (EUnknown (n + stampedConvKind ctx.LSt n a), [ a ]))
     // OUT of a half: widen the bits, then narrow to the target
     | EApp (EUnknown n, [ a ]) when
         strLen n > 2 && n.EndsWith "#h" && not (n.StartsWith "$") && not (n.StartsWith "print") ->
@@ -10736,6 +10791,11 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
     // the monotonic clock in MILLISECONDS as a float: WASI writes 64-bit
     // nanoseconds into the low scratch slot, which nothing else uses between
     // the call and the read
+    // natively there is no WASI scratch address: the C side answers the
+    // nanoseconds directly (clock_gettime), and the load stays wasm's
+    | EApp (EUnknown "monoms", [ u ]) when captureLowIR ->
+        LDo ([ LEval (coreToLowE ctx u) ],
+             lowBoxF ctx (LPrim (DivF, [ LPrim (LToF, [ LCall ("$fpmonons", []) ]); LConstF 1000000.0 ])))
     | EApp (EUnknown "monoms", [ u ]) ->
         LDo ([ LEval (coreToLowE ctx u)
                LEval (LCall ("$clock_time_get", [ LConstW 1; LConstL 1000000L; LConstW MONO_SCRATCH ])) ],
@@ -10898,6 +10958,37 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         if gc then
             LDo ([ LCallVoidS ("$rootswipe", []); LCallVoidS ("$fpcollect", []); LCallVoidS ("$gcdrain", []) ], lowInt 0)
         else lowInt 0
+    // ---- the NATIVE-only services (locks, the worker pool, uniqueness) -----
+    // Lower spells these as lowercase `EUnknown`s for the C target, and until
+    // this LowIR path had no arm for any of them: every prelude function that
+    // called one was STUBBED, so `lock`, `Parallel.iter` and `GC.HeapRefs` all
+    // compiled to a trap and a native program using them SEGFAULTED — with the
+    // only report a warning the C path of the CLI never read.
+    //
+    // A lock's object and the pool's closure are REFERENCES handed to C. The
+    // call itself is the last use, and the runtime keys a monitor by IDENTITY
+    // HASH (stable across a move) and roots the closure for the whole dispatch,
+    // so nothing here needs to outlive the call in a register.
+    | EApp (EUnknown "monitorenter", [ o ]) when captureLowIR ->
+        LDo ([ LCallVoidS ("$fpmonenter", [ coreToLowE ctx o ]) ], lowInt 0)
+    | EApp (EUnknown "monitorexit", [ o ]) when captureLowIR ->
+        LDo ([ LCallVoidS ("$fpmonexit", [ coreToLowE ctx o ]) ], lowInt 0)
+    // the two predicates answer a C int, which IS a bool in this value model
+    // (a bool rides a raw word, 0 or 1)
+    | EApp (EUnknown "monitortryenter", [ o ]) when captureLowIR ->
+        LCall ("$fpmontry", [ coreToLowE ctx o ])
+    | EApp (EUnknown "monitorisentered", [ o ]) when captureLowIR ->
+        LCall ("$fpmonis", [ coreToLowE ctx o ])
+    | EApp (EUnknown "gcheaprefs", [ o ]) when captureLowIR ->
+        LCall ("$fpheaprefs", [ coreToLowE ctx o ])
+    // the counts are raw ints and the kernel is a closure — the C trampoline
+    // (CLow.fs) roots it and calls it through the code table
+    | EApp (EUnknown "parallelfor", [ n; c; f ]) when captureLowIR ->
+        LDo ([ LCallVoidS ("$fppfor", [ coreToLowE ctx n; coreToLowE ctx c; coreToLowE ctx f ]) ], lowInt 0)
+    | EApp (EUnknown "parallelphased", [ n; c; g; ph; f ]) when captureLowIR ->
+        LDo ([ LCallVoidS ("$fppphased",
+                           [ coreToLowE ctx n; coreToLowE ctx c; coreToLowE ctx g
+                             coreToLowE ctx ph; coreToLowE ctx f ]) ], lowInt 0)
     | EApp (EUnknown "jsNull", [ _ ]) -> lowInt 0
     | EApp (EUnknown "jsIsNull", [ a ]) -> LPrim (EqW, [ coreToLowE ctx a; LConstW 0 ])
     | EApp (EUnknown vn, [ p; n ]) when vn.StartsWith "jsView" ->
@@ -17455,7 +17546,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
         | None ->
             // ABSTRACT dispatch through a base CLASS: the nearest own
             // member anywhere in the chain answers the slot (mirrors
-            // BinDriver/CEmit — without this the slot lookup silently
+            // the deleted BinDriver — without this the slot lookup silently
             // dispatched through slot 0 and read a garbage table index)
             if List.contains owner (chainOf cn) then
                 chainOf cn

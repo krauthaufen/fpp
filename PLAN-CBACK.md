@@ -1,5 +1,12 @@
 # The C backend: LowIR → C
 
+**Status 2026-09-28: DONE.** `fpp build -o x.c` emits through `CLow.fs` and
+the Core-level `CEmit.fs` is deleted. The NATIVE externs (monitors, the worker
+pool, `GC.HeapRefs`) run for real — per-thread shadow stacks, loop safepoint
+polls in pool-using modules — see CLAUDE.md. Gates: `native-gate`,
+`native-sweep`, `native-selfhost-gate`, `native-par-gate`, and every
+`cback/run.sh` parity program.
+
 **Status 2026-09-22: being rewritten.** The previous C backend lowered Core
 itself, in parallel with the wasm backend. This plan replaces it with an
 emitter over the SHARED LowIR. The old design's notes are preserved in git

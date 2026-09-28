@@ -255,8 +255,9 @@ let private build (strict : bool) (defines : string list) (out : string) (files 
     if out.EndsWith ".c" then
         let text, errors = ws.EmitProgramC ()
         if not (List.isEmpty errors) then
-            for e in errors do eprintfn "error: %s" e
+            for e in errors |> List.distinct do eprintfn "error: %s" e
             1
+        elif strictBlocked () then 1
         else
             System.IO.File.WriteAllText(out, text)
             0

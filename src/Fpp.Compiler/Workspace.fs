@@ -1659,10 +1659,12 @@ type Workspace() =
         elif low then Fpp.Backend.WasmLin.emitLinearLow linked
         else Fpp.Backend.WasmLin.emitLinear linked)
 
+    /// The C backend: the same LowIR the wasm backend lowers to, printed as
+    /// C against fpprt. Stubs land in EmitWarnings exactly as for wasm.
     member this.EmitProgramC () : string * string list =
-        let linked, errs = this.LinkedCore true
+        let md, errs = this.CaptureProgramLowIR ()
         if not (List.isEmpty errs) then "", errs
-        else Fpp.Backend.CEmit.emitC linked
+        else String.concat "\n" (Fpp.Backend.CLow.emitModule md), []
 
     /// Produce a fat-IR library from the current project files.
     member this.BuildLibrary () : string * string list =

@@ -234,6 +234,7 @@ void fpprt_thread_unpark(void);
 /* the worker pool: one dense index range per dispatch, chunk-grabbed */
 typedef void (*fpp_pool_kernel)(void *env, int lo, int hi);
 int  fpp_pool_size(void);
+int  fpprt_threads_ok(void);   /* can the collector run >1 mutator */
 void fpp_pool_dispatch(int n, int chunk, fpp_pool_kernel kernel, void *env);
 /* groups × phases: group-local barriers as retirement counts, groups
  * pipeline independently; kernel(env, phase, lo, hi) */

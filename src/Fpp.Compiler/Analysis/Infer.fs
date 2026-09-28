@@ -879,8 +879,15 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// use-site offset -> how many trailing arguments that use may omit
     let optionalsAt = dictNew<int, int> ()
 
+    /// a STATIC member's definition -> its owner type, so a bare use of an
+    /// `[<AutoOpen>]` type's static can be selected like `Type.Member`
+    let staticMemberOwner = dictNew<string * int, string> ()
+
     let registerField (key : string) (fi : FieldInfo) : unit =
         dictSet knownTypes fi.TypeName true
+        (match fi.DefKey with
+         | Some dk when fi.IsStatic -> dictSet staticMemberOwner dk fi.TypeName
+         | _ -> ())
         // a MEMBER may not take a record FIELD's name. Accepted, `member
         // r.Name = r.Name` resolved its own body's `r.Name` to the MEMBER
         // and the program hung in it at run time — F# rejects the
@@ -2055,10 +2062,51 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     | [ nt ] -> nt.Text
                     | _ -> "")
 
+    /// `abstract Capture : state : obj * pointerId : int -> unit` names its
+    /// parameters in the SIGNATURE, and the labels are what a named call
+    /// (`ctx.Capture(pointerId = 7, state = self)`) reorders by. Read off the
+    /// tokens: the first arrow-separated domain, split at `*`, each element
+    /// named when it starts `label :`. Unlabelled elements answer "".
+    let abstractParamNames (m : GreenNode) : string list =
+        let toks = Green.tokens (GNode m)
+        match toks |> List.tryFindIndex (fun t -> t.Text = "abstract") with
+        | None -> []
+        | Some ai ->
+            let rest = List.skip (ai + 1) toks
+            // `abstract Name : sig` — the signature starts after the first colon
+            match rest |> List.tryFindIndex (fun t -> t.Text = ":") with
+            | None -> []
+            | Some ci ->
+                let sigToks = List.skip (ci + 1) rest
+                let rec domain (ts : Token list) (depth : int) (acc : Token list) : Token list =
+                    match ts with
+                    | [] -> List.rev acc
+                    | t :: tl ->
+                        if depth = 0 && t.Text = "->" then List.rev acc
+                        elif t.Text = "(" || t.Text = "<" then domain tl (depth + 1) (t :: acc)
+                        elif t.Text = ")" || t.Text = ">" then domain tl (depth - 1) (t :: acc)
+                        else domain tl depth (t :: acc)
+                let dom = domain sigToks 0 []
+                let rec split (ts : Token list) (depth : int) (cur : Token list) (acc : Token list list) : Token list list =
+                    match ts with
+                    | [] -> List.rev (List.rev cur :: acc)
+                    | t :: tl ->
+                        if depth = 0 && t.Text = "*" then split tl depth [] (List.rev cur :: acc)
+                        elif t.Text = "(" || t.Text = "<" then split tl (depth + 1) (t :: cur) acc
+                        elif t.Text = ")" || t.Text = ">" then split tl (depth - 1) (t :: cur) acc
+                        else split tl depth (t :: cur) acc
+                let names =
+                    split dom 0 [] []
+                    |> List.map (fun el ->
+                        match el with
+                        | a :: b :: _ when a.Kind = Ident && b.Text = ":" -> a.Text
+                        | _ -> "")
+                if List.exists (fun n -> n <> "") names then names else []
+
     let paramNames (m : GreenNode) : string list =
         match nodesOf m |> List.filter (fun p -> p.NodeKind = ParenPat) with
         | pp :: _ -> patParamNames pp
-        | [] -> []
+        | [] -> abstractParamNames m
 
     /// A CONSTRUCTOR'S PARAMETER NAMES, by the offset `ctors` keys it at.
     /// `X(name = v)` has two readings in F#: a NAMED ARGUMENT when the name is
@@ -3046,8 +3094,25 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
 
     /// The member-name token of a head that IS a member access, and nothing
     /// else — a qualified value or a constructor is somebody else's job.
+    /// A bare name that is an OVERLOADED static of an auto-opened type: its
+    /// owner. `Value 7` beside `static member Value(string)` and
+    /// `Value(int)` bound to whichever overload the resolver saw last and
+    /// rejected the other ("string vs int"), while `Attributes.Value 7`
+    /// selected — so the bare use takes the qualified route.
+    let overloadedStaticOwner (t : Token) : string option =
+        match dictTryFind useDefs t.Offset with
+        | Some d ->
+            (match dictTryFind staticMemberOwner (d.Path, d.Offset) with
+             | Some tn when List.length (fieldCandidates (tn + "." + t.Text)) > 1 -> Some tn
+             | _ -> None)
+        | None -> None
+
     let memberDemandTok (head : GreenNode) : Token option =
-        if head.NodeKind <> DotExpr then None
+        if head.NodeKind = IdentExpr then
+            match tokensOf head with
+            | [ t ] when t.Kind = Ident && (overloadedStaticOwner t).IsSome -> Some t
+            | _ -> None
+        elif head.NodeKind <> DotExpr then None
         else Green.tokens (GNode head) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
 
     /// What the pattern about to be typed must BE. Consumed by whoever
@@ -3132,6 +3197,20 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         givens <- givens @ declared
         solveWanted ()
         givens <- saved
+        // A RECORD LABEL STILL PARKED ON AN UNKNOWN RECEIVER is not generic.
+        // `fun o -> o.soCalls` parks until the file's dots are retried, which
+        // is after this binding generalizes — so the receiver and everything
+        // hanging off the access (`List.sumBy`'s result, its Zero) were
+        // quantified, each use freshened them, and the Zero defaulted to obj:
+        // a stub. F# resolves the label on the spot and the binding is
+        // monomorphic in it; pinning the variables to this level says the
+        // same, and the retry then binds them once.
+        for _, recv, res, nm in vecToList pendingDots do
+            match prune recv, dictTryFind fields nm with
+            | TVar _, Some fi when fi.DefKey.IsNone && not fi.IsStatic ->
+                for v in freeVars recv @ freeVars res do
+                    if v.Level > st.Level then v.Level <- st.Level
+            | _ -> ()
         let sch = st.GeneralizeWith (declared @ List.map (fun e -> e.WCon) wanted) ty
         let moved (c : Constraint) =
             sch.Constraints |> List.exists (fun k -> System.Object.ReferenceEquals (k, c))
@@ -4127,6 +4206,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  | None -> st.Fresh ())
             | IdentExpr ->
                 (match tokensOf n |> List.tryFind (fun t -> t.Kind = Ident) with
+                 | Some t when (tokensOf n |> List.head).Kind = Ident && (overloadedStaticOwner t).IsSome ->
+                     let tn = (overloadedStaticOwner t).Value
+                     let result = st.Fresh ()
+                     dictSet staticAccessOk t.Offset true
+                     if not (tryResolveDot false t.Offset (TCon (tn, [])) result t.Text) then
+                         vecAdd pendingDots (t.Offset, TCon (tn, []), result, t.Text)
+                     result
                  | Some t when (tokensOf n |> List.head).Kind = Ident ->
                      (match dictTryFind useDefs t.Offset with
                       | Some d ->
@@ -8674,16 +8760,51 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                   // typed), and it records the instantiation at `obj`, which is
                   // WORSE than the flagged fallback it replaces.
                   let baseArgNodes = nodesOf inh |> List.filter (fun m -> isExprish m.NodeKind)
+                  // the token Lower keys the base call by: the last segment
+                  // of the NamedType (Lower's `baseNameTok`)
+                  let rec baseNameTok (g : GreenNode) : Token option =
+                      if g.NodeKind = NamedType then
+                          Green.tokens (GNode g) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
+                      else
+                          match nodesOf g |> List.tryFind (fun m -> m.NodeKind = NamedType || m.NodeKind = AppType) with
+                          | Some inner -> baseNameTok inner
+                          | None -> Green.tokens (GNode g) |> List.filter (fun t -> t.Kind = Ident) |> List.tryHead
                   if not (List.isEmpty baseArgNodes) then
                       let ctorParams =
                           match prune baseTy with
                           | TCon (bn, _) ->
-                              let cands =
+                              let byArity =
                                   realCtors ctors bn
                                   |> List.filter (fun (_, csch) ->
                                         let rec arity (t : Type) (n : int) =
                                             match prune t with TFun (_, r) -> arity r (n + 1) | _ -> n
                                         arity csch.Body 0 = List.length baseArgNodes)
+                              // SEVERAL constructors take this many arguments:
+                              // the argument TYPES choose, as at a construction.
+                              // `inherit Event(value)` with `new(value : int)`
+                              // beside the primary `Event(data : Data)` called
+                              // the primary with an int and read 0 for every
+                              // field — no diagnostic anywhere.
+                              let cands =
+                                  match byArity with
+                                  | _ :: _ :: _ ->
+                                      let argTys = baseArgNodes |> List.map (fun m -> exprType (GNode m))
+                                      let fitting =
+                                          byArity |> List.filter (fun (_, csch) ->
+                                              let rec peelT (t : Type) (acc : Type list) =
+                                                  match prune t with
+                                                  | TFun (a2, r) -> peelT r (acc @ [ a2 ])
+                                                  | _ -> acc
+                                              let ps = peelT (st.Instantiate csch) []
+                                              List.length ps = List.length argTys
+                                              && List.forall2 (fun p a -> (Types.unifyTrial false p a).IsNone) ps argTys)
+                                      (match fitting with
+                                       | picked :: _ -> [ picked ]
+                                       | [] -> byArity)
+                                  | _ -> byArity
+                              (match cands, inh |> baseNameTok with
+                               | [ (o, _) ], Some bt -> vecAdd ctorSitesRaw (bt.Offset, o)
+                               | _ -> ())
                               (match cands with
                                | [ (_, csch) ] ->
                                    let cty = st.Instantiate csch

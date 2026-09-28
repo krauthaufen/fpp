@@ -30,6 +30,7 @@ for f in System.IO.File.ReadAllLines "$out/files.txt" |> Array.filter (fun s -> 
     let n = System.IO.Path.GetFileNameWithoutExtension f
     try
         let ws = Workspace()
+        ws.Defines <- [ "NATIVE" ]
         ws.SetFileText "t.fpp" (System.IO.File.ReadAllText f)
         let md, errs = ws.CaptureProgramLowIR ()
         if not (List.isEmpty errs) then eprintfn "EMITERR %s: %s" n (List.head errs)

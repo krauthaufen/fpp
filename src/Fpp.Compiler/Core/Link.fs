@@ -941,8 +941,8 @@ let monomorphizeWith (stampScalars : bool) (isStructName : string -> bool) (inst
     // known-issue Enumerator shape: GetEnumerator itself is not
     // layout-dependent, but the BoxEn it constructs is)
     let classMemberDef = dictNew<string * int, bool> ()
-    // members the C BACKEND replaces with runtime intrinsics, KEYED BY THE
-    // CANONICAL DEF (CEmit's st.Intrin): a stamped clone has a new identity,
+    // members a backend replaces with runtime intrinsics, KEYED BY THE
+    // CANONICAL DEF (the deleted Core-level C emitter's st.Intrin): a stamped clone has a new identity,
     // misses the intrinsic, and emits the prelude's STRONG source body —
     // WeakReference.TryGetTarget then handed the weak WRAPPER out as the
     // target and the adaptive suite died on `no vtable entry (tid 0)`.

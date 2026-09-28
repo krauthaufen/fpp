@@ -1,0 +1,113 @@
+// NINE LIBRARY-SESSION GAPS (fpp.dom known-issues, 2026-09-28). Each one
+// built and then answered wrongly, trapped, or was rejected where F# accepts:
+//
+//  * `if x < lo then c else int64 x` became a `select`, which evaluates BOTH
+//    arms — the float->int truncation trapped before the guard could stop it
+//  * `let inline f (v : ^a) = float v` read the BOX POINTER of a float as an
+//    int: the conversion's source kind was empty and the stamp never filled it
+//  * `N.second.Value` with a companion module `N` beside type `N` was read
+//    as a static of the type ("N has no member second")
+//  * `inherit Event(value)` called the primary constructor even when a
+//    secondary `new(value : int)` was the one the argument fits
+//  * labels in an abstract signature were not parameter names, so a named
+//    call through the interface reported its labels as unbound values
+//  * `fun o -> o.soCalls` parked until after `sum` generalized, so its
+//    receiver and result were quantified; the result defaulted to obj and
+//    the Zero provider was a stub
+//  * a bare overloaded static of an [<AutoOpen>] type took the resolver's
+//    one overload and rejected the other ("string vs int")
+//  * inside a module whose own type `Dom` has static `Wrap`, `Dom.Wrap` was
+//    taken as a global `module Dom`'s type Wrap ("no constructors")
+module Core_libgaps3
+
+let mutable ntests = 0
+let mutable failures = 0
+let eq (name : string) (got : string) (want : string) : unit =
+    ntests <- ntests + 1
+    if got <> want then
+        failures <- failures + 1
+        printfn "NO: %s got %s want %s" name got want
+
+// select must not evaluate a trapping conversion
+let convert (ns : float) =
+    if ns = (1.0 / 0.0) then 9223372036854775807L
+    elif ns <> ns || ns = (-1.0 / 0.0) then -9223372036854775808L
+    elif ns >= 9223372036854775808.0 then 9223372036854775807L
+    elif ns < -9223372036854775808.0 then -9223372036854775808L
+    else int64 ns
+let clampLow (ns : float) = if ns < -1.0e19 then 5L else int64 ns
+eq "guard-low"  (string (convert -2.3e19)) "-9223372036854775808"
+eq "guard-high" (string (convert 2.3e19)) "9223372036854775807"
+eq "guard-mid"  (string (convert 12.7)) "12"
+eq "guard-one"  (string (clampLow -2.3e19)) "5"
+
+// generic inline conversions
+let inline toFloat (v : ^a) = float v
+let inline toInt64 (v : ^a) = int64 v
+eq "tofloat-int"   (sprintf "%.1f" (toFloat 2)) "2.0"
+eq "tofloat-float" (sprintf "%.1f" (toFloat 2.5)) "2.5"
+eq "toint64-int"   (string (toInt64 17)) "17"
+eq "toint64-long"  (string (toInt64 17L)) "17"
+eq "toint64-float" (string (toInt64 17.5)) "17"
+
+// companion module constants
+[<Struct>]
+type NanoTime =
+    val mutable public Value : int64
+    new (value : int64) = { Value = value }
+    static member Second = NanoTime(1000000000L)
+module NanoTime =
+    let second : NanoTime = NanoTime.Second
+    let direct : NanoTime = NanoTime(1000000000L)
+eq "companion-a" (string NanoTime.second.Value) "1000000000"
+eq "companion-b" (string NanoTime.direct.Value) "1000000000"
+
+// the base's secondary constructor
+type Data = { Value : int; Extra : int }
+and [<AbstractClass>] Event(data : Data) =
+    member x.Value = data.Value
+    member x.Extra = data.Extra
+    abstract Copy : int -> Event
+    new(value : int) = Event({ Value = value; Extra = 9 })
+type Custom(value : int) =
+    inherit Event(value)
+    override x.Copy other = Custom(other) :> Event
+let ev = Custom(12)
+eq "base-secondary" (string ev.Value) "12"
+eq "base-extra"     (string ev.Extra) "9"
+eq "base-copy"      (string (ev.Copy 24).Value) "24"
+
+// labels in an abstract signature name its parameters
+type IHandler =
+    abstract Capture : state : obj * pointerId : int -> string
+let invoke (ctx : IHandler) (self : obj) = ctx.Capture(pointerId = 7, state = self)
+let h = { new IHandler with member _.Capture (s, p) = string (unbox<int> s) + ":" + string p }
+eq "named-iface" (invoke h (box 5)) "5:7"
+
+// a record label types an unannotated receiver
+type Draw = { FaceVertexCount : int; InstanceCount : int }
+type Item = { soCalls : Draw[]; Other : int }
+let total objects = objects |> List.sumBy (fun o -> o.soCalls.[0].FaceVertexCount)
+let item = { soCalls = [| { FaceVertexCount = 3; InstanceCount = 1 } |]; Other = 0 }
+eq "label-sum" (string (total [ item; item ])) "6"
+
+// bare overloaded static of an auto-opened type
+[<AbstractClass; Sealed; AutoOpen>]
+type Picks private () =
+    static member Pick(value : string) = "string:" + value
+    static member Pick(value : int) = "int:" + string value
+eq "autoopen-int"    (Pick 7) "int:7"
+eq "autoopen-string" (Pick "text") "string:text"
+eq "autoopen-qual"   (Picks.Pick 7) "int:7"
+
+// an in-scope type shadows a same-named module elsewhere
+module Dom =
+    type Wrap =
+        static member Unrelated = 0
+module Html =
+    type Dom private () =
+        static member Wrap(value : string) = "wrapped:" + value
+    let wrapped = Dom.Wrap "soft"
+eq "shadow-module" Html.wrapped "wrapped:soft"
+
+printfn "DONE tests=%d failures=%d" ntests failures

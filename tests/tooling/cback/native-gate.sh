@@ -50,6 +50,7 @@ for p in $progs; do
 #r "$root/src/Fpp.Compiler/bin/Release/net10.0/Fpp.Compiler.dll"
 open Fpp
 let ws = Workspace()
+ws.Defines <- [ "NATIVE" ]
 ws.SetFileText "t.fpp" (System.IO.File.ReadAllText "$src")
 let md, errs = ws.CaptureProgramLowIR ()
 for e in errs do eprintfn "error: %s" e
