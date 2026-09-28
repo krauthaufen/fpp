@@ -74,6 +74,24 @@ let mutable glob : Pair = { A = Payload 0; B = Payload 0; N = 0 }
 let mutable bad = 0
 let mutable checks = 0
 
+// A ONE-FIELD struct of a WIDE scalar collapses to that scalar — which rides a
+// BOX — while its global was stored as a uniform word with no root slot: the
+// first collection moved the box and every later read was garbage (the
+// MicroTime companion constants, zero = 13511005040541703).
+[<Struct>]
+type Nanos = { Ns : int64 }
+[<Struct>]
+type Ratio = { R : float }
+[<Struct>]
+type Micro =
+    val mutable public Total : int64
+    new (t : int64) = { Total = t }
+module Micro =
+    let second = Micro(1000000000L)
+let wideZero = { Ns = 0L }
+let wideBig = { Ns = 60000000000L }
+let wideHalf = { R = 0.5 }
+
 for i in 0 .. 8000 do
     let a = Payload i
     let b = Payload (i + 1)
@@ -106,6 +124,11 @@ for i in 0 .. 8000 do
 
 GC.Collect ()
 if glob.B.Tag <> glob.A.Tag + 1 then bad <- bad + 1
+if wideZero.Ns <> 0L then bad <- bad + 1
+if wideBig.Ns <> 60000000000L then bad <- bad + 1
+if wideHalf.R <> 0.5 then bad <- bad + 1
+if Micro.second.Total <> 1000000000L then bad <- bad + 1
+checks <- checks + 4
 for k in 0 .. 63 do
     if arr.[k].B.Tag <> arr.[k].A.Tag + 1 then bad <- bad + 1
     if nests.[k].P.B.Tag <> nests.[k].P.A.Tag + 1 then bad <- bad + 1

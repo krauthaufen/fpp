@@ -10350,6 +10350,20 @@ and private coreToLowEBody (ctx : LowCtx) (e : Expr) : LExpr =
         else LConstW (layoutOf ctx.LSt (TCon (tn, []))).Size
     | EUnknown n when n.StartsWith "$zero" -> lowInt 0
     | EApp (EUnknown "fixed6", [ a ]) -> LCall ("$ftoa6", [ coreToLowE ctx a ])
+    // the NARROW integers from a STRING parse ('t' is the string kind). They
+    // had no arm and fell to their integer catch-alls, which wrapped or
+    // masked the string POINTER: `uint32 "128"` answered an address and
+    // `byte "200"` its low byte
+    | EApp (EUnknown n, [ a ]) when
+          (n.StartsWith "uint32#t" || n.StartsWith "byte#t" || n.StartsWith "sbyte#t"
+           || n.StartsWith "int16#t" || n.StartsWith "uint16#t") ->
+        let w = LPrim (LToW, [ LCall ("$atol", [ coreToLowE ctx a ]) ])
+        (match substr n 0 (n.IndexOf "#") with
+         | "byte" -> LPrim (AndW, [ w; LConstW 0xFF ])
+         | "uint16" -> LPrim (AndW, [ w; LConstW 0xFFFF ])
+         | "sbyte" -> LPrim (ShrSW, [ LPrim (ShlW, [ w; LConstW 24 ]); LConstW 24 ])
+         | "int16" -> LPrim (ShrSW, [ LPrim (ShlW, [ w; LConstW 16 ]); LConstW 16 ])
+         | _ -> w)
     | EApp (EUnknown n, [ a ]) when stampedConvKind ctx.LSt n a <> "" ->
         coreToLowE ctx (EApp (EUnknown (n + stampedConvKind ctx.LSt n a), [ a ]))
     // OUT of a half: widen the bits, then narrow to the target
@@ -17983,7 +17997,14 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                                  dictSet gcGlobalSlots (gl v + "$" + fn2) slot
                      | None -> ())
                 | None -> ())
-            if gc && refKindOfTy rootBody <> RKRaw && (scalarLTy rootBody).IsNone
+            // "Is it stored as a scalar?" must be asked of what the global's
+            // STORAGE was decided from (`globalScalarTy`, the declared type),
+            // not of the collapse. A one-field `[<Struct>]` of int64/float
+            // collapses to a 64-bit scalar here, but its global is a uniform
+            // word holding a BOXED value — and with no slot the box moved at
+            // the first collection and every later read was garbage (the
+            // MicroTime companion constants: zero=13511005040541703).
+            if gc && refKindOfTy rootBody <> RKRaw && (dictTryFind globalScalarTy (gl v)).IsNone
                && (structTyName st rootBody).IsNone then
                 let slot = st.RootNext
                 st.RootNext <- slot + 1

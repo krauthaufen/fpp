@@ -882,6 +882,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// a STATIC member's definition -> its owner type, so a bare use of an
     /// `[<AutoOpen>]` type's static can be selected like `Type.Member`
     let staticMemberOwner = dictNew<string * int, string> ()
+    /// the bare overloaded statics that parked (see the IdentExpr arm)
+    let bareStaticParked = dictNew<int, bool> ()
+    let mutable bareStaticLive = 0
 
     let registerField (key : string) (fi : FieldInfo) : unit =
         dictSet knownTypes fi.TypeName true
@@ -3164,6 +3167,25 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// disconnect them from the signature they name
     let mutable tyScope : Dict<string, Type> = dictNew<string, Type> ()
 
+    let retryBareStatics () : unit =
+        // A BARE OVERLOADED STATIC used as a VALUE (`x |> AVal.map Value`)
+        // is chosen by the function type its context gives it, which this
+        // binding has settled by now. Left for the end-of-file retry, a later
+        // binding (`input { mappedValue }`) picked a Yield overload against
+        // the still-open element type first, and the right `Value` then no
+        // longer fitted. F# resolves the method group within the binding.
+        if bareStaticLive > 0 then
+            let all = vecToList pendingDots
+            let keep =
+                all |> List.filter (fun (off, recv, res, nm) ->
+                    not ((dictTryFind bareStaticParked off).IsSome
+                         && tryResolveDot false off recv res nm))
+            let solved = List.length all - List.length keep
+            if solved > 0 then
+                bareStaticLive <- bareStaticLive - solved
+                vecTruncate pendingDots 0
+                for x in keep do vecAdd pendingDots x
+
     let generalizeBinding (declared : Constraint list) (ty : Type) : Scheme =
         if letDepth > 0 then
             // a LOCAL binding: solving here is premature — `let acc = mempty`
@@ -3197,6 +3219,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         givens <- givens @ declared
         solveWanted ()
         givens <- saved
+        retryBareStatics ()
         // A RECORD LABEL STILL PARKED ON AN UNKNOWN RECEIVER is not generic.
         // `fun o -> o.soCalls` parks until the file's dots are retried, which
         // is after this binding generalizes — so the receiver and everything
@@ -4212,6 +4235,8 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      dictSet staticAccessOk t.Offset true
                      if not (tryResolveDot false t.Offset (TCon (tn, [])) result t.Text) then
                          vecAdd pendingDots (t.Offset, TCon (tn, []), result, t.Text)
+                         dictSet bareStaticParked t.Offset true
+                         bareStaticLive <- bareStaticLive + 1
                      result
                  | Some t when (tokensOf n |> List.head).Kind = Ident ->
                      (match dictTryFind useDefs t.Offset with
@@ -5258,6 +5283,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           // which runs when no reorder does).
                           let diagMark = vecLen diags
                           let argTys = argNodes |> List.map (fun a -> exprType (GNode a))
+                          // an argument like `xs |> AVal.map Class` may hold a
+                          // parked bare static its own typing just settled —
+                          // choose it BEFORE this call's overload is chosen
+                          // against it (`div { … }`'s Yield)
+                          retryBareStatics ()
                           let argTy0 = match argTys with [ one ] -> one | many -> TTuple many
                           // A NAMED ARGUMENT HAS NO TYPE YET. `t = 8` reads as
                           // a COMPARISON until the reorder runs, so typing the
@@ -8471,7 +8501,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     | None -> false)
             (match Green.tokens (GNode namePat) |> List.tryFind (fun t -> t.Kind = Ident) with
              | Some t when (dictTryFind defsAt t.Offset).IsSome ->
-                 if isMutable || expansiveValue then setScheme t.Offset (mono funTy)
+                 if isMutable || expansiveValue then
+                     (if letDepth = 0 then retryBareStatics ())
+                     setScheme t.Offset (mono funTy)
                  else
                      let sch0 = generalizeBinding declared funTy
                      let declQ =

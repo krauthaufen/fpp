@@ -53,5 +53,5 @@ for gc in semi mmc; do
   done
 done
 if [ "$fail" = 0 ]; then
-  echo "REFSTRUCT OK (ref-carrying struct by value: registers, return, nested, global, array — poisoned, both collectors)"
+  echo "REFSTRUCT OK (ref-carrying struct by value: registers, return, nested, global, array; one-field wide-scalar struct globals — poisoned, both collectors)"
 else exit 1; fi

@@ -1,4 +1,4 @@
-// NINE LIBRARY-SESSION GAPS (fpp.dom known-issues, 2026-09-28). Each one
+// TEN LIBRARY-SESSION GAPS (fpp.dom known-issues, 2026-09-28). Each one
 // built and then answered wrongly, trapped, or was rejected where F# accepts:
 //
 //  * `if x < lo then c else int64 x` became a `select`, which evaluates BOTH
@@ -18,6 +18,11 @@
 //    one overload and rejected the other ("string vs int")
 //  * inside a module whose own type `Dom` has static `Wrap`, `Dom.Wrap` was
 //    taken as a global `module Dom`'s type Wrap ("no constructors")
+//  * `uint32 "128"` (and byte/sbyte/int16/uint16 of a string) converted the
+//    string's ADDRESS: no string-source arm, so the integer catch-all ran
+//  * an overloaded AutoOpen static used as a function VALUE stayed parked
+//    until the end of the file, after a later overloaded Yield had fixed its
+//    element type — it is now chosen within its binding
 module Core_libgaps3
 
 let mutable ntests = 0
@@ -109,5 +114,32 @@ module Html =
         static member Wrap(value : string) = "wrapped:" + value
     let wrapped = Dom.Wrap "soft"
 eq "shadow-module" Html.wrapped "wrapped:soft"
+
+// narrow integers parse a STRING (they converted the string's address)
+eq "parse-uint32"  (string (uint32 "4294967295")) "4294967295"
+eq "parse-uint32b" (string (uint32 "128")) "128"
+eq "parse-byte"    (string (byte "200")) "200"
+eq "parse-sbyte"   (string (sbyte "-5")) "-5"
+eq "parse-int16"   (string (int16 "-300")) "-300"
+eq "parse-uint16"  (string (uint16 "60000")) "60000"
+
+// an overloaded AutoOpen static used as a FUNCTION VALUE, then consumed by an
+// overloaded Yield: chosen from the pipeline's element type, within the binding
+type Att = { AK : string; AV : string }
+[<AbstractClass; Sealed; AutoOpen>]
+type Html private () =
+    static member Val(v : string) = { AK = "value"; AV = "s:" + v }
+    static member Val(v : int) = { AK = "value"; AV = "i:" + string v }
+    static member Cls(c : string) = { AK = "class"; AV = c }
+    static member Cls(c : seq<string>) = { AK = "class"; AV = String.concat " " c }
+type Bld() =
+    member _.Yield(a : list<Att>) = a |> List.map (fun x -> x.AV)
+    member _.Yield(a : list<seq<Att>>) = [ "seq" ]
+    member _.Run(xs : string list) = String.concat "," xs
+let bld = Bld()
+let mappedVal = [ 12 ] |> List.map Val
+eq "group-bound" (bld { yield mappedVal }) "i:12"
+eq "group-inline" (bld { yield ([ [| "a"; "b" |] ] |> List.map Cls) }) "a b"
+eq "group-string" (bld { yield ([ "x" ] |> List.map Val) }) "s:x"
 
 printfn "DONE tests=%d failures=%d" ntests failures

@@ -1,5 +1,30 @@
 # Working in this repo
 
+## A global's root slot must be decided on the SAME type as its storage
+
+A one-field `[<Struct>]` collapses to its field, so `{ Ns : int64 }` (and
+fpp.base's `MicroTime`, one `val` field) IS an int64 — which rides a BOX. The
+global's storage was chosen from the DECLARED type (not a scalar, so a uniform
+word holding the box pointer), while the root-slot test asked the COLLAPSED
+type ("int64 is a scalar, no slot"). Two questions about one global answered
+from two types: the pointer was invisible to the collector, the box moved at
+the first collection, and every constant read garbage — `zero =
+13511005040541703`. Correct at 512 MB (no collection), wrong at 16 MB, and the
+conformance suites run at 128 MB, so none of them could see it.
+`gc/refstruct-gate` now carries the wide one-field globals, poisoned, on a 2 MB
+fixed heap under both collectors, and fails without the fix.
+
+## An overloaded method used as a VALUE is chosen within its binding
+
+`xs |> AVal.map Class` over an `[<AutoOpen>]` type's `Class` overloads parks the
+access until the argument's type is known — and the end-of-file retry is too
+late when a later construct commits against the open type first: `input {
+mapped }` picked a `Yield` overload for the still-variable element and the
+right `Class` no longer fitted. Parked bare statics are retried when their
+binding finishes AND right before a member call's overload is chosen
+(`retryBareStatics`), which is where F# has already resolved them. Only the
+accesses this route parks are retried early; everything else keeps its order.
+
 ## `fpp build -o x.c` is CLow, and NATIVE threads are real
 
 The Core-level C emitter (`CEmit.fs`, 195 KB) is DELETED. `-o x.c` captures
