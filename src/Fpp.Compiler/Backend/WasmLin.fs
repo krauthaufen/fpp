@@ -16794,12 +16794,63 @@ let private brOffPrepass (decls0 : Decl list) : Decl list * Dict<string, Dict<st
             | other -> other)
     out, paramPay
 
+// Case layout/tag tables historically use the case spelling as their key.
+// Distinct unions may legally reuse that spelling. The typed constructor
+// scheme still carries its owner here, before representation lowering.
+let private scopeUnionCases (decls : Decl list) : Decl list =
+    let owners = dictNew<string, string list> ()
+    for d in decls do
+        match d with
+        | DUnion (u, _, cs) ->
+            for c, _ in cs do
+                let us = match dictTryFind owners c with Some xs -> xs | None -> []
+                if not (List.contains u us) then dictSet owners c (u :: us)
+        | _ -> ()
+    let scoped u c =
+        match dictTryFind owners c with
+        | Some (_ :: _ :: _) -> u + "::" + c
+        | _ -> c
+    let rec resultOwner t =
+        match prune t with
+        | TFun (_, r) -> resultOwner r
+        | TCon (n, _) -> n
+        | _ -> ""
+    let caseName c (s : Scheme) =
+        let u = resultOwner s.Body
+        match dictTryFind owners c with
+        | Some us when List.contains u us -> scoped u c
+        | _ -> c
+    let rec pat p =
+        match p with
+        | PCtor (c, s, ps) -> PCtor (caseName c s, s, List.map pat ps)
+        | PTuple ps -> PTuple (List.map pat ps)
+        | PCons (a, b) -> PCons (pat a, pat b)
+        | PListLit ps -> PListLit (List.map pat ps)
+        | PArrLit (k, ps) -> PArrLit (k, List.map pat ps)
+        | PAnd (a, b) -> PAnd (pat a, pat b)
+        | PAs (p, v, s) -> PAs (pat p, v, s)
+        | POr ps -> POr (List.map pat ps)
+        | _ -> p
+    let rec expr e =
+        let e = mapChildren expr e
+        match e with
+        | ECtor (c, s, xs) -> ECtor (caseName c s, s, xs)
+        | EMatch (a, cs) -> EMatch (a, List.map (fun (p, g, b) -> pat p, g, b) cs)
+        | ETry (a, cs) -> ETry (a, List.map (fun (p, g, b) -> pat p, g, b) cs)
+        | _ -> e
+    decls |> List.map (fun d ->
+        match d with
+        | DUnion (u, ps, cs) -> DUnion (u, ps, List.map (fun (c, ar) -> scoped u c, ar) cs)
+        | DUnionFields (u, cs) -> DUnionFields (u, List.map (fun (c, ts) -> scoped u c, ts) cs)
+        | DLet (r, v, s, b) -> DLet (r, v, s, expr b)
+        | _ -> d)
+
 let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     // FIRST: emitted names are claimed as they are first asked for, and a name
     // claimed by the PREVIOUS emission would otherwise be handed to a different
     // key in this one.
     resetNameTables ()
-    let decls0pre = inlinePrimWrappers decls1
+    let decls0pre = inlinePrimWrappers (scopeUnionCases decls1)
     // byref-as-stack-offset: MUST run before cellScan (inside the St
     // construction below) — dropping a view before the scan is what keeps
     // its local out of a cell

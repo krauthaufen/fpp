@@ -737,8 +737,32 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                      (match picked with
                       | Some d ->
                           record (List.last spine) d
-                          tryRecord env head
+                          // A resolved module function is not a static field
+                          // access on its companion type (e.g. Frustum.near).
+                          match lookupValue env head.Text with
+                          | Some hd when hd.Kind = DefModule && d.Kind = DefLet -> record head hd
+                          | _ -> tryRecord env head
                       | None -> tryRecord env head)
+                 | Some spine when
+                        List.length spine >= 2
+                        && (let head = List.head spine
+                            let last = List.last spine
+                            let prefix = spine |> List.take (List.length spine - 1) |> List.map (fun t -> t.Text) |> String.concat "."
+                            let owner = if List.length spine = 2 then lookupType env head.Text else findQualifiedType prefix
+                            (Map.tryFind head.Text env |> Option.forall (fun d -> d.Kind <> DefLet && d.Kind <> DefParam))
+                            && (match owner with
+                                | Some d when d.Kind = DefType -> (dictTryFind typeCases (d.Name + "." + last.Text)).IsSome
+                                | _ -> false)) ->
+                     // A case declared by THIS type wins over the by-name
+                     // member fallback. An unrelated Sg.On must not turn
+                     // SceneAttribute.On into a missing static member.
+                     let last = List.last spine
+                     let ty = spine |> List.item (List.length spine - 2)
+                     let prefix = spine |> List.take (List.length spine - 1) |> List.map (fun t -> t.Text) |> String.concat "."
+                     let owner = if List.length spine = 2 then lookupType env ty.Text else findQualifiedType prefix
+                     let owner = owner.Value
+                     record ty owner
+                     record last (dictTryFind typeCases (owner.Name + "." + last.Text)).Value
                  | Some spine0 when
                         List.length spine0 >= 3
                         && (spine0 |> List.take (List.length spine0 - 2)
@@ -1602,15 +1626,21 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                     collectAuto ownExports
                     let inject (e : Env) (tbl : Dict<string, Definition>) : Env =
                         let mutable acc = e
-                        for full, d in dictPairs tbl do
-                            if full.StartsWith prefix then
-                                let rest = substr full (strLen prefix) (strLen full - strLen prefix)
+                        for key, d in dictPairs tbl do
+                            // Types have a separate export key so a companion
+                            // module cannot erase them. Import that namespace
+                            // too, preserving temporal shadowing between opens.
+                            let isType = key.StartsWith "type "
+                            let full = if isType then substr key 5 (strLen key - 5) else key
+                            let add (rest : string) =
                                 if not (rest.Contains ".") then
-                                    acc <- Map.add rest d acc
+                                    let name = if isType then typeKey rest else rest
+                                    acc <- Map.add name d acc
+                            if full.StartsWith prefix then
+                                add (substr full (strLen prefix) (strLen full - strLen prefix))
                             for ap in vecToList autoPrefixes do
                                 if full.StartsWith ap then
-                                    let rest = substr full (strLen ap) (strLen full - strLen ap)
-                                    if not (rest.Contains ".") then acc <- Map.add rest d acc
+                                    add (substr full (strLen ap) (strLen full - strLen ap))
                         acc
                     inject (inject env imports) ownExports
             | AttributeList ->

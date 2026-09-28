@@ -1060,16 +1060,28 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  PCtor (ctorName, ctorSch, subs2)
              | [] -> PWild)
         | TypeTestPat ->
-            // a test against a GENERIC parameter carries the symbolic name
-            // inference recorded, so stamping can substitute the argument
+            // Use inference's resolved target, including module-collision
+            // identities. Generic targets retain their symbolic name for stamping.
             let tyNode = nodesOf n |> List.tryFind (fun m -> isTypeKind m.NodeKind)
             let recorded =
                 tyNode
                 |> Option.bind (fun m -> Green.tokens (GNode m) |> List.tryHead)
                 |> Option.bind (fun t -> dictTryFind fieldOwners t.Offset)
+            // THE RECORDED OWNER IS CONSULTED FOR WHAT IT ADDS, and nothing
+            // else. It carries two things the written name cannot: a GENERIC
+            // parameter's symbolic name (`#42`, which stamping substitutes) and
+            // a MODULE-COLLISION identity (`Event@2`, where two modules declare
+            // the same spelling). Taking it for EVERY target instead threw away
+            // what the written name knows — `ifaceKeyOf`'s interface key, and
+            // the canonical spelling of a scalar alias. Two things broke:
+            // `box 3uy :? uint8` asked about a type the boxed-scalar tables
+            // call `byte`, so the test was false and `:?>` handed back the BOX
+            // POINTER; and every interface type test in the adaptive port lost
+            // its key, which traps at run time rather than failing to compile.
             (match recorded, tyNode |> Option.bind ifaceKeyOf with
-             | Some o, _ when o.StartsWith "#" -> PTypeTest o
+             | Some o, _ when o.StartsWith "#" || o.Contains "@" -> PTypeTest o
              | _, Some tn -> PTypeTest tn
+             | Some o, _ -> PTypeTest o
              | _ -> PWild)
         | TuplePat -> PTuple (nodesOf n |> List.filter (fun m -> isPatKind m.NodeKind) |> List.map lowerPat)
         | ConsPat ->
@@ -4090,13 +4102,18 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 let operand = nodesOf n |> List.tryFind (fun m -> isExprish m.NodeKind)
                 let targetNode = nodesOf n |> List.tryFind (fun m -> isTypeKind m.NodeKind)
                 let target = targetNode |> Option.bind ifaceKeyOf
-                // a test against a GENERIC parameter uses the symbolic name
-                // inference recorded, so stamping can substitute the argument
+                // Use the resolved target rather than the written short name:
+                // distinct modules may declare classes with the same spelling.
+                // Generic targets retain their symbolic name for stamping.
+                // the same rule as the pattern above: the recorded owner is
+                // taken for a generic parameter or a module-collision identity,
+                // and the written name keeps its interface key otherwise
                 let target =
                     match targetNode
                           |> Option.bind (fun m -> Green.tokens (GNode m) |> List.tryHead)
                           |> Option.bind (fun t -> dictTryFind fieldOwners t.Offset) with
-                    | Some o when o.StartsWith "#" -> Some o
+                    | Some o when o.StartsWith "#" || o.Contains "@" -> Some o
+                    | Some o when target.IsNone -> Some o
                     | _ -> target
                 let isDown = tokensOf n |> List.exists (fun t -> t.Kind = Operator && t.Text = ":?>")
                 let isTest = tokensOf n |> List.exists (fun t -> t.Kind = Operator && t.Text = ":?")

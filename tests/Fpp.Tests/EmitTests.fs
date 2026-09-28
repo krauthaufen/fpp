@@ -669,6 +669,47 @@ let qualifiedCasePatternTests =
     // Getting that wrong typed the pattern off the MODULE name, so the
     // payload binder had no type and everything read out of it was unknown.
     testList "qualified union-case patterns" [
+        test "qualified case expressions win over unrelated member names" {
+            let out = runProgram (String.concat "\n" [
+                "module CaseProbe"
+                "type Attribute = | On of int | Off"
+                "type Sg ="
+                "    static member On(value : int) : int = value + 10"
+                "    static member Off : int = 20"
+                "let value a = match a with On n -> n | Off -> -1"
+                "module Consumer"
+                "open CaseProbe"
+                "let a = print (string (value (Attribute.On 3)))"
+                "let b = print (string (value (CaseProbe.Attribute.On 4)))"
+                "let c = print (string (value Attribute.Off))"
+                "let d = print (string (Sg.On 5))"
+                "let e = print (string Sg.Off)"
+                "" ])
+            Expect.equal out "3\n4\n-1\n15\n20\n" "case ownership beats unrelated members; real static members still bind"
+        }
+        test "a union companion module keeps its qualified cases" {
+            let out = runProgram (String.concat "\n" [
+                "module M"
+                "type Kind = | Down | Move"
+                "module Kind ="
+                "    let Default = Kind.Move"
+                "let name k = match k with Kind.Down -> \"down\" | Kind.Move -> \"move\""
+                "let a = print (name Kind.Default)"
+                "let b = print (name Kind.Down)"
+                "" ])
+            Expect.equal out "move\ndown\n" "the type and companion module both remain usable"
+        }
+        test "a local receiver still wins over a union type name" {
+            let out = runProgram (String.concat "\n" [
+                "module M"
+                "type Choice = | On of int | Off"
+                "type Control() ="
+                "    member x.On(value : int) = value + 20"
+                "let read (Choice : Control) = Choice.On(7)"
+                "let r = print (string (read (Control())))"
+                "" ])
+            Expect.equal out "27\n" "a value shadow is an instance, not a union constructor"
+        }
         test "a qualified case pattern types its payload binder" {
             let ws = Fpp.Workspace()
             ws.SetFileText "other.fpp" (String.concat "\n" [
@@ -2120,5 +2161,127 @@ let tupleArbTests =
                     "let go = main ()"
                     "" ])
             Expect.equal out "24\n10\n-1\ntrue\n2\n" "all five dispatch paths draw values"
+        }
+    ]
+
+[<Tests>]
+let openedCompanionConstructorTests =
+    testList "opened companion constructors" [
+        test "opened record companion function wins over its same-named field" {
+            let out = runProgram (String.concat "\n" [
+                "module Library"
+                "type Frustum = { near : int }"
+                "module Frustum ="
+                "    let near (f : Frustum) = f.near + 10"
+                "module Consumer"
+                "open Library"
+                "let value : Frustum = { near = 2 }"
+                "let a = print (string (Frustum.near value))"
+            ])
+            Expect.equal out "12\n" "the qualified let is a function, not an instance field"
+        }
+
+        test "cross-file open preserves the constructor and companion module" {
+            let ws = Workspace()
+            ws.SetFileText "a.fpp" (String.concat "\n" [
+                "module Library"
+                "type Camera(value : int) ="
+                "    member x.Value = value"
+                "module Camera ="
+                "    let create value = Camera(value)"
+            ])
+            ws.SetFileText "b.fpp" (String.concat "\n" [
+                "module Consumer"
+                "open Library"
+                "let a = print (string (Camera(3)).Value)"
+                "let b = print (string (new Camera(4)).Value)"
+                "let c = print (string (Camera.create 5).Value)"
+                "let local () ="
+                "    let Camera n = n + 10"
+                "    Camera 2"
+                "let d = print (string (local()))"
+            ])
+            let bytes, errors = ws.EmitProgramWasmPreload ()
+            Expect.isEmpty errors "emission errors"
+            let code, out, err = Fpp.Tests.WasmRun.run bytes
+            Expect.equal code 0 err
+            Expect.equal out "3\n4\n5\n12\n" "types, companion functions and local shadows coexist"
+        }
+        test "later opens replace earlier companion constructors" {
+            let out = runProgram (String.concat "\n" [
+                "module First"
+                "type Camera(value : int) ="
+                "    member x.Value = value + 10"
+                "module Camera ="
+                "    let create value = Camera(value)"
+                "module Second"
+                "type Camera(value : int) ="
+                "    member x.Value = value + 20"
+                "module Camera ="
+                "    let create value = Camera(value)"
+                "module Consumer"
+                "open First"
+                "let a = print (string (Camera(1)).Value)"
+                "open Second"
+                "let b = print (string (Camera(1)).Value)"
+                "let c = print (string (Camera.create 1).Value)"
+            ])
+            Expect.equal out "11\n21\n21\n" "open order governs both namespaces"
+        }
+    ]
+
+[<Tests>]
+let unionCaseLayoutOwnershipTests =
+    testList "union case layout ownership" [
+        test "wide payload and nullary cases with the same name coexist" {
+            let out = runProgram """
+module First
+type Message = | Rendered of float | Nothing
+let update (m : Message) = match m with Rendered now -> now | Nothing -> 0.0
+let make x : Message = Rendered x
+module Second
+type Other = | Rendered | Nothing | Set of float
+let update (m : Other) = match m with Rendered -> 2.0 | Nothing -> 0.0 | Set x -> x
+module Main
+let a = print (string (First.update (First.make 3.0)))
+let b = print (string (Second.update Second.Other.Rendered))
+let c = print (string (Second.update (Second.Other.Set 4.0)))
+"""
+            Expect.equal out "3\n2\n4\n" "layouts and payload binders retain their union owner"
+        }
+        test "generic Set survives an unrelated concrete multi-field Set" {
+            let out = runProgram """
+module First
+type Operation<'a> = | Set of 'a | Remove
+let get (op : Operation<'a>) fallback = match op with Set x -> x | Remove -> fallback
+let make x : Operation<'a> = Set x
+module Second
+type Message = | Set of float * float * float | Nothing
+let sum (m : Message) = match m with Set(a,b,c) -> a+b+c | Nothing -> 0.0
+module Main
+let a = print (First.get (First.make "node") "missing")
+let b = print (string (First.get (First.make 42) 0))
+let c = print (string (Second.sum (Second.Message.Set(1.0,2.0,3.0))))
+let d = print (First.get First.Operation.Remove "removed")
+"""
+            Expect.equal out "node\n42\n6\nremoved\n" "generic payloads are not read using the concrete union layout"
+        }
+        test "colliding cases retain first-class constructors and comparison" {
+            let out = runProgram """
+module First
+type FirstValue = | Empty | Item of float
+let make = Item
+let read (v : FirstValue) = match v with Empty -> -1.0 | Item x -> x
+let equal (a : FirstValue) (b : FirstValue) = a = b
+module Second
+type Value = | Item of float * float | Empty
+let read (v : Value) = match v with Item(a,b) -> a+b | Empty -> 0.0
+module Main
+let a = print (string (First.read (First.make 7.0)))
+let b = print (string (Second.read (Second.Value.Item(2.0,3.0))))
+let c = print (string (First.equal (First.make 7.0) (First.make 7.0)))
+let d = print (string (First.equal (First.make 7.0) First.FirstValue.Empty))
+"""
+            Expect.equal out "7\n5\nTrue\nFalse\n" "identity is carried through constructor eta expansion and structural comparison"
         }
     ]
