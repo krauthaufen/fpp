@@ -3214,9 +3214,34 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 let items = vecNew<Expr> ()
                 let mutable comprehension = false
                 (if arrowFor.IsNone && stmtFor.IsNone then
+                    // A BlockExpr under a list literal is the ELEMENT SEQUENCE:
+                    // `[ "x"; "y" ]` is one BlockExpr whose children are the
+                    // two elements, which is why this descends at all. But a
+                    // `let` inside that block is a STATEMENT, not a separator —
+                    // and a COMPUTATION EXPRESSION desugars to exactly that: the
+                    // rewrite binds the builder to a temp
+                    // (`let _ce500000000 = node`) and the block is the one
+                    // element. Descending made the temp's `let` look like a
+                    // comprehension form nothing can lower, so
+                    // `[ node { "child" } ]` was rejected with "not lowerable:
+                    // list comprehension" while the same CE standalone, in a
+                    // tuple, as an argument, or merely PARENTHESISED all worked.
+                    //
+                    // `for` and `while` stay comprehension forms: those really
+                    // are the shapes this list path does not implement.
+                    let blockIsOneElement (m : GreenNode) =
+                        nodesOf m |> List.exists (fun c -> c.NodeKind = LetDecl)
                     let rec add (m : GreenNode) =
-                        if m.NodeKind = BlockExpr then nodesOf m |> List.iter add
-                        elif m.NodeKind = ForExpr || m.NodeKind = WhileExpr || m.NodeKind = LetDecl then comprehension <- true
+                        if m.NodeKind = BlockExpr && not (blockIsOneElement m) then
+                            nodesOf m |> List.iter add
+                        elif m.NodeKind = ForExpr || m.NodeKind = WhileExpr || m.NodeKind = LetDecl then
+                            // a `let` DIRECTLY under the brackets (`[ let z = 1
+                            // in z ]`) is a different shape and a different gap:
+                            // lowering it as an expression loses the binding
+                            // ("unbound value 'z'"). It kept the comprehension
+                            // error it always had rather than trading one
+                            // failure for a worse one.
+                            comprehension <- true
                         elif isExprish m.NodeKind then vecAdd items (lowerExpr (GNode m))
                     nodesOf n |> List.iter add)
                 // `[ a .. b ]` — a range as a VALUE, not a loop source. Built
