@@ -23,6 +23,8 @@
 //  * an overloaded AutoOpen static used as a function VALUE stayed parked
 //    until the end of the file, after a later overloaded Yield had fixed its
 //    element type — it is now chosen within its binding
+//  * `[|-1;2|]` (no space after `[|`) parsed as a list: the lexer read `|-`
+//    as one operator
 module Core_libgaps3
 
 let mutable ntests = 0
@@ -141,5 +143,16 @@ let mappedVal = [ 12 ] |> List.map Val
 eq "group-bound" (bld { yield mappedVal }) "i:12"
 eq "group-inline" (bld { yield ([ [| "a"; "b" |] ] |> List.map Cls) }) "a b"
 eq "group-string" (bld { yield ([ "x" ] |> List.map Val) }) "s:x"
+
+// `[|` directly followed by an operator char: `|-` lexed as one operator,
+// so the literal parsed as a LIST ("array<int> vs list<int>")
+let negArr : int[] = [|-1;2|]
+let negVar = 4
+let arrPat (a : int[]) = match a with [|-1; y|] -> y | [||] -> 0 | _ -> 99
+eq "neg-array"   (string negArr.[0]) "-1"
+eq "neg-float"   (string [|-1.5; 2.0|].[0]) "-1.5"
+eq "neg-var"     (string [|-negVar|].[0]) "-4"
+eq "neg-pattern" (string (arrPat [|-1; 5|])) "5"
+eq "empty-array" (string (arrPat [||])) "0"
 
 printfn "DONE tests=%d failures=%d" ntests failures

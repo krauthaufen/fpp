@@ -203,6 +203,10 @@ let rec tokenize (src : string) : Token list =
         elif c = '}' then RBrace, pos + 1
         elif c = ',' then Comma, pos + 1
         elif c = ';' then Semicolon, pos + 1
+        // `[|` opens an array even when an operator char follows at once:
+        // `[|-1;2|]` scanned `|-` as ONE operator, so no `[|` existed and the
+        // literal parsed as a LIST ("array<int> vs list<int>")
+        elif c = '|' && pos > 0 && peek (pos - 1) = '[' then Operator, pos + 1
         elif isSymbolic c then Operator, scanOperator pos
         else Unknown, pos + 1
 
