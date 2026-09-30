@@ -12,7 +12,7 @@ trap 'rm -rf "$out"' EXIT
     echo "STATICCLASS BUILD FAILED"; head -5 "$out/build.log"; exit 1; }
 got=$(wasmtime run -W exceptions=y,gc=y "$out/sc.wasm" 2>&1) || {
     echo "STATICCLASS TRAPPED"; echo "$got" | tail -3; exit 1; }
-[ "$got" = "2 2 | 1 1 1 | p:7/1" ] || { echo "STATICCLASS FAILED: $got"; exit 1; }
+[ "$got" = "2 2 | 1 1 1 | p:7/1 | 2 3 4294967295" ] || { echo "STATICCLASS FAILED: $got"; exit 1; }
 # typeDeclsOf: a nested module's types carry the ENCLOSING module's path
 cat > "$out/pm.fsx" <<FSX
 #r "$root/src/Fpp.Compiler/bin/Release/net10.0/Fpp.Compiler.dll"
@@ -23,4 +23,4 @@ for t in Fpp.Core.Plugins.typeDeclsOf p (ws.ParseRaw p).Root do printfn "%s %s" 
 FSX
 pm=$(dotnet fsi "$out/pm.fsx" 2>&1)
 [ "$pm" = "R Fpp.Base.Nested" ] || { echo "STATICCLASS plugin module name: $pm"; exit 1; }
-echo "STATICCLASS OK (derived-instance statics under --strict, static extension, nested module metadata)"
+echo "STATICCLASS OK (derived-instance statics under --strict, static extension, constructor-let dispatch, nested module metadata)"

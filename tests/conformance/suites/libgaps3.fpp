@@ -27,6 +27,10 @@
 //    as one operator
 //  * `type Word = int` in module B expanded to module A's `type Word =
 //    uint32`: abbreviations were keyed by bare name
+//  * `open Child` after `open Outer` (or `open Defs` inside its parent)
+//    imported nothing: the path was matched as written
+//  * a constructor `let` got a fresh scope for written type variables, so
+//    `'a` there was not the class' `'a`
 module Core_libgaps3
 
 let mutable ntests = 0
@@ -167,5 +171,30 @@ module AliasB =
     let h : Holder = { held = -3 }
 eq "alias-local"     (string AliasB.h.held) "-3"
 eq "alias-first"     (string AliasA.big) "4000000000"
+
+// RELATIVE opens: a module reached through an earlier open, or through the
+// enclosing module, was matched as written and imported nothing
+module RelOuter =
+    type RelValue = { first : uint32 }
+    module RelChild =
+        type RelValue = { nested : float32 }
+module RelParent =
+    module Defs =
+        type RelValue = { local : int }
+    open Defs
+    type Host = { value : RelValue }
+    let v : Host = { value = { local = 23 } }
+open RelOuter
+open RelChild
+type RelHost = { value : RelValue }
+let relV : RelHost = { value = { nested = 0.5f } }
+eq "rel-nested" (sprintf "%.1f" relV.value.nested) "0.5"
+eq "rel-local"  (string RelParent.v.value.local) "23"
+
+// a CONSTRUCTOR let names the CLASS' type parameter
+type Dflt<'a>(x : 'a) =
+    let zero = Unchecked.defaultof<'a>
+    member _.Both = (x, zero)
+eq "ctor-let-tyvar" (sprintf "%A" (Dflt<int>(5)).Both) "(5, 0)"
 
 printfn "DONE tests=%d failures=%d" ntests failures

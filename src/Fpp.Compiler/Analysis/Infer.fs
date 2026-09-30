@@ -3176,6 +3176,8 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// (`HashMap<'K, 'V>(...)`) must resolve here — a fresh scope would
     /// disconnect them from the signature they name
     let mutable tyScope : Dict<string, Type> = dictNew<string, Type> ()
+    /// the enclosing class' type variables while one of its `let`s is typed
+    let mutable classLetScope : Dict<string, Type> option = None
 
     let retryBareStatics () : unit =
         // A BARE OVERLOADED STATIC used as a VALUE (`x |> AVal.map Value`)
@@ -8139,7 +8141,14 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         let vars = dictNew<string, Type> ()
         // a TOP-LEVEL binding owns the written-type-variable scope; a nested
         // let keeps its enclosing binding's scope, as F# scoping demands
-        if letDepth = 0 then tyScope <- vars
+        if letDepth = 0 then
+            // a CONSTRUCTOR `let` is top-level here but lives inside its class:
+            // `Unchecked.defaultof<'d>` names the CLASS' 'd, and a fresh scope
+            // minted a new one that nothing could ever settle
+            (match classLetScope with
+             | Some cv -> for k, v in dictPairs cv do dictSet vars k v
+             | None -> ())
+            tyScope <- vars
         else
             // SEED IT. The comment above was the intent; `vars` was fresh and
             // empty, so a nested let's WRITTEN type variable minted a brand
@@ -9368,7 +9377,19 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          dictSet unionCasesReg name (paramVarList (), prev @ [ (t.Text, comps) ])
                  | None -> ())
             | LetDecl ->
+                // CONSTRUCTOR code runs under the class' own context, as a
+                // member body does: `let size = Dimension.count
+                // (Unchecked.defaultof<'d>)` in `Fixed<'d, 'a when
+                // Dimension<'d>>` had no given to discharge it and was reported
+                // "still open", while the same call in a MEMBER compiled
+                let isStaticLet = tokensOf m |> List.exists (fun t -> t.Kind = Keyword && t.Text = "static")
+                let savedGivens = givens
+                if not isStaticLet then givens <- givens @ typeCons
+                if not isStaticLet then classLetScope <- Some vars
                 inferLet m |> ignore
+                classLetScope <- None
+                (if not isStaticLet && not (List.isEmpty typeCons) then solveWanted ())
+                givens <- savedGivens
                 // ... and the `static let` the members read: it is per
                 // instantiation for the same reason, and its scheme has to
                 // quantify the class' parameters or a member stamped at int

@@ -1,5 +1,23 @@
 # Working in this repo
 
+## An `open` path is RELATIVE, and a constructor `let` is inside its class
+
+Two scope bugs from one batch, both silent until a name collided:
+
+* `open Child` after `open Outer`, or `open Defs` inside its parent module,
+  injected the exports whose full path starts with `Child.` — as WRITTEN. The
+  export keys are full paths (`Outer.Child.Value`), so nothing came in and an
+  earlier `Value` kept answering (`Value vs Value@2`). The path is now resolved
+  first — latest open, then the enclosing module path, then as written — the
+  same order names are qualified in (`bases`).
+* a class-level `let` is typed by `inferLet` at depth 0, which starts a FRESH
+  written-type-variable scope. So `Unchecked.defaultof<'d>` in a constructor
+  let named a new `'d`, and `Dimension.count` over it was "still open". Members
+  never had this: `inferMember` seeds the class' variables. Constructor lets now
+  do too (`classLetScope`), and see the class' `when` context as givens. NOT
+  static lets — their class parameters are handled by the per-instantiation
+  static machinery, which wants them free.
+
 ## A class roots its VTABLE members, never its statics
 
 DCE parks a class' members on its constructor and wakes them when the

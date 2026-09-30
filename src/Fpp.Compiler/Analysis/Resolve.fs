@@ -1625,6 +1625,34 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                     |> String.concat "."
                 if dotted = "" then env
                 else
+                    // A RELATIVE open names a module through what is already
+                    // in scope: `open Child` after `open Outer`, or `open
+                    // Definitions` inside its parent `Parent`. The injection
+                    // below matches export keys by the FULL path, so the
+                    // spelled path has to become one first — matched as
+                    // written, `Child.` named nothing, nothing came in, and an
+                    // earlier `Value` silently kept answering (`Value vs
+                    // Value@2`). Latest open first, then the enclosing module
+                    // path, then the path as written.
+                    let moduleExists (m : string) : bool =
+                        let pre = m + "."
+                        let hit (tbl : Dict<string, Definition>) =
+                            dictPairs tbl |> List.exists (fun (k, _) ->
+                                k.StartsWith pre || k.StartsWith ("type " + pre))
+                        hit imports || hit ownExports
+                    let dotted =
+                        let rec prefixes (p : string) : string list =
+                            if p = "" then []
+                            else
+                                let i = p.LastIndexOf '.'
+                                if i < 0 then [ p ] else p :: prefixes (substr p 0 i)
+                        let viaOpens = List.rev (vecToList opens) |> List.map (fun o -> o + "." + dotted)
+                        let viaEnclosing = prefixes modulePath |> List.map (fun p -> p + "." + dotted)
+                        if moduleExists dotted && not (List.exists moduleExists (viaOpens @ viaEnclosing)) then dotted
+                        else
+                            match (viaOpens @ viaEnclosing) |> List.tryFind moduleExists with
+                            | Some full -> full
+                            | None -> dotted
                     vecAdd opens dotted
                     // F# temporal shadowing: an `open` injects the module's
                     // direct exports into the environment AT THIS POINT —

@@ -38,4 +38,20 @@ type Sink with
         | Fields [ (_, Items [ I n ]); (_, I c) ] -> name + ":" + string n + "/" + string c
         | _ -> "bad"
 let z = Sink.Put ("p", { data = [| 7 |]; count = 1 })
-printfn "%d %d | %d %d %d | %s" x.[0] x.[1] y.[0] y.[1] y.[2] z
+// the class' CONTEXT and TYPE VARIABLES reach its constructor `let`s: typed
+// in a fresh scope, `'d` below was a new variable and the dispatch "open"
+type N2 = | N2Tag
+type N3 = | N3Tag
+class Dimension<'d>
+    static count : 'd -> int
+instance Dimension<N2>
+    static count _ = 2
+instance Dimension<N3>
+    static count _ = 3
+type Fixed<'d, 'a when Dimension<'d>>(value : 'a) =
+    let size = Dimension.count (Unchecked.defaultof<'d>)
+    member x.Length = size
+    member x.Value = value
+let two = Fixed<N2, uint32>(4294967295u)
+let three = Fixed<N3, uint32>(17u)
+printfn "%d %d | %d %d %d | %s | %d %d %d" x.[0] x.[1] y.[0] y.[1] y.[2] z two.Length three.Length two.Value
