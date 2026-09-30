@@ -5814,7 +5814,16 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             currentClass <- name
             for m in memberNodes do
                 if not (isAbstract m) then
-                    for entry in liftMember m do vecAdd ownMembers entry
+                    for entry in liftMember m do
+                        vecAdd ownMembers entry
+                        // a STATIC member is called by name and never through
+                        // a vtable: its class must not root it (a NOTE, like
+                        // `$inline`; see Link's deadCodeEliminate). USER code
+                        // only: the prelude's static helper types (FloatFmt,
+                        // FormatOps, ShowOps) are called by the BACKENDS during
+                        // emission, after DCE — unrooted, the C backend called
+                        // functions that no longer existed and segfaulted
+                        if isStaticM m && path <> "(builtin)" then vecAdd decls (DExport (snd entry, "$staticmember"))
             // explicit interface implementations: same lifting, but they are
             // reached only through the vtable, never by name on the class
             for iname, ms in implNodes do

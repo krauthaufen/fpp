@@ -95,6 +95,7 @@ gates+=("interop-lowir-gate|$here/tooling/interop-lowir-gate.sh")
 gates+=("pinnable-lowir-gate|$here/tooling/pinnable-lowir-gate.sh")
 gates+=("hkt-gate|$here/tooling/hkt-gate.sh")
 gates+=("classconst-gate|$here/tooling/classconst-gate.sh")
+gates+=("staticclass-gate|$here/tooling/staticclass-gate.sh")
 gates+=("typewitness-gate|$here/tooling/typewitness-gate.sh")
 # arrays compare by REFERENCE through the generic route too — no fsi oracle
 # for this one, F# compares arrays structurally (DIVERGENCES.md)

@@ -674,8 +674,14 @@ let typeDeclsOf (path : string) (root : GreenNode) : GenTypeDecl list =
                 let nm = nameOf c
                 if nm <> "" then scope <- nm
             elif c.NodeKind = ModuleDef then
-                let nm = nameOf c
-                walk (if nm = "" then scope else nm) c
+                // the name is the DIRECT tokens only — every descendant token
+                // spelled `Nested.R.a.v.a.f.x.R.int.x` — and it NESTS inside
+                // the enclosing module (`Fpp.Base.Nested`)
+                let nm =
+                    c.Children
+                    |> List.choose (fun x -> match x with GToken t when t.Kind = Ident -> Some t.Text | _ -> None)
+                    |> String.concat "."
+                walk (if nm = "" then scope elif scope = "" then nm else scope + "." + nm) c
             else
                 walk scope c
                 // attributes decorate ONE declaration

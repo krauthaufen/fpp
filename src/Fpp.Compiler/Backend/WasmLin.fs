@@ -18854,7 +18854,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     // (markers live in decls0 — the reachability filter keeps only DLets)
     for d in decls0 do
         match d with
-        | DExport (v, nm) when nm <> "$jsimport" && nm <> "$inline" && not (nm.StartsWith "$classstatic:") && (dictTryFind st.Funcs (key v)).IsSome ->
+        | DExport (v, nm) when nm <> "$jsimport" && nm <> "$inline" && nm <> "$staticmember" && not (nm.StartsWith "$classstatic:") && (dictTryFind st.Funcs (key v)).IsSome ->
             exportFn m nm (fn v)
         | _ -> ()
     // runtime bodies

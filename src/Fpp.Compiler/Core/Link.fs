@@ -2504,6 +2504,19 @@ let deadCodeEliminate (decls : Decl list) : Decl list =
         | _ -> ()
     /// members waiting for their class to be constructed somewhere
     let onCtor = dictNew<string * int, (string * int) list> ()
+    // STATIC members are reached by name, never through a vtable, so the
+    // class roots none of them. A class with no identifiable constructor
+    // (`type Api = static member …`) otherwise demanded them all outright —
+    // including the CANONICAL copy of a constrained generic static, which can
+    // name an instance at `$ref` that exists nowhere: a stub nothing calls,
+    // and `--strict` rejected the program for it (the stamped clone that
+    // actually runs was correct).
+    let staticMember = dictNew<string * int, bool> ()
+    for d in decls do
+        match d with
+        | DExport (v, "$staticmember") -> dictSet staticMember (v.Path, v.Offset) true
+        | _ -> ()
+    let notStatic (k : string * int) = (dictTryFind staticMember k).IsNone
     /// did the members park on `cls`'s constructor?
     let parkOn (cls : string) (ms : (string * int) list) =
         match dictTryFind ctorKeys cls with
@@ -2516,14 +2529,14 @@ let deadCodeEliminate (decls : Decl list) : Decl list =
     for d in decls do
         match d with
         | DMembers (n, own) ->
-            let ms = own |> List.map (fun (_, v) -> v.Path, v.Offset)
+            let ms = own |> List.map (fun (_, v) -> v.Path, v.Offset) |> List.filter notStatic
             // records and DUs declare members too, and those are not reached
             // through a constructor function
             if not (dictTryFind classNames n).IsSome || not (parkOn n ms) then
                 for k in ms do demand k
         | DClass (n, _, own, impls) ->
             let ms =
-                (own |> List.map (fun (_, v) -> v.Path, v.Offset))
+                (own |> List.map (fun (_, v) -> v.Path, v.Offset) |> List.filter notStatic)
                 @ (impls
                    |> List.map (fun (_, mems) -> mems |> List.map (fun (_, v) -> v.Path, v.Offset))
                    |> List.concat)
@@ -2668,7 +2681,7 @@ let deadCodeEliminate (decls : Decl list) : Decl list =
         // nothing in the program names it. The `$inline` marker is NOT a
         // root — it is a note about a function, and pinning it would keep
         // every fully-inlined body alive forever.
-        | DExport (v, nm) -> if nm <> "$inline" && not (nm.StartsWith "$classstatic:") then demand (v.Path, v.Offset)
+        | DExport (v, nm) -> if nm <> "$inline" && nm <> "$staticmember" && not (nm.StartsWith "$classstatic:") then demand (v.Path, v.Offset)
         | _ -> ()
     let mutable i = 0
     while i < vecLen work do
@@ -2690,7 +2703,7 @@ let deadCodeEliminate (decls : Decl list) : Decl list =
         | DLet (_, v, _, ELam _) -> (dictTryFind keep (v.Path, v.Offset)).IsSome
         // a marker whose function died goes with it, or a later pass meets
         // a DExport naming nothing
-        | DExport (v, "$inline") -> (dictTryFind keep (v.Path, v.Offset)).IsSome
+        | DExport (v, "$inline") | DExport (v, "$staticmember") -> (dictTryFind keep (v.Path, v.Offset)).IsSome
         | DExport (v, nm) when nm.StartsWith "$classstatic:" -> (dictTryFind keep (v.Path, v.Offset)).IsSome
         | DExtern (v, _) -> (dictTryFind keep (v.Path, v.Offset)).IsSome
         // a value nobody reads, whose initializer cannot have an effect, does

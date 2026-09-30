@@ -1,5 +1,30 @@
 # Working in this repo
 
+## A class roots its VTABLE members, never its statics
+
+DCE parks a class' members on its constructor and wakes them when the
+construction is reachable; a class whose constructor it cannot identify roots
+every member outright. That fallback also rooted STATIC members, which no vtable
+ever reaches — and for a constrained generic static (`static member Value (x :
+'a[][]) when Pack<'a> = Pack.pack x`) the CANONICAL copy is a function that
+cannot exist: its body needs `Pack<$ref>`. The stamped clone that actually runs
+was correct, but the canonical stub survived and `--strict` rejected the program.
+A `let` of the same shape was fine, because nothing roots a let.
+
+Lower marks every USER static member with a `$staticmember` note (a NOTE like
+`$inline`: DCE, the optimizer's pin set and WasmLin's export section must all
+ignore it as an export), and the class rooting skips them. NOT the prelude's:
+its static helper types (`FloatFmt`, `FormatOps`, `ShowOps`) are called BY NAME
+by the backends during emission, after DCE, and the class rooting is what kept
+them — marked too, the C backend called functions that no longer existed and
+the native sweep's `comparison` segfaulted while wasm passed.
+
+A same-named ABBREVIATION in two modules is the other name-table lesson from the
+same batch: `type Word = …` was keyed by bare name, so `module B`'s field typed
+at `module A`'s Word. Aliases are also keyed by declaration now
+(`$aliasdecl:path:offset`), and expansion follows the resolver's binding of the
+written token before falling back to the name.
+
 ## A global's root slot must be decided on the SAME type as its storage
 
 A one-field `[<Struct>]` collapses to its field, so `{ Ns : int64 }` (and

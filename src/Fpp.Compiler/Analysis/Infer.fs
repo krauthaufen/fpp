@@ -2259,8 +2259,17 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 let t = st.Fresh ()
                 dictSet vars name t
                 t
-        let expandAlias (name : string) (args : Type list) : Type option =
-            match dictTryFind aliases name with
+        // THE DECLARATION THE RESOLVER BOUND wins over the bare name: two
+        // modules may each declare `type Word = …`, and the bare-name entry is
+        // whichever registered last — `module B`'s record field `value : Word`
+        // expanded to `module A`'s uint32.
+        let expandAliasAt (tok : Token option) (name : string) (args : Type list) : Type option =
+            let byDecl =
+                match tok |> Option.bind (fun t -> dictTryFind useDefs t.Offset) with
+                | Some d when d.Kind = Resolve.DefType ->
+                    dictTryFind aliases ("$aliasdecl:" + d.Path + ":" + string d.Offset)
+                | _ -> None
+            match (match byDecl with Some e -> Some e | None -> dictTryFind aliases name) with
             | Some (ps, body) when ps.Length = args.Length ->
                 let subst = dictNew<int, Type> ()
                 List.zip ps args |> List.iter (fun (p, a) -> dictSet subst p.Id a)
@@ -2273,6 +2282,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     | TApp (h, xs) -> TApp (go h, List.map go xs)
                 Some (go body)
             | _ -> None
+        let expandAlias (name : string) (args : Type list) : Type option = expandAliasAt None name args
         match n.NodeKind with
         | VarType ->
             (match tokensOf n |> List.tryFind (fun t -> t.Kind = Ident) with
@@ -2329,7 +2339,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             let nameTok =
                 tokensOf n |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
             let name = match nameTok with Some t -> t.Text | None -> "?"
-            (match expandAlias name [] with
+            (match expandAliasAt nameTok name [] with
              | Some t -> t
              | None ->
                  TCon ((match nameTok with
@@ -2349,7 +2359,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           match nameTok with
                           | Some t -> t.Text
                           | None -> "?"
-                      (match expandAlias name args with
+                      (match expandAliasAt nameTok name args with
                        | Some t -> t
                        | None ->
                            // an abbreviation applied at the WRONG argument
@@ -9141,6 +9151,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     vecToList tyParams
                     |> List.choose (fun t -> match prune t with TVar v -> Some v | _ -> None)
                 dictSet aliases name (paramVars, body)
+                (match tokensOf n |> List.tryFind (fun t -> t.Kind = Ident) with
+                 | Some nt -> dictSet aliases ("$aliasdecl:" + path + ":" + string nt.Offset) (paramVars, body)
+                 | None -> ())
             | None -> ()
         let paramVarList () =
             vecToList tyParams
@@ -10530,7 +10543,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                         match prune v with
                                         | TVar vr -> vecAdd ps vr
                                         | _ -> ()
-                        dictSet aliases nameTok.Text (vecToList ps, typeFromNode vars repr)
+                        let entry = (vecToList ps, typeFromNode vars repr)
+                        dictSet aliases nameTok.Text entry
+                        dictSet aliases ("$aliasdecl:" + path + ":" + string nameTok.Offset) entry
                     | _ -> ()
             elif n.NodeKind = ModuleDef then n.Children |> List.iter preScanAliases
     // every type name's arities, BEFORE anything reads a signature: the

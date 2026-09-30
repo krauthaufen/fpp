@@ -25,6 +25,8 @@
 //    element type — it is now chosen within its binding
 //  * `[|-1;2|]` (no space after `[|`) parsed as a list: the lexer read `|-`
 //    as one operator
+//  * `type Word = int` in module B expanded to module A's `type Word =
+//    uint32`: abbreviations were keyed by bare name
 module Core_libgaps3
 
 let mutable ntests = 0
@@ -154,5 +156,16 @@ eq "neg-float"   (string [|-1.5; 2.0|].[0]) "-1.5"
 eq "neg-var"     (string [|-negVar|].[0]) "-4"
 eq "neg-pattern" (string (arrPat [|-1; 5|])) "5"
 eq "empty-array" (string (arrPat [||])) "0"
+
+// same-named ABBREVIATIONS in two modules: each module's uses mean its own
+module AliasA =
+    type Word = uint32
+    let big : Word = 4000000000u
+module AliasB =
+    type Word = int
+    type Holder = { held : Word }
+    let h : Holder = { held = -3 }
+eq "alias-local"     (string AliasB.h.held) "-3"
+eq "alias-first"     (string AliasA.big) "4000000000"
 
 printfn "DONE tests=%d failures=%d" ntests failures

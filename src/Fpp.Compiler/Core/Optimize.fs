@@ -276,7 +276,7 @@ let uncurryTupleArgs (decls : Decl list) : Decl list =
         | DExtern (v, _) -> dictSet pinned (v.Path, v.Offset) true
         // the `$inline` marker is a hint, not an export — it must not pin
         // its function against the shim rewrite
-        | DExport (v, nm) -> if nm <> "$inline" then dictSet pinned (v.Path, v.Offset) true
+        | DExport (v, nm) -> if nm <> "$inline" && nm <> "$staticmember" then dictSet pinned (v.Path, v.Offset) true
         | _ -> ()
     let candInfo = dictNew<string * int, string * (VarId * Scheme) list * Scheme> ()
     for d in decls do
