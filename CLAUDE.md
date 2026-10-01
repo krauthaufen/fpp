@@ -1,5 +1,26 @@
 # Working in this repo
 
+## A type's own name inside its own declaration means THIS instantiation
+
+Two more of the same shape, both stamped at `obj` and stubbed:
+
+* `new() = Fixed(Unchecked.defaultof<'a>)` — a secondary constructor's body
+  was typed and DISCARDED, so the delegated call's fresh `'d` was never the
+  class' `'d`. Its result is now unified with the self type (and the body sees
+  the class' context as givens).
+* `V3<int>.ZeroV` — the written type arguments pinned the class parameters
+  in the substitution, but the static's type `unit -> V3<'b>` is written in
+  its OWN variable. A static PROPERTY of `T` returning `T` returns the written
+  `T<args>` — only a property: a static taking arguments may be generic in its
+  own right (`T<'a>.Map : … -> T<'b>`), and pinning those broke the adaptive
+  port ("ElementOperation<'a> would contain itself").
+
+Also from the audit: a two-index indexer target `g.[c.X, c.Y] <- v` was
+classified as a FIELD write (the last identifier is the `Y` inside the
+brackets), and a tupled accessor `get (i, j)` dropped its binders when its
+parameter needed destructuring — accessors now use `paramBindsFull` as plain
+members do. `GCCollectionMode` was simply missing from the prelude.
+
 ## An `open` path is RELATIVE, and a constructor `let` is inside its class
 
 Two scope bugs from one batch, both silent until a name collided:

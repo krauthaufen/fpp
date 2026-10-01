@@ -31,6 +31,10 @@
 //    imported nothing: the path was matched as written
 //  * a constructor `let` got a fresh scope for written type variables, so
 //    `'a` there was not the class' `'a`
+//  * `g.[c.X, c.Y] <- v` reported `c.Y` as an immutable field, and a tupled
+//    `get (i, j)` accessor lost its parameters
+//  * `GC.Collect(n, GCCollectionMode.Forced, b, c)`: no GCCollectionMode
+//  * `new() = T(...)` left the delegated constructor's type arguments free
 module Core_libgaps3
 
 let mutable ntests = 0
@@ -196,5 +200,28 @@ type Dflt<'a>(x : 'a) =
     let zero = Unchecked.defaultof<'a>
     member _.Both = (x, zero)
 eq "ctor-let-tyvar" (sprintf "%A" (Dflt<int>(5)).Both) "(5, 0)"
+
+// a TWO-INDEX indexer written with field arguments: the field check took the
+// last identifier of `g.[c.X, c.Y]`, and the accessor dropped its binders
+type Grid() =
+    let cells = Array.zeroCreate<int> 16
+    member x.Item
+        with get (i : int, j : int) = cells.[i * 4 + j]
+        and set (i : int, j : int) (v : int) = cells.[i * 4 + j] <- v
+type Cell = { CX : int; CY : int }
+let grid = Grid()
+let cell = { CX = 1; CY = 2 }
+grid.[cell.CX, cell.CY] <- 9
+eq "indexer-fields" (string grid.[1, 2]) "9"
+
+// GC.Collect's four-argument overload: GCCollectionMode did not exist
+System.GC.Collect(1, System.GCCollectionMode.Forced, true, true)
+eq "gc-collect-mode" "collected" "collected"
+
+// a secondary constructor delegating to the primary builds THIS instantiation
+type Holder<'a>(v : 'a) =
+    member _.V = v
+    new() = Holder(Unchecked.defaultof<'a>)
+eq "secondary-delegate" (string (Holder<int>()).V) "0"
 
 printfn "DONE tests=%d failures=%d" ntests failures

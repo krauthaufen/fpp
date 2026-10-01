@@ -6964,6 +6964,16 @@ type GCRoot =
             gcRootFreed.Add h
     static member IsAllocated (h : int) : bool = h >= 0
 
+/// .NET's collection mode, for GC.Collect's four-argument overload. Every
+/// collection here is full and compacting, so the value is accepted and
+/// ignored — but it has to EXIST: unresolved, `System.GCCollectionMode.Forced`
+/// stubbed the enclosing function and the call trapped
+type GCCollectionMode =
+    | Default = 0
+    | Forced = 1
+    | Optimized = 2
+    | Aggressive = 3
+
 type GC =
 #if NATIVE
     /// no heap object or static points at x: the caller's stack holds the

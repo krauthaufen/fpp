@@ -6284,6 +6284,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           let isRecordField =
                               l.NodeKind = DotExpr
                               && not isArrayIndex
+                              // an INDEXED target is never a field write: the
+                              // last identifier of `image.[p.X, p.Y]` is the Y
+                              // INSIDE the brackets, and `p.Y` was then
+                              // reported as an immutable field being assigned
+                              && not (nodesOf l |> List.exists (fun m -> m.NodeKind = ListExpr))
                               && (match Green.tokens (GNode l) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
                                   | Some t -> (dictTryFind recordFieldTargets t.Offset).IsSome
                                   | None -> false)
@@ -7325,6 +7330,30 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                  fi.Params staticArgs
                          vecAdd memberSitesRaw (name.Offset, tn)
                          let declared = substVars subst fi.FieldType
+                         // `V3<int>.ZeroV` WROTE the type's arguments, and a
+                         // static PROPERTY of V3 returning a V3 returns THAT V3: the
+                         // member's own variable in `unit -> V3<'b>` is the
+                         // type's parameter, as in F#. Pinning only the class
+                         // parameters left it free and the stamp read
+                         // `ZeroV$obj$int` — Zero at obj, a stub.
+                         // ONLY a no-argument static (a property, `unit -> T<…>`):
+                         // a static TAKING arguments may be generic in its own
+                         // right — `T<'a>.Map : … -> T<'b>` returns another
+                         // instantiation, and pinning it broke the adaptive port
+                         (if not (List.isEmpty staticArgs) then
+                             let res =
+                                 match prune declared with
+                                 | TFun (d, r) when (match prune d with TCon ("unit", []) -> true | _ -> false) -> Some (prune r)
+                                 | TFun _ -> None
+                                 | t -> Some t
+                             match res with
+                             | None -> ()
+                             | Some res ->
+                             match res with
+                             | TCon (rn, rargs) when (rn = tn || arityName rn (List.length rargs) = tn)
+                                                     && List.length rargs = List.length staticArgs ->
+                                 List.iter2 (unifyAt name.Offset) rargs staticArgs
+                             | _ -> ())
                          // the declared `when` context is this use's
                          // obligation, under the same substitution
                          for c in fi.Constraints do
@@ -9446,8 +9475,29 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     | [] -> tUnit
                     | [ one ] -> one
                     | many -> TTuple many
-                for b in nodesOf m do
-                    if isExprish b.NodeKind then exprType (GNode b) |> ignore
+                // A secondary constructor BUILDS THIS TYPE AT ITS OWN
+                // ARGUMENTS: `new() = Fixed(Unchecked.defaultof<'a>)` delegates
+                // to the primary, and that call's fresh `'d` is the class' 'd.
+                // Typed and discarded, it was left free, stamped at obj, and
+                // `Dimension.count` at obj was a stub. Under the class' context,
+                // as constructor `let`s are.
+                let savedGivens = givens
+                givens <- givens @ typeCons
+                let bodyTys =
+                    nodesOf m
+                    |> List.filter (fun b -> isExprish b.NodeKind)
+                    |> List.map (fun b -> b, exprType (GNode b))
+                (match List.tryLast bodyTys with
+                 | Some (b, bt) ->
+                     (match prune bt, prune selfTy with
+                      | TCon (bn, bargs), TCon (sn, sargs) when bn = sn && List.length bargs = List.length sargs ->
+                          (match Green.tokens (GNode b) |> List.tryHead with
+                           | Some bt0 -> unifyAt bt0.Offset bt selfTy
+                           | None -> ())
+                      | _ -> ())
+                 | None -> ())
+                (if not (List.isEmpty typeCons) then solveWanted ())
+                givens <- savedGivens
                 let ctorTy = TFun (argTy, selfTy)
                 let csch = { Quantified = ctorQuantified (vecToList tyParams) ctorTy; Constraints = typeCons; Body = ctorTy }
                 // With no primary constructor the FIRST `new` is what the

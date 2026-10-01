@@ -52,6 +52,16 @@ type Fixed<'d, 'a when Dimension<'d>>(value : 'a) =
     let size = Dimension.count (Unchecked.defaultof<'d>)
     member x.Length = size
     member x.Value = value
+    new() = Fixed(Unchecked.defaultof<'a>)
 let two = Fixed<N2, uint32>(4294967295u)
+let twoDefault = Fixed<N2, uint32>()
+// an explicit type argument on a constrained STATIC: `V3<int>.ZeroV`
+// stamped `$obj$int` (Zero at obj, a stub) — the member's own variable in
+// `unit -> V3<'b>` is the type's parameter
+[<Struct>]
+type Vz<'a> =
+    { X : 'a; Y : 'a }
+    static member ZeroV when Num<'a> = { X = Zero; Y = Zero }
+let vz = Vz<int>.ZeroV
 let three = Fixed<N3, uint32>(17u)
-printfn "%d %d | %d %d %d | %s | %d %d %d" x.[0] x.[1] y.[0] y.[1] y.[2] z two.Length three.Length two.Value
+printfn "%d %d | %d %d %d | %s | %d %d %d | %d | %d %d" x.[0] x.[1] y.[0] y.[1] y.[2] z two.Length three.Length two.Value twoDefault.Length vz.X vz.Y

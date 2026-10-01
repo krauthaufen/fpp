@@ -4916,10 +4916,14 @@ let lower (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         nodesOf acc
                         |> List.filter (fun p -> isPatKind p.NodeKind)
                         |> List.filter (fun p -> not (List.isEmpty (Green.tokens (GNode p) |> List.filter (fun t -> t.Kind = Ident))))
-                    let binds =
+                    // a TUPLED accessor (`get (i : int, j : int)`, a two-index
+                    // indexer) is a structured parameter: destructure it as a
+                    // plain member does. Dropping the binders left `i` and `j`
+                    // unbound and the accessor a stub
+                    let binds, body =
                         match paramBinds ps with
-                        | bs, [] -> bs
-                        | _, _ -> []
+                        | bs, [] -> bs, body
+                        | _, _ -> paramBindsFull ps body
                     vecAdd decls (DLet (false, varIdOf d, sch, ELam (selfBind :: binds, body)))
                     // the SETTER surfaces too — as `set_P`, which is the name
                     // an interface's settable property dispatches through
