@@ -119,6 +119,64 @@ let workspaceTests =
     ]
 
 [<Tests>]
+let diagnosticQualityTests =
+    testList "diagnostic quality" [
+        test "a diagnostic spans its whole token" {
+            let ws = Workspace()
+            ws.SetFileText "t.fpp" "module T\nlet h = undefinedThing 3\n"
+            match ws.Diagnostics "t.fpp" |> List.filter (fun d -> d.Message.Contains "undefinedThing") with
+            | d :: _ -> Expect.equal (d.EndCol - d.Col) 14 "the whole identifier"
+            | [] -> failtest "no unbound-value diagnostic"
+        }
+        test "incomplete matches warn, with F#'s example value, and complete ones do not" {
+            let ws = Workspace()
+            ws.SetFileText "t.fpp" (String.concat "\n" [
+                "module T"
+                "type Shape = Circle of float | Square of float | Tri"
+                "let a (o : int option) = match o with Some x -> x"
+                "let b (s : Shape) = match s with Circle r -> r | Square s -> s"
+                "let c (s : Shape) = match s with Circle r -> r | Square s -> s | Tri -> 0.0"
+                "let g (o : int option option) = match o with Some (Some x) -> x | Some None -> 0 | None -> 1"
+                "let h (o : int option option) = match o with Some (Some x) -> x | None -> 1"
+                "let k (o : int option) = match o with Some x when x > 0 -> x | None -> 0"
+                "let m = function Some x -> x | None -> 0"
+                "" ])
+            let warns =
+                ws.Warnings "t.fpp"
+                |> List.map (fun d -> d.Line, d.Message)
+            Expect.equal (List.map fst warns) [ 2; 3; 6; 7 ] "exactly the incomplete ones"
+            Expect.stringContains (snd warns.[0]) "'None'" "the missing case"
+            Expect.stringContains (snd warns.[1]) "'Tri'" "the missing case"
+            Expect.stringContains (snd warns.[2]) "'Some (None)'" "a nested missing case"
+            Expect.isEmpty (ws.Diagnostics "t.fpp" |> List.filter (fun d -> d.Severity = 1)) "and no errors"
+        }
+        test "the incremental check answers what a fresh check answers" {
+            let texts =
+                [ "a.fpp", "module A\ntype R = { V : int }\nlet mk (n : int) : R = { V = n }\n"
+                  "b.fpp", "module B\nopen A\nlet twice (r : R) = mk (r.V * 2)\n"
+                  "c.fpp", "module C\nopen A\nopen B\nlet z = (twice (mk 21)).V\nlet bad : string = z\n" ]
+            let inc = Workspace()
+            inc.SetIncremental true
+            for p, t in texts do inc.SetFileText p t
+            inc.SetProjectFiles (List.map fst texts)
+            let render (ws : Workspace) =
+                [ for p, _ in texts do
+                    for d in ws.Diagnostics p do
+                        yield sprintf "%s %d:%d %s" p d.Line d.Col d.Message
+                    yield sprintf "%s hover %A" p (ws.HoverAt p 30) ]
+            render inc |> ignore
+            // edit the LAST file, then the FIRST, comparing each time
+            for p, edit in [ "c.fpp", "module C\nopen A\nopen B\nlet z = (twice (mk 21)).V\nlet ok : int = z\n"
+                             "a.fpp", "module A\ntype R = { V : int }\nlet mk (n : int) : R = { V = n + 1 }\n" ] do
+                inc.SetFileText p edit
+                let fresh = Workspace()
+                for q, _ in texts do fresh.SetFileText q (inc.FileText q)
+                fresh.SetProjectFiles (List.map fst texts)
+                Expect.equal (render inc) (render fresh) ("identical after editing " + p)
+        }
+    ]
+
+[<Tests>]
 let lspTests =
     testList "lsp server" [
         test "protocol round-trips a message" {
@@ -157,6 +215,25 @@ let lspTests =
                 JsonNode.Parse """{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///t.fpp","version":2},"contentChanges":[{"text":"let x = 1\n"}]}}"""
             match server.Handle changed with
             | [ note ] -> Expect.equal (note.["params"].["diagnostics"].AsArray().Count) 0 "clean now"
+            | _ -> failtest "expected one notification"
+        }
+        test "deferred diagnostics: edits mark, the flush publishes every open document once" {
+            let ws = Workspace()
+            ws.SetIncremental true
+            let server = Fpp.Lsp.Server.Server(ws)
+            server.SetDeferDiagnostics true
+            let opened (uri : string) (text : string) =
+                JsonNode.Parse ("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\",\"languageId\":\"fpp\",\"version\":1,\"text\":" + System.Text.Json.JsonSerializer.Serialize text + "}}}")
+            Expect.isEmpty (server.Handle (opened "file:///a.fpp" "module A\nlet x = 1\n")) "didOpen defers"
+            Expect.isEmpty (server.Handle (opened "file:///b.fpp" "module B\nlet y : int = \"s\"\n")) "didOpen defers"
+            Expect.isTrue server.Dirty "a flush is owed"
+            let first = server.FlushDiagnostics ()
+            Expect.equal (List.length first) 2 "both open documents published"
+            Expect.isFalse server.Dirty "flushed"
+            Expect.isEmpty (server.FlushDiagnostics ()) "an unchanged list is not resent"
+            let closed = JsonNode.Parse """{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///b.fpp"}}}"""
+            match server.Handle closed with
+            | [ note ] -> Expect.equal (note.["params"].["diagnostics"].AsArray().Count) 0 "closing clears its markers"
             | _ -> failtest "expected one notification"
         }
         test "documentSymbol returns the outline" {

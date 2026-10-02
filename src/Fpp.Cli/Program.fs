@@ -129,6 +129,9 @@ let private check (strict : bool) (defines : string list) (files : string list) 
         for d in ws.Diagnostics f do
             errors <- errors + 1
             printfn "%s:%d:%d: error: %s" d.Path (d.Line + 1) (d.Col + 1) d.Message
+        // warnings are shown and never fail the check
+        for d in ws.Warnings f do
+            printfn "%s:%d:%d: warning: %s" d.Path (d.Line + 1) (d.Col + 1) d.Message
     if errors > 0 then 1
     elif not strict then 0
     else

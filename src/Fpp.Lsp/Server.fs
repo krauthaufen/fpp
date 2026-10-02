@@ -62,8 +62,21 @@ type Server(ws : Workspace) =
     /// project files already loaded, so a second file from the same project
     /// does not reload it
     let loadedProjects = System.Collections.Generic.HashSet<string>()
+    /// documents the editor has open: an edit in one file can change another
+    /// file's diagnostics, so every open one is republished after a change
+    let openDocs = System.Collections.Generic.HashSet<string>()
+    /// what was last sent per document, so an unchanged list is not resent
+    let lastSent = System.Collections.Generic.Dictionary<string, string>()
+    /// set by the stdio loop: edits only MARK diagnostics stale, and the loop
+    /// publishes once the input has gone quiet (`FlushDiagnostics`). Off, an
+    /// edit answers with its diagnostics at once (the tests' contract).
+    let mutable deferDiagnostics = false
+    let mutable dirty = false
 
     member _.ExitRequested = exitRequested
+    member _.SetDeferDiagnostics (on : bool) = deferDiagnostics <- on
+    /// is a diagnostics publication owed?
+    member _.Dirty = dirty
 
     /// Make sure `path` is checked in its project's compile order. An editor
     /// opens a file, never a project, so the project has to be found from
@@ -80,12 +93,15 @@ type Server(ws : Workspace) =
                 ws.LoadProject proj |> ignore
             | _ -> ()
 
-    member private _.PublishDiagnostics (path : string) : JsonNode =
+    member private this.PublishDiagnostics (path : string) : JsonNode =
+        this.PublishDiagnosticsList path (ws.AllDiagnostics path)
+
+    member private _.PublishDiagnosticsList (path : string) (ds : DiagnosticInfo list) : JsonNode =
         let diags =
-            ws.Diagnostics path
+            ds
             |> List.map (fun d ->
                 jobj [ "range", range d.Line d.Col d.EndLine d.EndCol
-                       "severity", jint 1
+                       "severity", jint d.Severity
                        "source", jstr "fpp"
                        "message", jstr d.Message ])
         jobj [ "jsonrpc", jstr "2.0"
@@ -109,6 +125,21 @@ type Server(ws : Workspace) =
         if p.EndsWith "/stdlib/prelude.fpp" || p.EndsWith "\\stdlib\\prelude.fpp" then
             Fpp.Builtin.path
         else p
+
+    /// Diagnostics for every OPEN document whose list changed since it was
+    /// last sent. Called by the stdio loop when the input goes quiet.
+    member this.FlushDiagnostics () : JsonNode list =
+        dirty <- false
+        [ for p in Seq.toList openDocs do
+            let ds = ws.AllDiagnostics p
+            let key =
+                ds |> List.map (fun d -> sprintf "%d:%d:%d:%d:%d:%s" d.Line d.Col d.EndLine d.EndCol d.Severity d.Message)
+                   |> String.concat "\n"
+            match lastSent.TryGetValue p with
+            | true, prev when prev = key -> ()
+            | _ ->
+                lastSent.[p] <- key
+                yield this.PublishDiagnosticsList p ds ]
 
     /// Handle one incoming message; returns the messages to send back.
     member this.Handle (msg : JsonNode) : JsonNode list =
@@ -144,7 +175,11 @@ type Server(ws : Workspace) =
             // in the compile order rather than being appended
             this.EnsureProject path
             ws.SetFileText path ((fld doc "text").GetValue<string>())
-            [ this.PublishDiagnostics path ]
+            openDocs.Add path |> ignore
+            if deferDiagnostics then
+                dirty <- true
+                []
+            else [ this.PublishDiagnostics path ]
         | "textDocument/didChange" ->
             let rawPath = Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>())
             if this.MapPath rawPath = Fpp.Builtin.path then []
@@ -153,8 +188,16 @@ type Server(ws : Workspace) =
             let changes = (fld ps "contentChanges").AsArray()
             if changes.Count > 0 then
                 ws.SetFileText path ((fld changes.[changes.Count - 1] "text").GetValue<string>())
-            [ this.PublishDiagnostics path ]
-        | "textDocument/didClose" -> []
+            if deferDiagnostics then
+                dirty <- true
+                []
+            else [ this.PublishDiagnostics path ]
+        | "textDocument/didClose" ->
+            // a closed document's markers are cleared, not left stale
+            let path = Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>())
+            openDocs.Remove path |> ignore
+            lastSent.Remove path |> ignore
+            [ this.PublishDiagnosticsList path [] ]
         | "textDocument/documentSymbol" ->
             let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
             respond (this.Symbols path)

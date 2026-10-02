@@ -149,6 +149,10 @@ let mutable private instGen = 0
 /// re-checks this: any instance registered since invalidates it.
 let instGeneration () : int = instGen
 
+/// A table's contents were REPLACED wholesale (an incremental check restored
+/// a snapshot): every cached index and selection is stale.
+let invalidateIndex () : unit = instGen <- instGen + 1
+
 let addInstance (t : Tables) (i : InstanceDef) : unit =
     instGen <- instGen + 1
     match dictTryFind t.Instances i.Class with

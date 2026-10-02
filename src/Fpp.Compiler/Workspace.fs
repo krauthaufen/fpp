@@ -28,7 +28,9 @@ type DiagnosticInfo =
       Col : int
       EndLine : int
       EndCol : int
-      Message : string }
+      Message : string
+      /// 1 error, 2 warning (the LSP's own numbering)
+      Severity : int }
 
 type OutlineItem =
     { Name : string
@@ -323,6 +325,72 @@ module private BuiltinCache =
 module private WasmLinGate =
     let gate = obj ()
 
+/// THE INCREMENTAL PROJECT CHECK. Files are checked in compile order, each
+/// one reading and extending a set of project-wide tables. A snapshot of
+/// those tables BEFORE each file lets an edit restart from the first changed
+/// file instead of from the top: everything before it is reused as it was.
+module private Chain =
+    type Snap =
+        { SImports : Fpp.Prelude.Dict<string, Analysis.Resolve.Definition>
+          SSchemes : Fpp.Prelude.Dict<string, Analysis.Types.Scheme>
+          SAliases : Fpp.Prelude.Dict<string, Analysis.Types.Var list * Analysis.Types.Type>
+          SFields : Fpp.Prelude.Dict<string, Analysis.Infer.FieldInfo>
+          SIfaces : Fpp.Prelude.Dict<string, (string * int) list>
+          SBases : Fpp.Prelude.Dict<string, Analysis.Types.Var list * Analysis.Types.Type>
+          SImpls : Fpp.Prelude.Dict<string, string list>
+          SImplTys : Fpp.Prelude.Dict<string, (Analysis.Types.Var list * Analysis.Types.Type) list>
+          SStructTypes : Fpp.Prelude.Dict<string, bool>
+          SCtors : Fpp.Prelude.Dict<string, (int * Analysis.Types.Scheme) list>
+          SClasses : Analysis.Classes.Tables
+          SMembers : Fpp.Prelude.Dict<string, Analysis.Resolve.Definition> }
+
+    /// one checked file: the tables as they stood BEFORE it, and its outputs
+    type Entry =
+        { EPath : string
+          EText : string
+          ESnap : Snap
+          ETree : Parser.ParseResult
+          EBind : Analysis.Resolve.BindResult
+          EInfer : Analysis.Infer.InferResult
+          ECe : (int * string) list }
+
+    let copyDict (src : Fpp.Prelude.Dict<'k, 'v>) : Fpp.Prelude.Dict<'k, 'v> =
+        let d = dictNew<'k, 'v> ()
+        for k, v in dictPairs src do dictSet d k v
+        d
+
+    /// refill `dst` from `src` IN PLACE: the check's closures hold `dst`
+    let refill (dst : Fpp.Prelude.Dict<'k, 'v>) (src : Fpp.Prelude.Dict<'k, 'v>) : unit =
+        dictClear dst
+        for k, v in dictPairs src do dictSet dst k v
+
+    let copyVecDict (src : Fpp.Prelude.Dict<string, Fpp.Prelude.Vec<'a>>) : Fpp.Prelude.Dict<string, Fpp.Prelude.Vec<'a>> =
+        let d = dictNew<string, Fpp.Prelude.Vec<'a>> ()
+        for k, v in dictPairs src do
+            let nv = vecNew<'a> ()
+            for x in vecToList v do vecAdd nv x
+            dictSet d k nv
+        d
+
+    /// the class tables' own copy: instance and type-path VECTORS are mutated
+    /// as files register, so each snapshot owns its vectors
+    let copyTables (t : Analysis.Classes.Tables) : Analysis.Classes.Tables =
+        { Classes = copyDict t.Classes
+          Instances = copyVecDict t.Instances
+          MemberOwner = copyDict t.MemberOwner
+          TypePaths = copyVecDict t.TypePaths
+          LogPicks = copyDict t.LogPicks
+          PickLog = Fpp.Prelude.vecNew<string> () }
+
+    let refillTables (dst : Analysis.Classes.Tables) (src : Analysis.Classes.Tables) : unit =
+        refill dst.Classes src.Classes
+        refill dst.Instances (copyVecDict src.Instances)
+        refill dst.MemberOwner src.MemberOwner
+        refill dst.TypePaths (copyVecDict src.TypePaths)
+        // the instance index is keyed by class and a GLOBAL generation, not
+        // by table — restored contents must invalidate it
+        Analysis.Classes.invalidateIndex ()
+
 type Workspace() =
     let db = Db()
     /// What a computation expression asked its builder for and did not get,
@@ -331,6 +399,14 @@ type Workspace() =
     /// diagnostics, because the rewrite's own tokens are synthetic and the
     /// missing-member check deliberately ignores those.
     let ceDiagsByPath = dictNew<string, Fpp.Prelude.Vec<int * string>> ()
+    /// the incremental chain (see `Chain`) — kept only when `Incremental` is
+    /// on: a one-shot build would pay a snapshot per file for nothing
+    let mutable incremental = false
+    let mutable chain : Chain.Entry list = []
+    /// what every file's check depends on besides the files before it; any
+    /// change here invalidates the whole chain
+    let mutable chainKey : string list * (string * string) list * Parser.ApDef list * (string * string * string) list =
+        ([], [], [], [])
     // the ORACLE's view by default — the LSP and the tests see #if WASM
     // code; the CLI overrides per build target
     let mutable defines : string list = [ "WASM" ]
@@ -415,6 +491,12 @@ type Workspace() =
     member _.Db = db
 
     /// Set the compile order explicitly (CLI: argument order).
+    /// keep the per-file chain so an edit re-checks from the first changed
+    /// file onward (the language server); a one-shot build leaves it off
+    member _.SetIncremental (on : bool) : unit =
+        incremental <- on
+        if not on then chain <- []
+
     member _.SetProjectFiles (paths : string list) : unit =
         db.SetInput "project" "" (box paths)
 
@@ -486,7 +568,14 @@ type Workspace() =
     /// Scanned from the parse trees (attribute + member are green nodes), so
     /// no inference and no cycle. A memo over the file texts.
     member private this.CustomOpSeed () : (string * string * string) list =
+        // PER FILE, then concatenated: an edit rescans one tree, and an edit
+        // that declares no custom operation leaves the seed EQUAL, so early
+        // cutoff keeps every other file's parse
         db.MemoT "customopseed" "" (fun () ->
+            this.ProjectFiles |> List.collect (fun pth -> this.CustomOpsIn pth))
+
+    member private this.CustomOpsIn (pth : string) : (string * string * string) list =
+        db.MemoT "customops" pth (fun () ->
             let out = vecNew<string * string * string> ()
             let rec scan (curType : string) (g : Green) : unit =
                 match g with
@@ -535,14 +624,24 @@ type Workspace() =
                         | GNode _ -> scan ty c
                         | GToken _ -> ()
                 | GNode n -> for c in n.Children do scan curType c
-            for pth in this.ProjectFiles do scan "" (GNode (this.ParseRaw pth).Root)
+            scan "" (GNode (this.ParseRaw pth).Root)
             vecToList out)
 
     member private this.ApSeed () : Parser.ApDef list =
+        // PER FILE, like the custom-operation seed: relexing every file on
+        // every keystroke was most of an edit's latency, and an edit that
+        // defines no active pattern now leaves the seed equal
         db.MemoT "apseed" "" (fun () ->
             let fromFiles =
                 this.ProjectFiles
-                |> List.collect (fun p -> Parser.scanActivePatterns (this.FileText p))
+                |> List.collect (fun p -> this.ActivePatternsIn p)
+            fromFiles @ this.LibActivePatterns ())
+
+    member private this.ActivePatternsIn (p : string) : Parser.ApDef list =
+        db.MemoT "apdefs" p (fun () -> Parser.scanActivePatterns (this.FileText p))
+
+    member private this.LibActivePatterns () : Parser.ApDef list =
+        db.MemoT "apseedlibs" "" (fun () ->
             let fromLibs =
                 this.Libraries
                 |> List.collect (fun (_, text) ->
@@ -562,9 +661,9 @@ type Workspace() =
                                   Parser.ApParams = 0 })
                         else []))
             if System.Environment.GetEnvironmentVariable "FPP_APSEED_DBG" = "1" then
-                for r in fromFiles @ fromLibs do
+                for r in fromLibs do
                     eprintfn "APSEED %s -> %s idx=%d n=%d partial=%b params=%d" r.ApCase r.ApFn r.ApIndex r.ApCount r.ApPartial r.ApParams
-            fromFiles @ fromLibs)
+            fromLibs)
 
     member this.ParseRaw (path : string) : Parser.ParseResult =
         db.MemoT "parse" path (fun () ->
@@ -691,7 +790,61 @@ type Workspace() =
             let mutable tResolve = 0
             let mutable tInfer = 0
             let slowest = vecNew<string * int> ()
-            for path in this.ProjectFiles do
+            // ---- the incremental restart point ------------------------------
+            let files = this.ProjectFiles
+            let key = (defines, this.Libraries, this.ApSeed (), this.CustomOpSeed ())
+            let usable = if incremental && key = chainKey then chain else []
+            // the leading files whose path and text are unchanged
+            let rec common (es : Chain.Entry list) (ps : string list) (n : int) : int =
+                match es, ps with
+                | e :: es2, p :: ps2 when e.EPath = p && e.EText = this.FileText p -> common es2 ps2 (n + 1)
+                | _ -> n
+            let k0 = common usable files 0
+            // the snapshot BEFORE file k is the one to restart from; with every
+            // cached file unchanged there is no "before" past the end, so the
+            // last one is re-checked
+            let k = if k0 > 0 && k0 >= List.length usable then k0 - 1 else k0
+            let reused = List.truncate k usable
+            if k > 0 then
+                for e in reused do
+                    dictSet trees e.EPath e.ETree
+                    dictSet results e.EPath (e.EBind, e.EInfer)
+                    let v = vecNew<int * string> ()
+                    for d in e.ECe do vecAdd v d
+                    dictSet ceDiagsByPath e.EPath v
+                let sn = (List.item k usable).ESnap
+                Chain.refill imports sn.SImports
+                Chain.refill schemes sn.SSchemes
+                Chain.refill aliases sn.SAliases
+                Chain.refill fields sn.SFields
+                Chain.refill ifaces sn.SIfaces
+                Chain.refill bases sn.SBases
+                Chain.refill impls sn.SImpls
+                Chain.refill implTys sn.SImplTys
+                Chain.refill structTypes sn.SStructTypes
+                Chain.refill ctors sn.SCtors
+                Chain.refillTables classes sn.SClasses
+                Chain.refill members sn.SMembers
+            let fresh = vecNew<Chain.Entry> ()
+            for path in List.skip k files do
+                let snap =
+                    if not incremental then None
+                    else
+                        Some { Chain.SImports = Chain.copyDict imports
+                               Chain.SSchemes = Chain.copyDict schemes
+                               Chain.SAliases = Chain.copyDict aliases
+                               Chain.SFields = Chain.copyDict fields
+                               Chain.SIfaces = Chain.copyDict ifaces
+                               Chain.SBases = Chain.copyDict bases
+                               Chain.SImpls = Chain.copyDict impls
+                               Chain.SImplTys = Chain.copyDict implTys
+                               Chain.SStructTypes = Chain.copyDict structTypes
+                               Chain.SCtors = Chain.copyDict ctors
+                               Chain.SClasses = Chain.copyTables classes
+                               Chain.SMembers = Chain.copyDict members }
+                // a CE diagnostic belongs to THIS check of the file: left from
+                // an earlier one it stuck after the error was fixed
+                dictSet ceDiagsByPath path (vecNew<int * string> ())
                 let raw = this.ParseRaw path
                 // The PROBE. A computation expression's shape depends on what
                 // its builder declares — `Run` and `Delay` are there only if
@@ -808,6 +961,21 @@ type Workspace() =
                         | None -> ()
                 let inf = Analysis.Infer.infer path p.Root b schemes aliases fields ifaces bases impls implTys structTypes ctors classes
                 dictSet results path (b, inf)
+                (match snap with
+                 | Some sn ->
+                     let ce =
+                         match dictTryFind ceDiagsByPath path with
+                         | Some v -> vecToList v
+                         | None -> []
+                     vecAdd fresh
+                         { Chain.EPath = path; Chain.EText = this.FileText path; Chain.ESnap = sn
+                           Chain.ETree = p; Chain.EBind = b; Chain.EInfer = inf; Chain.ECe = ce }
+                 | None -> ())
+            (if incremental then
+                chain <- reused @ vecToList fresh
+                chainKey <- key)
+            if System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1" then
+                eprintfn "INC restart at %d/%d" k (List.length files)
             // libraries declare their interfaces in their serialized core
             for _, text in this.Libraries do
                 let ds = (Fpp.Core.Serialize.decodeLib text).LDecls
@@ -860,17 +1028,48 @@ type Workspace() =
                 (dictNew ()) (dictNew ()) (dictNew ()) (dictNew ()) (dictNew ()) (dictNew ()) (dictNew ()) (dictNew ()) (dictNew ())
                 (Analysis.Classes.newTables ())
 
+    /// WARNINGS (`Severity = 2`): accepted, probably not meant — an
+    /// incomplete match. Kept apart from `Diagnostics`, which every build and
+    /// test reads as "the errors".
+    member this.Warnings (path : string) : DiagnosticInfo list =
+        db.MemoT "warnings" path (fun () ->
+            let t = this.TypeCheck path
+            let starts = Lines.starts (this.FileText path)
+            let tokLen = dictNew<int, int> ()
+            for tk in Green.tokens (GNode (this.ParseRaw path).Root) do
+                if strLen tk.Text > 0 then dictSet tokLen tk.Offset (strLen tk.Text)
+            t.Warnings |> List.map (fun (off, msg) ->
+                let line, col = Lines.toLineCol starts off
+                let len = match dictTryFind tokLen off with Some n -> n | None -> 1
+                let eline, ecol = Lines.toLineCol starts (off + len)
+                { Path = path; Line = line; Col = col; EndLine = eline; EndCol = ecol
+                  Message = msg; Severity = 2 }))
+
+    /// what an EDITOR shows: errors, then warnings
+    member this.AllDiagnostics (path : string) : DiagnosticInfo list =
+        this.Diagnostics path @ this.Warnings path
+
     member this.Diagnostics (path : string) : DiagnosticInfo list =
         db.MemoT "diagnostics" path (fun () ->
             let r = this.ParseFile path
             let t = this.TypeCheck path
             let starts = Lines.starts (this.FileText path)
+            // a diagnostic spans the TOKEN it is blamed on: one character was
+            // a squiggle under `undefinedThing`'s first letter. Offsets on a
+            // synthetic token (a desugared construct) keep the single
+            // character — there is no source token to measure.
+            let tokLen = dictNew<int, int> ()
+            for tk in Green.tokens (GNode (this.ParseRaw path).Root) do
+                if strLen tk.Text > 0 then dictSet tokLen tk.Offset (strLen tk.Text)
             let at (offset : int) (msg : string) =
                 let line, col = Lines.toLineCol starts offset
+                let len = match dictTryFind tokLen offset with Some n -> n | None -> 1
+                let eline, ecol = Lines.toLineCol starts (offset + len)
                 { Path = path; Line = line; Col = col
-                  EndLine = line; EndCol = col + 1; Message = msg }
+                  EndLine = eline; EndCol = ecol; Message = msg; Severity = 1 }
             (r.Diagnostics |> List.map (fun d -> at d.Offset d.Message))
             @ (t.Diagnostics |> List.map (fun (off, msg) -> at off msg))
+
             @ (match dictTryFind ceDiagsByPath path with
                | Some v -> vecToList v |> List.map (fun (off, msg) -> at off msg)
                | None -> [])

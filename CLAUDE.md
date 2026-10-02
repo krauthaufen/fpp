@@ -64,6 +64,55 @@ at `module A`'s Word. Aliases are also keyed by declaration now
 (`$aliasdecl:path:offset`), and expansion follows the resolver's binding of the
 written token before falling back to the name.
 
+## The editor path: an edit re-checks from the first changed file
+
+`ProjectCheck` was ONE memo over every file, so a keystroke anywhere re-ran
+resolution and inference for the whole project: 6.2 s per edit on fpp.base
+(25 files, 26k lines), wherever the edit was. With `ws.SetIncremental true`
+(the LSP turns it on; one-shot builds leave it off) the check keeps a CHAIN:
+a snapshot of every project-wide table BEFORE each file, plus each file's
+tree, resolution, inference and CE diagnostics. A recheck restores the
+snapshot before the first file whose text changed and runs from there.
+Measured: an edit in the last file 6.2 s -> ~0.15 s end to end, the middle
+3.6 s, the first unchanged (restart-from-the-change is the whole idea).
+
+Three things it depends on, each found the hard way:
+
+* snapshots are restored INTO the live tables (`dictClear` + refill), because
+  the check's closures hold those objects;
+* the Classes instance index is keyed by class name and a GLOBAL generation,
+  not by table — a restore must call `Classes.invalidateIndex`, or selection
+  reads instances from files that are being re-checked;
+* the cross-file parse SEEDS (active patterns, custom operations) were
+  rescanning every file per keystroke — 200-300 ms of each edit. They are
+  per-file memos now, and the engine's early cutoff keeps every other file's
+  parse when an edit declares nothing new.
+
+Equivalence is TESTED, not assumed: every file's diagnostics, hovers and the
+emitted wasm after edits at the end, middle and start of fpp.base are identical
+to a fresh workspace's, and `diagnostic quality` has a small in-repo version.
+An edit is still a full pass from the changed file on: early cutoff on an
+unchanged INTERFACE would need tables comparable across runs, and their keys
+carry offsets, which any edit shifts.
+
+The LSP reads input on its own thread and only MARKS diagnostics stale on an
+edit; it publishes once the input has been quiet for 150 ms, for every open
+document (dependents change too), skipping unchanged lists. Ten quick edits
+cost one check.
+
+## An incomplete match warns — only when a missing value can be NAMED
+
+FS0025, conservatively: bool, unions (nested case patterns included), lists and
+literal matches are decided; a tuple of refutable parts, a list literal, a
+type test or an active pattern is UNDECIDED and stays silent. A guarded clause
+covers nothing, as in F#. Blamed at the matched expression, like F#. Union case
+lists ride the project-wide interface table under `$union:<Type>` — Lower only
+looks interfaces up by name, and the table already travels into the prelude
+cache and into libraries. Checked against fsc on this compiler's own 65k lines:
+fsc reports two FS0025 warnings, and these are exactly those two, same
+positions, same example cases. A warning has `Severity = 2` and lives in
+`InferResult.Warnings`, never in `Diagnostics` (which rejects).
+
 ## The C backend is complete; the shadow stack is the price of PRECISE GC
 
 The collector is precise, always. Conservative stack scanning was suggested

@@ -817,6 +817,7 @@ let private decResolutions (x : Sx) : Resolve.Resolution list =
 
 let private encInferResult (r : Infer.InferResult) : Sx =
     L [ L [ A "diagnostics"; eIS r.Diagnostics ]
+        L [ A "warnings"; eIS r.Warnings ]
         L [ A "freshidents"; L (r.FreshIdents |> List.map aI) ]
         L [ A "deftypes"; L (r.DefTypes |> List.map (fun (a, b, c) -> L [ aI a; aI b; S c ])) ]
         L [ A "opkinds"; eIS r.OpKinds ]
@@ -848,6 +849,7 @@ let private encInferResult (r : Infer.InferResult) : Sx =
 let private decInferResult (x : Sx) : Infer.InferResult =
     let xs = dL x
     { Diagnostics = dIS (field "diagnostics" xs)
+      Warnings = dIS (field "warnings" xs)
       FreshIdents = dL (field "freshidents" xs) |> List.map dI
       DefTypes = dL (field "deftypes" xs) |> List.choose (fun a -> match a with L [ p; q; c ] -> Some (dI p, dI q, dS c) | _ -> None)
       OpKinds = dIS (field "opkinds" xs)

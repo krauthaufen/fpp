@@ -223,6 +223,14 @@ let dictRemove (d : Dict<'k, 'v>) (k : 'k) : unit =
             j <- j + 1
         d.Slots <- slots
 
+/// empty the table IN PLACE — every holder of the object sees it
+let dictClear (d : Dict<'k, 'v>) : unit =
+    d.Keys <- Array.zeroCreate 8
+    d.Vals <- Array.zeroCreate 8
+    d.Hashes <- Array.zeroCreate 8
+    d.Slots <- Array.zeroCreate 16
+    d.Count <- 0
+
 let dictPairs (d : Dict<'k, 'v>) : ('k * 'v) list =
     let mutable acc = []
     let mutable i = d.Count - 1

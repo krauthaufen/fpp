@@ -129,6 +129,9 @@ let dictTryFind (d : Dict<'k, 'v>) (k : 'k) : 'v option =
 
 let inline dictRemove (d : Dict<'k, 'v>) (k : 'k) : unit = d.Remove k |> ignore
 
+/// empty the table IN PLACE — every holder of the object sees it
+let inline dictClear (d : Dict<'k, 'v>) : unit = d.Clear ()
+
 let dictPairs (d : Dict<'k, 'v>) : ('k * 'v) list =
     [ for kv in d -> kv.Key, kv.Value ]
 

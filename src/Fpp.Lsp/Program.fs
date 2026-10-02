@@ -6,10 +6,36 @@ open Fpp
 let main _argv =
     let stdin = System.Console.OpenStandardInput()
     let stdout = System.Console.OpenStandardOutput()
-    let server = Server.Server(Workspace())
+    let ws = Workspace()
+    // an edit re-checks from the first changed file, not from the top
+    ws.SetIncremental true
+    let server = Server.Server(ws)
+    server.SetDeferDiagnostics true
+    // THE INPUT IS READ ON ITS OWN THREAD, so the loop can tell "more input is
+    // coming" from "the user stopped typing". Edits only mark diagnostics
+    // stale; they are computed once the queue has been quiet for a moment,
+    // so a burst of keystrokes costs one check, not one check per key.
+    let inbox = new System.Collections.Concurrent.BlockingCollection<System.Text.Json.Nodes.JsonNode option>()
+    let reader =
+        System.Threading.Thread((fun () ->
+            let mutable more = true
+            while more do
+                let m = Protocol.readMessage stdin
+                inbox.Add m
+                if m.IsNone then more <- false), 1 <<< 26)
+    reader.IsBackground <- true
+    reader.Start ()
+    let quietMs = 150
     let mutable go = true
     while go do
-        match Protocol.readMessage stdin with
+        let mutable item : System.Text.Json.Nodes.JsonNode option = None
+        let got = inbox.TryTake (&item, (if server.Dirty then quietMs else -1))
+        if not got then
+            // quiet: publish what the edits owe
+            for reply in server.FlushDiagnostics () do
+                Protocol.writeMessage stdout reply
+        else
+        match item with
         | None -> go <- false
         | Some msg ->
             // one bad request must not take the server down: answer it

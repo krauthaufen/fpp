@@ -18,6 +18,9 @@ open Fpp.Analysis.Types
 
 type InferResult =
     { Diagnostics : (int * string) list
+      /// WARNINGS: the program is accepted, and probably not what was meant
+      /// (an incomplete match). Separate from Diagnostics, which reject.
+      Warnings : (int * string) list
       /// bare-ident uses that bottomed out at a FRESH type variable — the
       /// resolver's missing-open candidates are confirmed against these
       FreshIdents : int list
@@ -2496,6 +2499,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     let existSubCtor = dictNew<string * int, (int * string) list> ()
     let pendingSubChecks = vecNew<int * Type * string> ()
     let patGivens = vecNew<int * string * Constraint> ()  // patOff, case, con
+    /// every `match`/`function`: its keyword offset and its clauses' pattern
+    /// nodes (alternatives) with whether the clause has a guard
+    let matchSites = vecNew<int * (GreenNode list * bool) list> ()
     let patSubs = vecNew<int * Type * string> ()          // patOff, payload ty, iface
     let skolemCases = dictNew<int, int * string> ()       // var id -> patOff, class
     let dictUsesRaw = vecNew<int * (int * int)> ()        // useOff -> patOff, memberIdx
@@ -6790,6 +6796,23 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 let result = st.Fresh ()
                 // `function` has no scrutinee written: it IS the function
                 let isFunctionForm = scrutTy.IsNone
+                // for the incomplete-match warning, judged once types settle
+                // blamed where F# blames FS0025: the matched EXPRESSION (the
+                // keyword for `function`, which has none)
+                let blame =
+                    match nodesOf n |> List.tryFind (fun m -> m.NodeKind <> MatchClause && isExprish m.NodeKind) with
+                    | Some sc -> Green.tokens (GNode sc) |> List.tryHead
+                    | None -> tokensOf n |> List.tryHead
+                (match blame with
+                 | Some kw ->
+                     let clauses =
+                         nodesOf n
+                         |> List.filter (fun c -> c.NodeKind = MatchClause)
+                         |> List.map (fun c ->
+                             (nodesOf c |> List.filter (fun m -> isPatKind m.NodeKind)),
+                             (tokensOf c |> List.exists (fun t -> t.Kind = Keyword && t.Text = "when")))
+                     vecAdd matchSites (kw.Offset, clauses)
+                 | None -> ())
                 // a GADT match refines PER BRANCH: the clause runs on a
                 // trail and rolls back on exit, so `I : int -> E<int>`
                 // teaches only its own branch that 'a = int
@@ -9404,6 +9427,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              | Some (_, cs) -> cs
                              | None -> []
                          dictSet unionCasesReg name (paramVarList (), prev @ [ (t.Text, comps) ])
+                         // the CASE LIST rides the project-wide interface
+                         // table under `$union:` — Lower only ever looks an
+                         // interface up by name, and the table already travels
+                         // into the prelude cache and into libraries, which is
+                         // what a match in ANOTHER file needs to know
+                         dictSet ifaces ("$union:" + name)
+                             ((prev @ [ (t.Text, comps) ]) |> List.map (fun (cn, cs) -> cn, List.length cs))
                  | None -> ())
             | LetDecl ->
                 // CONSTRUCTOR code runs under the class' own context, as a
@@ -11435,7 +11465,140 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     "char"; "nativeint"; "unit" ] ->
             vecAdd diags (off, "the type '" + tn + "' does not have 'null' as a proper value")
         | _ -> ()
+    // ---- INCOMPLETE MATCHES -------------------------------------------------
+    // F#'s FS0025, decided CONSERVATIVELY: a warning only when a missing
+    // value can be NAMED. Anything the patterns do not let this decide — a
+    // tuple of refutable parts, a list literal, a type test, an active
+    // pattern — stays silent; a false warning teaches people to ignore them.
+    // A guarded clause covers nothing, as in F#.
+    let matchWarnings () : (int * string) list =
+        let unionCases = dictNew<string, (string * int) list> ()
+        let unionsOfCase = dictNew<string, string list> ()
+        for k, cs in dictPairs ifaces do
+            if k.StartsWith "$union:" then
+                let un = k.Substring 7
+                dictSet unionCases un cs
+                for cn, _ in cs do
+                    let prev = match dictTryFind unionsOfCase cn with Some l -> l | None -> []
+                    dictSet unionsOfCase cn (un :: prev)
+        let patNodes (n : GreenNode) = nodesOf n |> List.filter (fun m -> isPatKind m.NodeKind)
+        // kind: 0 irrefutable, 1 case, 2 literal, 3 nil, 4 cons, 9 undecidable
+        let rec classify (p : GreenNode) : int * string * GreenNode list =
+            match p.NodeKind with
+            | WildcardPat -> 0, "", []
+            | ParenPat | AsPat ->
+                (match patNodes p with
+                 | [ one ] -> classify one
+                 | first :: _ when p.NodeKind = AsPat -> classify first
+                 | _ -> 9, "", [])
+            | TuplePat | StructTuplePat ->
+                let ks = patNodes p |> List.map classify
+                if ks |> List.forall (fun (k, _, _) -> k = 0) then 0, "", [] else 9, "", []
+            | IdentPat ->
+                (match tokensOf p |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                 | Some t when (dictTryFind unionsOfCase t.Text).IsSome
+                               && (charAt t.Text 0 >= 'A' && charAt t.Text 0 <= 'Z') -> 1, t.Text, []
+                 | Some t when charAt t.Text 0 >= 'A' && charAt t.Text 0 <= 'Z' -> 9, "", []
+                 | Some _ -> 0, "", []
+                 | None -> 9, "", [])
+            | AppPat ->
+                let headName =
+                    match tokensOf p |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                    | Some t -> Some t.Text
+                    | None ->
+                        match patNodes p with
+                        | h :: _ when h.NodeKind = IdentPat ->
+                            (match tokensOf h |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                             | Some t -> Some t.Text
+                             | None -> None)
+                        | _ -> None
+                let argNodes =
+                    let ps = patNodes p
+                    let ps =
+                        match ps with
+                        | h :: rest when h.NodeKind = IdentPat
+                                         && (tokensOf p |> List.filter (fun t -> t.Kind = Ident)).IsEmpty -> rest
+                        | _ -> ps
+                    match ps with
+                    | [ one ] when one.NodeKind = ParenPat ->
+                        (match patNodes one with
+                         | [ t ] when t.NodeKind = TuplePat -> patNodes t
+                         | inner -> inner)
+                    | _ -> ps
+                (match headName with
+                 | Some hn when (dictTryFind unionsOfCase hn).IsSome -> 1, hn, argNodes
+                 | _ -> 9, "", [])
+            | LiteralPat ->
+                (match tokensOf p |> List.tryHead with
+                 | Some t -> 2, t.Text, []
+                 | None -> 9, "", [])
+            | ListPat -> if List.isEmpty (patNodes p) then 3, "", [] else 9, "", []
+            | ConsPat -> 4, "", patNodes p
+            | _ -> 9, "", []
+        // 0 covered, 1 missing (with an example), 2 undecidable
+        let rec missing (pats : GreenNode list) (depth : int) : int * string =
+            let cls = pats |> List.map classify
+            if depth > 4 then 2, ""
+            elif cls |> List.exists (fun (k, _, _) -> k = 0) then 0, ""
+            elif List.isEmpty cls then 2, ""
+            elif cls |> List.exists (fun (k, _, _) -> k = 9) then 2, ""
+            elif cls |> List.forall (fun (k, _, _) -> k = 2) then
+                let lits = cls |> List.map (fun (_, l, _) -> l)
+                if lits |> List.forall (fun l -> l = "true" || l = "false") then
+                    if not (List.contains "true" lits) then 1, "true"
+                    elif not (List.contains "false" lits) then 1, "false"
+                    else 0, ""
+                else 1, "_"
+            elif cls |> List.forall (fun (k, _, _) -> k = 3 || k = 4) then
+                if not (cls |> List.exists (fun (k, _, _) -> k = 3)) then 1, "[]"
+                elif not (cls |> List.exists (fun (k, _, _) -> k = 4)) then 1, "_ :: _"
+                elif cls |> List.exists (fun (k, _, args) ->
+                        k = 4 && args |> List.forall (fun a -> let (ka, _, _) = classify a in ka = 0)) then 0, ""
+                else 2, ""
+            elif cls |> List.forall (fun (k, _, _) -> k = 1) then
+                let names = cls |> List.map (fun (_, n, _) -> n) |> List.distinct
+                // the ONE union that declares every case written
+                let cands =
+                    match dictTryFind unionsOfCase (List.head names) with
+                    | Some us ->
+                        us |> List.filter (fun u ->
+                            match dictTryFind unionCases u with
+                            | Some cs -> names |> List.forall (fun n -> cs |> List.exists (fun (c, _) -> c = n))
+                            | None -> false)
+                    | None -> []
+                match cands with
+                | [ u ] ->
+                    let cs = match dictTryFind unionCases u with Some c -> c | None -> []
+                    let mutable result = (0, "")
+                    for (cn, arity) in cs do
+                        if fst result = 0 then
+                            let argLists = cls |> List.filter (fun (_, n, _) -> n = cn) |> List.map (fun (_, _, a) -> a)
+                            if List.isEmpty argLists then
+                                result <- (1, (if arity = 0 then cn else cn + " _"))
+                            elif arity = 0 then ()
+                            elif argLists |> List.exists (fun a -> a |> List.forall (fun x -> let (kx, _, _) = classify x in kx = 0)) then ()
+                            elif arity = 1 && argLists |> List.forall (fun a -> List.length a = 1) then
+                                (match missing (argLists |> List.map List.head) (depth + 1) with
+                                 | 1, ex -> result <- (1, cn + " (" + ex + ")")
+                                 | 2, _ -> result <- (2, "")
+                                 | _ -> ())
+                            else result <- (2, "")
+                    result
+                | _ -> 2, ""
+            else 2, ""
+        vecToList matchSites
+        |> List.choose (fun (off, clauses) ->
+            if off >= 30000000 then None
+            else
+                let pats = clauses |> List.filter (fun (_, guarded) -> not guarded) |> List.collect fst
+                match missing pats 0 with
+                | 1, ex ->
+                    Some (off, "incomplete pattern match: for example, the value '" + ex
+                               + "' may indicate a case not covered by the pattern(s)")
+                | _ -> None)
+
     { Diagnostics = vecToList diags
+      Warnings = matchWarnings ()
       FreshIdents =
           (let named = Set.ofList (vecToList namedArgNameOffs)
            vecToList freshIdentsRaw |> List.filter (fun o -> not (Set.contains o named)))
