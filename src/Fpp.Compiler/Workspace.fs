@@ -234,7 +234,8 @@ module private BuiltinCache =
           MemberOwner = copyDict t.MemberOwner
           TypePaths = tps
           LogPicks = dictNew<string, bool> ()
-          PickLog = Fpp.Prelude.vecNew<string> () }
+          PickLog = Fpp.Prelude.vecNew<string> ()
+          HeadIndex = dictNew<string, int * Fpp.Prelude.Dict<string, Fpp.Prelude.Vec<int * Analysis.Classes.InstanceDef>> * Fpp.Prelude.Vec<int * Analysis.Classes.InstanceDef>> () }
 
     let compute (defines : string list) =
             let imports = dictNew<string, Analysis.Resolve.Definition> ()
@@ -407,7 +408,8 @@ module private Chain =
           MemberOwner = copyDict t.MemberOwner
           TypePaths = copyVecDict t.TypePaths
           LogPicks = copyDict t.LogPicks
-          PickLog = Fpp.Prelude.vecNew<string> () }
+          PickLog = Fpp.Prelude.vecNew<string> ()
+          HeadIndex = dictNew<string, int * Fpp.Prelude.Dict<string, Fpp.Prelude.Vec<int * Analysis.Classes.InstanceDef>> * Fpp.Prelude.Vec<int * Analysis.Classes.InstanceDef>> () }
 
     let copySnap (s : Snap) : Snap =
         { SImports = copyDict s.SImports
@@ -1321,7 +1323,15 @@ type Workspace() =
     /// Whole-project resolution + inference in compile order. Exports and
     /// generalized schemes of earlier files flow into later ones.
     member this.ProjectCheck () : ProjectResults =
-        db.MemoT "projectCheck" "" (fun () ->
+        db.MemoT "projectCheck" "" (fun () -> fst (this.RunCheck "" (fun () -> false)))
+
+    /// The project check itself, RESUMABLE: it stops after the file
+    /// `stopAfter` ("" = none) or before any file once `cancel ()` says so,
+    /// and the incremental chain keeps whatever it got through — the next
+    /// run restarts there. The flag says whether every file was checked.
+    /// Outside the memo on purpose: the editor checks the file being typed
+    /// in first and publishes it, then the rest, abandoned on new input.
+    member private this.RunCheck (stopAfter : string) (cancel : unit -> bool) : ProjectResults * bool =
             // seed from the prelude cache: COPIES, since the project mutates
             let cached = BuiltinCache.force defines
             let imports = BuiltinCache.copyDict cached.Imports
@@ -1422,10 +1432,9 @@ type Workspace() =
                 | e :: es2, p :: ps2 when e.EPath = p && e.EText = this.FileText p -> common es2 ps2 (n + 1)
                 | _ -> n
             let k0 = common usable files 0
-            // the tables BEFORE file k are the ones to restart from; with every
-            // cached file unchanged there is no "before" past the end, so the
-            // last one is re-checked
-            let k = if k0 > 0 && k0 >= List.length usable then k0 - 1 else k0
+            // replaying the first k deltas IS the tables before file k — with
+            // every file unchanged, nothing is re-checked at all
+            let k = k0
             let reused = List.truncate k usable
             // the live tables, as one record (no copy)
             let live =
@@ -1446,8 +1455,10 @@ type Workspace() =
             let mutable cutAt = 0 - 1
             let fresh = vecNew<Chain.Entry> ()
             let mutable idx = k
+            let mutable stopped = false
             for path in List.skip k files do
-              if cutAt < 0 then
+              (if cutAt < 0 && not stopped && cancel () then stopped <- true)
+              if cutAt < 0 && not stopped then
                 let snap = if incremental then Some (Chain.copySnap live) else None
                 // a CE diagnostic belongs to THIS check of the file: left from
                 // an earlier one it stuck after the error was fixed
@@ -1623,6 +1634,7 @@ type Workspace() =
                                      cutAt <- idx)
                  | None -> ())
                 idx <- idx + 1
+                (if path = stopAfter then stopped <- true)
             (if incremental then
                 chain <- reused @ vecToList fresh
                 chainKey <- key)
@@ -1642,11 +1654,30 @@ type Workspace() =
                          | None -> ())
                         dictSet impls n (cimpls |> List.map fst)
                     | _ -> ()
-            { Files = results; Schemes = schemes; Interfaces = ifaces; Bases = bases
-              Members = members; Fields = fields; Classes = classes; Trees = trees
-              Aliases = aliases
-              Impls = impls; ImplTys = implTys; StructTypes = structTypes; Ctors = ctors
-              BuiltinInfer = binf })
+            let complete = files |> List.forall (fun f -> (dictTryFind results f).IsSome)
+            ({ Files = results; Schemes = schemes; Interfaces = ifaces; Bases = bases
+               Members = members; Fields = fields; Classes = classes; Trees = trees
+               Aliases = aliases
+               Impls = impls; ImplTys = implTys; StructTypes = structTypes; Ctors = ctors
+               BuiltinInfer = binf },
+             complete)
+
+    /// The editor's FIRST answer after an edit: check the project only up to
+    /// and including `path` and give its diagnostics. A file's results do not
+    /// depend on the files after it, so this is exactly what the full check
+    /// will say about it — and when the edit kept the file's signature, the
+    /// early cutoff finishes the whole chain on the way.
+    member this.EarlyDiagnostics (path : string) : DiagnosticInfo list =
+        if not (List.contains path this.ProjectFiles) then this.AllDiagnostics path
+        else
+            let pr, _ = this.RunCheck path (fun () -> false)
+            this.DiagnosticsIn pr path @ this.WarningsIn pr path
+
+    /// Continue the incremental check through the rest of the project,
+    /// stopping before any file once `cancel ()` is true. True when every
+    /// file is checked, so the full results are one replay away.
+    member this.CheckRest (cancel : unit -> bool) : bool =
+        snd (this.RunCheck "" cancel)
 
     /// The LINKED (monomorphized, DCE'd) top-level names for the wasm-linear
     /// target. The stamping tests used to read clone names out of the emitted
@@ -1686,8 +1717,27 @@ type Workspace() =
     /// incomplete match. Kept apart from `Diagnostics`, which every build and
     /// test reads as "the errors".
     member this.Warnings (path : string) : DiagnosticInfo list =
-        db.MemoT "warnings" path (fun () ->
-            let t = this.TypeCheck path
+        db.MemoT "warnings" path (fun () -> this.WarningsIn (this.ProjectCheck ()) path)
+
+    /// a file's type-check result inside one project check's results
+    member private this.TypeCheckIn (pr : ProjectResults) (path : string) : Analysis.Infer.InferResult =
+        if path = Builtin.path then pr.BuiltinInfer else
+        match dictTryFind pr.Files path with
+        | Some (_, i) -> i
+        | None -> this.TypeCheck path
+
+    member private this.ResolveIn (pr : ProjectResults) (path : string) : Analysis.Resolve.BindResult =
+        match dictTryFind pr.Files path with
+        | Some (b, _) -> b
+        | None -> this.Resolve path
+
+    member private this.ParseIn (pr : ProjectResults) (path : string) : Parser.ParseResult =
+        match dictTryFind pr.Trees path with
+        | Some t -> t
+        | None -> this.ParseFile path
+
+    member private this.WarningsIn (pr : ProjectResults) (path : string) : DiagnosticInfo list =
+            let t = this.TypeCheckIn pr path
             let starts = Lines.starts (this.FileText path)
             let tokLen = dictNew<int, int> ()
             for tk in Green.tokens (GNode (this.ParseRaw path).Root) do
@@ -1697,16 +1747,18 @@ type Workspace() =
                 let len = match dictTryFind tokLen off with Some n -> n | None -> 1
                 let eline, ecol = Lines.toLineCol starts (off + len)
                 { Path = path; Line = line; Col = col; EndLine = eline; EndCol = ecol
-                  Message = msg; Severity = 2 }))
+                  Message = msg; Severity = 2 })
 
     /// what an EDITOR shows: errors, then warnings
     member this.AllDiagnostics (path : string) : DiagnosticInfo list =
         this.Diagnostics path @ this.Warnings path
 
     member this.Diagnostics (path : string) : DiagnosticInfo list =
-        db.MemoT "diagnostics" path (fun () ->
-            let r = this.ParseFile path
-            let t = this.TypeCheck path
+        db.MemoT "diagnostics" path (fun () -> this.DiagnosticsIn (this.ProjectCheck ()) path)
+
+    member private this.DiagnosticsIn (pr : ProjectResults) (path : string) : DiagnosticInfo list =
+            let r = this.ParseIn pr path
+            let t = this.TypeCheckIn pr path
             let starts = Lines.starts (this.FileText path)
             // a diagnostic spans the TOKEN it is blamed on: one character was
             // a squiggle under `undefinedThing`'s first letter. Offsets on a
@@ -1733,12 +1785,12 @@ type Workspace() =
             // variable errors, so a name a later stage owns (a builtin, a
             // class member) never false-positives
             @ (let fresh = Set.ofList t.FreshIdents
-               (this.Resolve path).Missing
+               (this.ResolveIn pr path).Missing
                |> List.filter (fun (off, _) -> Set.contains off fresh)
                |> List.map (fun (off, msg) -> at off msg))
             // access violations always surface: the use RESOLVED, the
             // definition just forbids it from here
-            @ ((this.Resolve path).AccessErrors
+            @ ((this.ResolveIn pr path).AccessErrors
                |> List.map (fun (off, msg) -> at off msg))
             // a name that exists NOWHERE — deleted from its module, or
             // never written — used to slip through to the backend as a
@@ -1748,7 +1800,7 @@ type Workspace() =
             // and not Missing is simply unbound. Guarded on the prelude:
             // the dogfooding gate infers sources with NOTHING resolved,
             // where every name would flood this.
-            @ (if (dictTryFind (this.ProjectCheck ()).Classes.Classes "Num").IsNone then []
+            @ (if (dictTryFind pr.Classes.Classes "Num").IsNone then []
                else
                    // the FORMS the backend owns: no definition anywhere,
                    // typed at their application and emitted directly, so
@@ -1771,7 +1823,7 @@ type Workspace() =
                          // is how the merge found these three.
                          "invalidArg"; "invalidOp"; "nullArg"
                          "obj"; "not"; "id"; "fst"; "snd" ]
-                   let missingOffs = (this.Resolve path).Missing |> List.map fst |> Set.ofList
+                   let missingOffs = (this.ResolveIn pr path).Missing |> List.map fst |> Set.ofList
                    let toks = Green.tokens (GNode r.Root)
                    let text = this.FileText path
                    // QUOTED code is data — its binders and uses live when
@@ -1819,7 +1871,7 @@ type Workspace() =
             // by (Line, Col), spelled out: `Ordered` has no instance at a
             // TUPLE type, so a tuple key cannot drive `sortBy` (see PLAN.md)
             |> List.sortWith (fun a b ->
-                if a.Line <> b.Line then compare a.Line b.Line else compare a.Col b.Col))
+                if a.Line <> b.Line then compare a.Line b.Line else compare a.Col b.Col)
 
     member this.Outline (path : string) : OutlineItem list =
         db.MemoT "outline" path (fun () ->

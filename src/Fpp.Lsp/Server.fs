@@ -72,6 +72,9 @@ type Server(ws : Workspace) =
     /// edit answers with its diagnostics at once (the tests' contract).
     let mutable deferDiagnostics = false
     let mutable dirty = false
+    /// the document edited most recently: published FIRST, from a check
+    /// that stops at it
+    let mutable lastEdited = ""
 
     member _.ExitRequested = exitRequested
     member _.SetDeferDiagnostics (on : bool) = deferDiagnostics <- on
@@ -126,20 +129,40 @@ type Server(ws : Workspace) =
             Fpp.Builtin.path
         else p
 
+    /// a publication for `p`, unless its list is the one already sent
+    member private this.PublishIfChanged (p : string) (ds : DiagnosticInfo list) : JsonNode list =
+        let key =
+            ds |> List.map (fun d -> sprintf "%d:%d:%d:%d:%d:%s" d.Line d.Col d.EndLine d.EndCol d.Severity d.Message)
+               |> String.concat "\n"
+        match lastSent.TryGetValue p with
+        | true, prev when prev = key -> []
+        | _ ->
+            lastSent.[p] <- key
+            [ this.PublishDiagnosticsList p ds ]
+
     /// Diagnostics for every OPEN document whose list changed since it was
     /// last sent. Called by the stdio loop when the input goes quiet.
     member this.FlushDiagnostics () : JsonNode list =
         dirty <- false
+        lastEdited <- ""
         [ for p in Seq.toList openDocs do
-            let ds = ws.AllDiagnostics p
-            let key =
-                ds |> List.map (fun d -> sprintf "%d:%d:%d:%d:%d:%s" d.Line d.Col d.EndLine d.EndCol d.Severity d.Message)
-                   |> String.concat "\n"
-            match lastSent.TryGetValue p with
-            | true, prev when prev = key -> ()
-            | _ ->
-                lastSent.[p] <- key
-                yield this.PublishDiagnosticsList p ds ]
+            yield! this.PublishIfChanged p (ws.AllDiagnostics p) ]
+
+    /// The FIRST half of a flush: the document just edited, from a check
+    /// that stops at it — what it says there is final, later files cannot
+    /// change it. On a body edit the early cutoff completes the whole
+    /// project on the way, so this is usually everything.
+    member this.FlushEarly () : JsonNode list =
+        let p = lastEdited
+        lastEdited <- ""
+        if p = "" || not (openDocs.Contains p) then []
+        else this.PublishIfChanged p (ws.EarlyDiagnostics p)
+
+    /// The SECOND half: the rest of the project, abandoned before any file
+    /// once `cancel ()` says new input is waiting (the chain keeps what was
+    /// done). Finished, it publishes every open document as a full flush.
+    member this.FlushRest (cancel : unit -> bool) : JsonNode list =
+        if ws.CheckRest cancel then this.FlushDiagnostics () else []
 
     /// Handle one incoming message; returns the messages to send back.
     member this.Handle (msg : JsonNode) : JsonNode list =
@@ -179,6 +202,7 @@ type Server(ws : Workspace) =
             openDocs.Add path |> ignore
             if deferDiagnostics then
                 dirty <- true
+                lastEdited <- path
                 []
             else [ this.PublishDiagnostics path ]
         | "textDocument/didChange" ->
@@ -191,6 +215,7 @@ type Server(ws : Workspace) =
                 ws.SetFileText path ((fld changes.[changes.Count - 1] "text").GetValue<string>())
             if deferDiagnostics then
                 dirty <- true
+                lastEdited <- path
                 []
             else [ this.PublishDiagnostics path ]
         | "textDocument/didClose" ->

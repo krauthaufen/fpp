@@ -128,9 +128,34 @@ it as the `fpp.clearCaches` command, and `fpp cache clear` empties the
 on-disk prelude snapshots and native runtime builds (`fpp cache path`).
 
 The LSP reads input on its own thread and only MARKS diagnostics stale on an
-edit; it publishes once the input has been quiet for 150 ms, for every open
-document (dependents change too), skipping unchanged lists. Ten quick edits
-cost one check.
+edit; it publishes once the input has been quiet for 150 ms, skipping
+unchanged lists. Ten quick edits cost one check. The publication is in two
+halves, because the check is RESUMABLE (`RunCheck stopAfter cancel`, the
+chain keeps whatever it got through):
+
+* the EDITED document first, from a check that stops at it
+  (`EarlyDiagnostics`). A file's results never depend on the files after it,
+  so this is the final answer for it, not a preview — a signature edit in
+  fpp.base's first file answers in 42 ms instead of 6.5 s. On a body edit
+  the early cutoff completes the whole chain on the way.
+* then the rest (`CheckRest`), given up before any file once new input is
+  queued and resumed at the next quiet spell; finished, every open document
+  is republished, since dependents change too.
+
+`incfuzz.fsx` drives exactly that path — early answer, rest interrupted at a
+random point, resumed — and asserts the early answer equals the final one.
+
+### The class-instance head index was ONE cache for every workspace
+
+`Classes.bucketed` cached its per-class head index in a module-level
+dictionary keyed by class NAME and the global instance generation. Two
+workspaces type-checking at once (the test runner does) shared the slot: a
+generation bump in either made both rebuild into it, so one could select
+from the OTHER's instances, and two threads wrote the dictionary at once —
+which is how it surfaced, as "a concurrent update was performed on this
+collection" deep in inference, once the incremental tests added enough
+churn. The index lives in the `Tables` it indexes now (`HeadIndex`), still
+stamped with the generation.
 
 ## An incomplete match warns — only when a missing value can be NAMED
 

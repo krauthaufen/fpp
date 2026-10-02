@@ -31,8 +31,13 @@ let main _argv =
         let mutable item : System.Text.Json.Nodes.JsonNode option = None
         let got = inbox.TryTake (&item, (if server.Dirty then quietMs else -1))
         if not got then
-            // quiet: publish what the edits owe
-            for reply in server.FlushDiagnostics () do
+            // quiet: publish what the edits owe — the edited document first,
+            // from a check that stops at it, then the rest of the project,
+            // given up as soon as new input arrives (the next quiet spell
+            // resumes it where it stopped)
+            for reply in server.FlushEarly () do
+                Protocol.writeMessage stdout reply
+            for reply in server.FlushRest (fun () -> inbox.Count > 0) do
                 Protocol.writeMessage stdout reply
         else
         match item with

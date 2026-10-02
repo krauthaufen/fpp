@@ -88,8 +88,18 @@ let run () =
     for it in 1 .. iters do
         let label, file = edit fs orig inc
         let sw = System.Diagnostics.Stopwatch.StartNew ()
-        inc.Diagnostics (List.last fs) |> ignore
+        // the EDITOR's path: the edited file first, then the rest — cut
+        // short at a random point and resumed, as new input would
+        let ef = fs |> List.find (fun g -> System.IO.Path.GetFileName g = file)
+        let early = inc.EarlyDiagnostics ef
         let ms = sw.ElapsedMilliseconds
+        let mutable budget = rng.Next 6
+        inc.CheckRest (fun () -> budget <- budget - 1; budget < 0) |> ignore
+        inc.CheckRest (fun () -> false) |> ignore
+        let render (ds : DiagnosticInfo list) = ds |> List.map (fun d -> sprintf "%d:%d %s" d.Line d.Col d.Message)
+        if render early <> render (inc.AllDiagnostics ef) then
+            bad <- bad + 1
+            printfn "%3d early diagnostics of %s differ from the final ones" it file
         let fresh = Workspace()
         fresh.LoadProject proj |> ignore
         for g in fs do fresh.SetFileText g (inc.FileText g)

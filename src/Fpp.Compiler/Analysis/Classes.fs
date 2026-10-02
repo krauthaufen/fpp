@@ -100,7 +100,14 @@ type Tables =
       /// for the pick checker (tests/tooling/verify/check-picks.py),
       /// which re-derives the winner independently and diffs
       LogPicks : Dict<string, bool>
-      PickLog : Vec<string> }
+      PickLog : Vec<string>
+      /// the head index of `bucketed`, per class, stamped with the instance
+      /// generation it was built at. It lives IN the tables: a module-level
+      /// cache keyed by class name served one workspace's instances to
+      /// another (the generation is global, so a bump in either made both
+      /// rebuild into the same slot) and was written from two threads at
+      /// once under the test runner.
+      HeadIndex : Dict<string, int * Dict<string, Vec<int * InstanceDef>> * Vec<int * InstanceDef>> }
 
 let newTables () : Tables =
     { Classes = dictNew<string, ClassDef> ()
@@ -108,7 +115,8 @@ let newTables () : Tables =
       MemberOwner = dictNew<string, string> ()
       TypePaths = dictNew<string, Vec<string>> ()
       LogPicks = dictNew<string, bool> ()
-      PickLog = vecNew<string> () }
+      PickLog = vecNew<string> ()
+      HeadIndex = dictNew<string, int * Dict<string, Vec<int * InstanceDef>> * Vec<int * InstanceDef>> () }
 
 let addTypePath (t : Tables) (name : string) (path : string) : unit =
     match dictTryFind t.TypePaths name with
@@ -343,8 +351,6 @@ type Selection =
 /// order it sees is part of its answer — handing it "matching bucket first,
 /// then the variable-headed ones" is a different question from the one the
 /// unindexed scan asked, and the self-host stopped reproducing.
-let private idxCache = dictNew<string, int * Dict<string, Vec<int * InstanceDef>> * Vec<int * InstanceDef>> ()
-
 let private headKey (t : Type) : string option =
     match prune t with
     | TCon (n, _) -> Some (canonTypeName n)
@@ -355,7 +361,7 @@ let private bucketed (t : Tables) (cls : string) (a0 : Type) : InstanceDef list 
     | None -> instancesOf t cls
     | Some k ->
         let byCon, anyv =
-            match dictTryFind idxCache cls with
+            match dictTryFind t.HeadIndex cls with
             | Some (g, byCon, anyv) when g = instGen -> byCon, anyv
             | _ ->
                 let byCon = dictNew<string, Vec<int * InstanceDef>> ()
@@ -372,7 +378,7 @@ let private bucketed (t : Tables) (cls : string) (a0 : Type) : InstanceDef list 
                               dictSet byCon hk v)
                      | None -> vecAdd anyv (n, i))
                     n <- n + 1
-                dictSet idxCache cls (instGen, byCon, anyv)
+                dictSet t.HeadIndex cls (instGen, byCon, anyv)
                 byCon, anyv
         ((match dictTryFind byCon k with Some v -> vecToList v | None -> []) @ vecToList anyv)
         |> List.sortWith (fun (a, _) (b, _) -> compare a b)

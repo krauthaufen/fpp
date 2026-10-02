@@ -210,6 +210,33 @@ let diagnosticQualityTests =
             check "a signature" ("// note\n" + a0.Replace ("let other = 3", "let other = \"s\"")) false
             check "back" a0 false
         }
+        test "the edited file is answered first, and an interrupted check resumes" {
+            let texts =
+                [ "a.fpp", "module A\nlet one = 1\n"
+                  "b.fpp", "module B\nopen A\nlet two = one + one\nlet badB : string = two\n"
+                  "c.fpp", "module C\nopen B\nlet three = two + 1\nlet badC : string = three\n" ]
+            let inc = Workspace()
+            inc.SetIncremental true
+            for p, t in texts do inc.SetFileText p t
+            inc.SetProjectFiles (List.map fst texts)
+            inc.Diagnostics "c.fpp" |> ignore
+            let msgs (ds : DiagnosticInfo list) = ds |> List.map (fun d -> sprintf "%d:%d %s" d.Line d.Col d.Message)
+            // a SIGNATURE edit in the first file: its answer comes from a
+            // check that stops at it
+            inc.SetFileText "a.fpp" "module A\nlet one = 1\nlet extra = 2\n"
+            let early = inc.EarlyDiagnostics "a.fpp"
+            Expect.equal (fst inc.LastIncremental) 0 "restarted at the edited file"
+            // the rest, cut short before the second file, then resumed
+            let mutable n = 0
+            Expect.isFalse (inc.CheckRest (fun () -> n <- n + 1; n > 1)) "interrupted"
+            Expect.isTrue (inc.CheckRest (fun () -> false)) "resumed to the end"
+            Expect.equal (msgs early) (msgs (inc.AllDiagnostics "a.fpp")) "the early answer is the final one"
+            let fresh = Workspace()
+            for q, _ in texts do fresh.SetFileText q (inc.FileText q)
+            fresh.SetProjectFiles (List.map fst texts)
+            for q, _ in texts do
+                Expect.equal (msgs (inc.AllDiagnostics q)) (msgs (fresh.AllDiagnostics q)) ("as a fresh check, " + q)
+        }
         test "clearing the caches answers the same" {
             let ws = Workspace()
             ws.SetIncremental true
