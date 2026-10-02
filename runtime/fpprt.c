@@ -345,7 +345,27 @@ fpprt_ref fpprt_alloc_array(uint32_t tid, size_t len) {
  * fast path against a collector it does not match. */
 static uintptr_t fpprt_no_inline_[2] = { (uintptr_t)0x7ffffff0u, 0 };
 
+/* does the collector keep an ALLOCATION TABLE the inline path must write?
+ * mmc does (one byte per granule, begin/end patterns); semi does not. */
+int fpprt_inline_table(void) {
+  return gc_allocator_alloc_table_alignment() == (4u << 20);
+}
+
 static int fpprt_inline_ok_(void) {
+#ifndef __wasm__
+  /* NATIVELY a table-less bump allocator (semi) takes the fast path too: the
+   * emitted code guards its table writes on fpprt_inline_table(), and semi
+   * hands out zeroed memory (it clears the space after each collection).
+   * The wasm reactor's code writes the table unconditionally, so there this
+   * stays mmc-only. */
+  if (gc_inline_allocator_kind(GC_ALLOCATION_TAGGED) == GC_INLINE_ALLOCATOR_BUMP_POINTER
+      && gc_allocator_alloc_table_alignment() == 0
+      && 16 % gc_allocator_small_granule_size() == 0
+      && gc_allocator_large_threshold() >= 8192
+      && gc_allocator_allocation_pointer_offset() == 0
+      && gc_allocator_allocation_limit_offset() == sizeof(uintptr_t))
+    return 1;
+#endif
   return gc_inline_allocator_kind(GC_ALLOCATION_TAGGED) == GC_INLINE_ALLOCATOR_BUMP_POINTER
       && gc_allocator_small_granule_size() == 16
       && gc_allocator_large_threshold() >= 8192
@@ -353,8 +373,7 @@ static int fpprt_inline_ok_(void) {
       && gc_allocator_alloc_table_begin_pattern(GC_ALLOCATION_TAGGED) == 1
       && gc_allocator_alloc_table_end_pattern() == 32
       && gc_allocator_allocation_pointer_offset() == 0
-      && gc_allocator_allocation_limit_offset() == sizeof(uintptr_t)
-      && sizeof(uintptr_t) == 4;
+      && gc_allocator_allocation_limit_offset() == sizeof(uintptr_t);
 }
 
 /* POINTER-WIDTH, not uint32_t. On wasm32 these are the same thing, and that

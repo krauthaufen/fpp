@@ -134,17 +134,23 @@ let buildSh =
           // not quote a timing taken from a gate build. `OPT=-O2 ./build.sh`.
           "OPT=\"${OPT:--O0}\""
           "JOBS=\"${JOBS:-8}\""
+          // THE COLLECTOR IS PART OF THE MEASUREMENT. semi (the default, for
+          // the gate) copies the whole heap at every collection and has no
+          // inline allocation; mmc is the product collector. `GC=mmc` for a
+          // timing — mmc's tracer needs -O2 to build at all.
+          "GC=\"${GC:-semi}\""
+          "if [ \"$GC\" = mmc ]; then GCF=\"-DGC_NO_BACKGROUND_THREAD=1 -DGC_PARALLEL=0 -DGC_ATTRS=\\\"$root/runtime/gc/api/mmc-attrs.h\\\"\"; RTOPT=-O2; else GCF=\"-DGC_ATTRS=\\\"$root/runtime/gc/api/semi-attrs.h\\\"\"; RTOPT=\"$OPT\"; fi"
           "CF=\"$OPT -w -I. -I$root/runtime -I$root/runtime/gc/api -I$root/runtime/gc/src"
-          + " -DNDEBUG -DGC_PRECISE_ROOTS=1"
-          + " -DGC_ATTRS=\\\"$root/runtime/gc/api/semi-attrs.h\\\""
+          + " -DNDEBUG -DGC_PRECISE_ROOTS=1 $GCF"
           + " -DGC_EMBEDDER=\\\"$root/runtime/fpprt-embedder.h\\\"\""
+          "RCF=\"$(echo \"$CF\" | sed \"s/^$OPT /$RTOPT /\")\""
           "rm -f build.err"
           "ls fppmod_*.c | xargs -P \"$JOBS\" -I{} sh -c \"gcc $CF -c {} -o {}.o 2>>build.err || echo FAILED {} >> build.err\""
           "if grep -q \"error\\|FAILED\" build.err 2>/dev/null; then head -20 build.err; exit 1; fi"
-          "gcc $CF -c \"$root/runtime/fpprt.c\" -o rt_fpprt.o"
-          "gcc $CF -c \"$root/runtime/fpprt-lang.c\" -o rt_lang.o"
-          "for f in gc-platform-gnu-linux gc-stack gc-options gc-tracepoint gc-ephemeron gc-finalizer semi; do"
-          "    gcc $CF -c \"$root/runtime/gc/src/$f.c\" -o \"rt_$f.o\""
+          "gcc $RCF -c \"$root/runtime/fpprt.c\" -o rt_fpprt.o"
+          "gcc $RCF -c \"$root/runtime/fpprt-lang.c\" -o rt_lang.o"
+          "for f in gc-platform-gnu-linux gc-stack gc-options gc-tracepoint gc-ephemeron gc-finalizer $GC; do"
+          "    gcc $RCF -c \"$root/runtime/gc/src/$f.c\" -o \"rt_$f.o\""
           "done"
           "gcc fppmod_*.o rt_*.o -lm -lpthread -o fppself"
           "echo \"linked: $(ls -la fppself | awk '{print $5}') bytes\"" ]

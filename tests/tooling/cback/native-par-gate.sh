@@ -50,4 +50,9 @@ check() {
 for i in 1 2 3; do check "mmc$i" env FPPRT_HEAP_MB=2 FPPRT_HEAP_FIXED=1 "$out/p_mmc"; done
 check mmc-default "$out/p_mmc"
 check semi env FPPRT_HEAP_MB=2 FPPRT_HEAP_FIXED=1 FPPRT_POISON=1 "$out/p_semi"
-echo "NATIVE-PAR OK (lock, Parallel.iter/phased/nested, HeapRefs; mmc x4 under GC churn, semi inline)"
+# and through the CLI's own native driver, which assembles the same build the
+# lines above spell out by hand (runtime located, objects cached, mmc default)
+"$fpp" native --strict -o "$out/p_cli" "$here/parallel.fpp" > "$out/cli.log" 2>&1 || {
+    ok=0; echo "NATIVE-PAR: fpp native FAILED"; tail -5 "$out/cli.log"; exit 1; }
+check cli env FPPRT_HEAP_MB=2 FPPRT_HEAP_FIXED=1 "$out/p_cli"
+echo "NATIVE-PAR OK (lock, Parallel.iter/phased/nested, HeapRefs; mmc x4 under GC churn, semi inline, fpp native)"

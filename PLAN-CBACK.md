@@ -575,16 +575,61 @@ against 62 s, which is six minutes added to a gate to save a hundred seconds
 in it. But a compiler built that way runs 3.6x slow, and reading 144 s as
 "the native compiler's speed" is wrong by a factor of nearly four.
 
-### Still open
+### Closed (2026-10-02)
 
-* A global is still named TWO ways — `st.Globals` keys it "path:offset" while
-  the IR uses `$g<hash>`. Both are declared now (an initialiser target missing
-  from both was an undeclared identifier), so the site-named ones are dead
-  rather than wrong. Worth collapsing.
-* THE TARGET WORD IS A MUTABLE GLOBAL (`TypeInfo.targetWord`, set by
-  `setTargetWord` beside `wordBytes`/`HDR`/`ARRHDR`). That is what makes
-  `nativeint` agree between the layout and `primitiveOf`, and it is correct
-  for a process that emits ONE target. Two workspaces emitting for different
-  words in one process would race — no caller does that today, and the
-  conformance sweep emits wasm and C in separate runs deliberately.
+* **A global named two ways** — `MGlobals` reports the IR's own `$g<hash>`
+  names now; the dead site-named declarations are gone.
+* **The target word is a mutable global** — safe as it stands: every emission
+  path (wasm and the capture) runs under `WasmLinGate.gate`, so two targets
+  cannot interleave in one process.
+* **Inline allocation natively.** The bump-pointer fast path is word-agnostic;
+  each thread binds its own `$ahp`/`$alim`, and the allocation-table writes are
+  guarded by `$atbl` (`fpprt_inline_table`), so BOTH collectors take it — semi
+  is a table-less bump allocator that hands out zeroed memory. avl 2269 → 2016
+  ms (mmc), trees 1252 → 1111 (semi); a parallel allocating kernel went from
+  slower-than-one-core to 1.9x on 8.
+* **The helper layer is complete.** Every runtime/helper name the lowering can
+  call is mapped or emitted (audited against WasmLin's call sites): `$atof`,
+  `$ftoa6`, `$memsize`, `$memcopy` and raw `Memory.alloc` gained C twins; the
+  wasm debug instruments are native no-ops; JS interop is a compile-time error
+  ("not available in a native build"), not a C compile failure. The dead
+  `FPP_TODO` stubs are deleted.
+* **`fpprt_tid_scans` divided by 4** (wasm's word) for tagged objects — fixed,
+  and cached per tid as a 64-word scan mask (it ran per list element).
+* **`fpp native -o prog <files>`** builds the executable: emit, compile and link
+  against fpprt (runtime located from the checkout or `FPP_RUNTIME`, objects
+  cached per collector in `~/.cache/fpp`). `FPP_NATIVE_GC=mmc|semi`.
 
+### Measured 2026-10-02 (compiler compiling itself, i7-9700E, best of two)
+
+| compiler | time |
+|---|---|
+| F++ on .NET, cold (JIT included) | 24.3 s |
+| F++ on .NET, warm | 18.7 s |
+| F++ native, gcc -O2, semi (before today) | 41.6 s |
+| F++ native, gcc -O2, semi (inline alloc, cached witness masks, inlined scan check) | **40.1 s** |
+| F++ native, gcc -O2, mmc | 49.2 s |
+
+All outputs byte-identical (21,712,260 bytes). Two things moved it, both from
+profiles: the per-element `refMask` reload in generic code (now one register
+per function, seeded in the preamble — also 1% smaller wasm) and the scan
+check's call. Inline allocation moved `fpprt_alloc` from 3.7% to 0.1% of the
+profile, but that time reappears in the callers: the compiler is not
+allocation-bound.
+
+**What is left is structural**, and not a finishing item: every pointer local
+in the generated C lives on an EXPLICIT shadow stack (push, reload, pop through
+memory), because the LowIR is shared with wasm, where nothing else can find a
+root. .NET keeps those in registers with stack maps. Closing the remaining
+~1.65x means conservative stack scanning (Whippet supports it for mmc) or
+stack maps for the native target — a redesign of how the native target roots,
+with the LowIR's push/pop becoming optional per target.
+
+### The collector is part of every native measurement
+
+The self-host build defaults to **semi** (`GC=semi ./build.sh`), the copying
+shakeout collector — and for the compiler's own run it is the FASTER one:
+41.6 s against mmc's 49.2 s on the same sources (mmc pays in tracing and hole
+search). For the allocation benchmarks it is mixed (trees: semi 1111, mmc 946;
+avl: semi 1763, mmc 2016). `fpp native` defaults to mmc because only mmc has
+threads and per-object pinning; a single-threaded batch program may want semi.

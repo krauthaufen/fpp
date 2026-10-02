@@ -369,6 +369,95 @@ let private buildExe (out : string) (files : string list) : int =
         try System.IO.Directory.Delete (tmp, true) with _ -> ()
         0
 
+/// The fpprt runtime's sources: `FPP_RUNTIME`, or the `runtime/` directory of
+/// the checkout this CLI was built in (walking up from the binary).
+let private runtimeRoot () : string option =
+    let ok (d : string) = System.IO.File.Exists (System.IO.Path.Combine (d, "fpprt.c"))
+    match System.Environment.GetEnvironmentVariable "FPP_RUNTIME" with
+    | null | "" ->
+        let mutable dir = System.IO.Path.GetDirectoryName (System.Reflection.Assembly.GetExecutingAssembly().Location)
+        let mutable found : string option = None
+        while found.IsNone && not (isNull dir) do
+            let cand = System.IO.Path.Combine (dir, "runtime")
+            if ok cand then found <- Some cand
+            dir <- System.IO.Path.GetDirectoryName dir
+        found
+    | d -> if ok d then Some d else None
+
+/// `fpp native -o prog <file>...` — the program as a NATIVE executable: the
+/// C backend's output compiled and linked against fpprt. The gates assembled
+/// this command by hand; a user had to as well, collector flags included.
+///
+/// The collector is a build choice (`FPP_NATIVE_GC`): mmc by default — real
+/// threads, per-object pinning, the inline allocation fast path — or semi, the
+/// copying shakeout collector. The runtime's objects are compiled once per
+/// (runtime sources, collector, flags) into `~/.cache/fpp/native-<key>`.
+let private buildNative (strict : bool) (out : string) (files : string list) : int =
+    match runtimeRoot () with
+    | None ->
+        eprintfn "error: the fpprt runtime sources were not found — set FPP_RUNTIME to the runtime/ directory"
+        1
+    | Some rt ->
+    let tmp = System.IO.Path.Combine (System.IO.Path.GetTempPath (), "fpp-native-" + string (System.Diagnostics.Process.GetCurrentProcess().Id))
+    System.IO.Directory.CreateDirectory tmp |> ignore
+    let cPath = System.IO.Path.Combine (tmp, "program.c")
+    if build strict [] cPath files <> 0 then 1
+    else
+    let cc = match System.Environment.GetEnvironmentVariable "FPP_CC" with null | "" -> "cc" | v -> v
+    let opt = match System.Environment.GetEnvironmentVariable "FPP_NATIVE_OPT" with null | "" -> "-O2" | v -> v
+    let gcName = match System.Environment.GetEnvironmentVariable "FPP_NATIVE_GC" with null | "" -> "mmc" | v -> v
+    let gcFlags =
+        match gcName with
+        | "semi" -> Some [ "-DGC_ATTRS=\"" + System.IO.Path.Combine (rt, "gc/api/semi-attrs.h") + "\"" ]
+        | "mmc" ->
+            // mmc's tracer is always_inline through an indirect callee, which
+            // only resolves with optimisation on: never build it below -O2
+            Some [ "-DGC_NO_BACKGROUND_THREAD=1"; "-DGC_PARALLEL=0"
+                   "-DGC_ATTRS=\"" + System.IO.Path.Combine (rt, "gc/api/mmc-attrs.h") + "\"" ]
+        | _ -> None
+    match gcFlags with
+    | None -> eprintfn "error: FPP_NATIVE_GC must be mmc or semi (got %s)" gcName; 1
+    | Some gcFlags ->
+    let common =
+        [ "-w"; "-I" + rt; "-I" + System.IO.Path.Combine (rt, "gc/api"); "-I" + System.IO.Path.Combine (rt, "gc/src")
+          "-DNDEBUG"; "-DGC_PRECISE_ROOTS=1"
+          "-DGC_EMBEDDER=\"" + System.IO.Path.Combine (rt, "fpprt-embedder.h") + "\"" ] @ gcFlags
+    let rtSrcs =
+        [ "fpprt.c"; "fpprt-lang.c"; "gc/src/gc-platform-gnu-linux.c"; "gc/src/gc-stack.c"
+          "gc/src/gc-options.c"; "gc/src/gc-tracepoint.c"; "gc/src/gc-ephemeron.c"
+          "gc/src/gc-finalizer.c"; "gc/src/" + gcName + ".c" ]
+        |> List.map (fun f -> System.IO.Path.Combine (rt, f))
+    let rtOpt = if gcName = "mmc" then "-O2" else opt
+    // the runtime cache: keyed by every input that changes its objects
+    let key =
+        let sb = System.Text.StringBuilder ()
+        sb.Append(cc).Append(rtOpt).Append(String.concat " " common) |> ignore
+        for f in rtSrcs do sb.Append(f).Append(System.IO.File.GetLastWriteTimeUtc(f).Ticks) |> ignore
+        for h in System.IO.Directory.GetFiles (rt, "*.h") do sb.Append(h).Append(System.IO.File.GetLastWriteTimeUtc(h).Ticks) |> ignore
+        let bytes = System.Security.Cryptography.SHA256.HashData (System.Text.Encoding.UTF8.GetBytes (sb.ToString ()))
+        System.Convert.ToHexString(bytes).Substring (0, 16)
+    let home = System.Environment.GetFolderPath System.Environment.SpecialFolder.UserProfile
+    let cache = System.IO.Path.Combine (home, ".cache", "fpp", "native-" + gcName + "-" + key)
+    System.IO.Directory.CreateDirectory cache |> ignore
+    let objs = rtSrcs |> List.map (fun f -> System.IO.Path.Combine (cache, System.IO.Path.GetFileNameWithoutExtension f + ".o"))
+    let failed =
+        List.zip rtSrcs objs
+        |> List.tryPick (fun (src, o) ->
+            if System.IO.File.Exists o then None
+            else
+                let partial = o + ".tmp"
+                let rc, log = run cc ([ rtOpt; "-c"; src; "-o"; partial ] @ common)
+                if rc <> 0 then Some log
+                else System.IO.File.Move (partial, o, true); None)
+    match failed with
+    | Some log -> eprintfn "error: compiling the runtime failed:\n%s" log; 1
+    | None ->
+    let rc, log = run cc ([ opt; cPath; "-o"; out ] @ common @ objs @ [ "-lm"; "-lpthread" ])
+    if rc <> 0 then eprintfn "error: compiling the program failed:\n%s" log; 1
+    else
+        try System.IO.Directory.Delete (tmp, true) with _ -> ()
+        0
+
 /// A project names its sources in compile order and its output, so `check`
 /// and `build` take one argument instead of a hand-ordered file list.
 /// Returns None once it has reported a bad manifest.
@@ -723,6 +812,11 @@ let main argv =
              | Some (files, _, _) -> buildExe out files
              | None -> 1)
         | "exe" :: "-o" :: out :: files when not (List.isEmpty files) -> buildExe out files
+        | [ "native"; proj; "-o"; out ] when isProject proj ->
+            (match openProject proj with
+             | Some (files, _, _) -> buildNative strict out files
+             | None -> 1)
+        | "native" :: "-o" :: out :: files when not (List.isEmpty files) -> buildNative strict out files
         // ---- the browser workflow -------------------------------------------
         // `dev` and `bundle` find the project themselves: a web project has one,
         // and typing its name every time is friction the other verbs can afford
@@ -755,6 +849,8 @@ let main argv =
             eprintfn "  fpp build [--strict] [--linear] <project.fppproj> [-o out.wasm] | fpp build [--strict] -o out.wasm <file>..."
             eprintfn "      --strict: fail when any function had to be stubbed (would trap if reached)"
             eprintfn "  fpp lib -o out.fppir <file>..."
+            eprintfn "  fpp native [--strict] -o prog <file>... | fpp native <project.fppproj> -o prog"
+            eprintfn "      a native executable (C backend + fpprt); FPP_NATIVE_GC=mmc|semi, FPP_CC, FPP_NATIVE_OPT"
             eprintfn "  fpp pack <project.fppproj> -o out.fpkg      (needs a `version` line)"
             eprintfn "  fpp publish <pkg.fpkg> <registry-dir-or-url>"
             eprintfn "  fpp restore <project.fppproj>               (solves `package` lines, writes fpp.lock)"

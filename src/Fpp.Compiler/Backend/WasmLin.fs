@@ -5327,6 +5327,12 @@ type private LowCtx =
       /// compile-time constant for every such leaf, and a register apiece would
       /// be a local per struct variable for no difference in what is stored.
       mutable RefLeafWit : int
+      /// witness register -> a register holding its refMask, for witnesses
+      /// fixed for the whole body (`WitStable`). The mask is a load from a
+      /// static descriptor, and generic loops re-read it per element; seeded
+      /// once in the preamble, claimed lazily by `rootActiveGen`.
+      WitMask : Dict<int, int>
+      WitStable : Dict<int, bool>
       mutable NReg : int }
 
 /// ctx.Regs read WITHOUT the Dictionary indexer: under the linear
@@ -7842,6 +7848,16 @@ let private rootActiveGen (ctx : LowCtx) (inner : LExpr) : LExpr =
         // which holds 0, so a missing witness read as "raw" and the value was
         // left unrooted. OR in 2 (the unknown sentinel) on null, which roots.
         let refMask w =
+            if (dictTryFind ctx.WitStable w).IsSome then
+                let m =
+                    match dictTryFind ctx.WitMask w with
+                    | Some m -> m
+                    | None ->
+                        let m = freshTmp ctx
+                        dictSet ctx.WitMask w m
+                        m
+                LGet (wReg m)
+            else
             LPrim (OrW, [ LLoad (W, LGet (wReg w), 2 * wordBytes)
                           LPrim (ShlW, [ LPrim (EqW, [ LGet (wReg w); LConstW 0 ]); LConstW 1 ]) ])
         let res = freshTmp ctx
@@ -12965,6 +12981,10 @@ and private lowAllocSized (ctx : LowCtx) (tid : int) (size : int) : LExpr =
                 else [ LStore (I8, LGet (wReg mR), 0, LConstW 1)
                        LStore (I8, LGet (wReg mR), granules - 1, LConstW 32) ])
         let meta = if System.Environment.GetEnvironmentVariable "FPP_NOALLOCTBL" = "1" then [] else meta
+        // NATIVELY the collector is a link-time choice: the table writes run
+        // only where one exists (`$atbl`, set from fpprt_inline_table), so a
+        // table-less bump allocator (semi) takes the fast path as well
+        let meta = if captureLowIR then [ LIf (LGetGlobal "$atbl", meta, []) ] else meta
         LDo ([ LSet (wReg hpR, LLoad (W, LGetGlobal "$ahp", 0))
                LSet (wReg newR, LPrim (AddW, [ LGet (wReg hpR); LConstW rounded ]))
                LIf (LPrim (GtUW, [ LGet (wReg newR); LLoad (W, LGetGlobal "$alim", 0) ]),
@@ -15442,7 +15462,7 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
             (witnessVars |> List.map (fun (a,b) -> string a + "/" + string b) |> String.concat ",")
             (paramTypes |> List.map (fun t -> match prune t with TVar v -> "tv" + string v.Id | TCon (n,_) -> n | _ -> "?") |> String.concat ",")
             (selfWits |> List.map (fun (v,o) -> string v + "@" + string o) |> String.concat ","))
-    let ctx = { LSt = st; Regs = dictNew (); EnvReg = -1; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = brPays; BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; RefLeafWit = 0 - 1; NReg = 0 }
+    let ctx = { LSt = st; Regs = dictNew (); EnvReg = -1; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = brPays; BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; RefLeafWit = 0 - 1; WitMask = dictNew (); WitStable = dictNew (); NReg = 0 }
     // hidden witness-pointer params come FIRST (i32), one per quantified type
     // var, recorded in ctx.Witness so a generic aggregate can read the element
     // type's witness. Regular params follow.
@@ -15773,6 +15793,10 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                     (match dictTryFind ctx.Witness tv.Id with Some w -> Some (regOf ctx (key pv), w) | None -> None)
                 | _ -> None)
            else [])
+    // the witnesses fixed for the whole body: the parameters' and the ones the
+    // preamble seeds (self/const). One registered DURING lowering may be
+    // assigned mid-body, so it is not cached.
+    for _, w in dictPairs ctx.Witness do dictSet ctx.WitStable w true
     let sink = vecNew ()
     st.GapSink <- Some sink
     preRecGroups ctx body
@@ -15826,6 +15850,14 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
         // lowering and a struct PARAM before it — one seed covers both.
         @ (if ctx.RefLeafWit >= 0 then [ LSet (wReg ctx.RefLeafWit, witnessPtrRMKT st 4 4 1 5 "obj") ] else [])
         @ byrefPreamble @ selfPreamble @ constPreamble @ fnChk
+        // the cached refMasks LAST: the self/const seeds above set witness
+        // registers these read
+        @ (dictPairs ctx.WitMask
+           |> List.sortBy fst
+           |> List.map (fun (w, m) ->
+               let ld = LLoad (W, LGet (wReg w), 2 * wordBytes)
+               let nul = LPrim (ShlW, [ LPrim (EqW, [ LGet (wReg w); LConstW 0 ]); LConstW 1 ])
+               LSet (wReg m, LPrim (OrW, [ ld; nul ]))))
     let bodyLow0 = if List.isEmpty preamble then bodyLow1 else LDo (preamble, bodyLow1)
     // a SCALAR result leaves the body unboxed and is parked in a typed
     // register across the scope exit. Parking it as a word meant boxing the
@@ -16098,7 +16130,7 @@ let private emitLambdaLow (st : St) (m : Mod) (lamName : string) (pv : VarId) (p
     // which construct in it lowered to a trap
     if System.Environment.GetEnvironmentVariable "FPP_LAM_DUMP" = lamName then
         eprintfn "LAM %s = %s" lamName (printExpr body)
-    let ctx = { LSt = st; Regs = dictNew (); EnvReg = 0; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = dictNew (); BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; RefLeafWit = 0 - 1; NReg = 0 }
+    let ctx = { LSt = st; Regs = dictNew (); EnvReg = 0; RegTys = vecNew (); VarScalar = dictNew (); VarKind = dictNew (); StructVars = dictNew (); Witness = dictNew (); ClassCtorWits = []; OrderedWits = []; SretDst = None; BrPays = dictNew (); BrPost = []; OobUsed = false; ClassWit = None; EnvAddr = None; Slotted = dictNew (); ActiveGen = []; SlottedGen = []; RefLeafWit = 0 - 1; WitMask = dictNew (); WitStable = dictNew (); NReg = 0 }
     let envId = freshTmp ctx
     let argId = freshReg ctx (key pv)
     // GC: root the env AND a ref-typed argument on the shadow stack for the body's
@@ -18833,6 +18865,9 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     if gc then globalI32Mut m "$tiend" 0
     // where the collector's bump pointer and its limit live
     if gc then globalI32Mut m "$ahp" 0
+    // the native allocation-table flag the capture's inline path reads; the
+    // wasm module itself never consults it (C sets it at startup)
+    if gc && captureLowIR then globalI32Mut m "$atbl" 1
     if gc then globalI32Mut m "$alim" 0
     // callbacks/cleanups (GC): the next free slot in the cbBase root area,
     // and the freelist of recycled one-shot cleanup slots (odd-tagged links
@@ -19765,7 +19800,10 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     (if captureLowIR then
         capturedModule <-
             Some { MFuncs = vecToList capturedFuncs
-                   MGlobals = dictPairs st.Globals |> List.map fst
+                   // under the IR's OWN names (`$g<hash>`, what every
+                   // LGetGlobal says), not the definition site the table is
+                   // keyed by: the C side declared both spellings, one dead
+                   MGlobals = dictPairs st.Globals |> List.map (fun (k, _) -> uniqueName "$g" k)
                    MStrConsts = vecToList st.GcConstData
                    MTids =
                      vecToList st.TidRegs

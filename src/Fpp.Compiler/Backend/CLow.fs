@@ -353,6 +353,19 @@ and private runtimeName (f : string) : string option =
     // a STRING POINTER in, a RAW machine value out — see `emitTrio`
     | "$atoi" -> Some "fpp_atoi_"
     | "$atol" -> Some "fpp_atol_"
+    // hand-written wasm helpers with no LowIR body: each needs its C twin, or
+    // the call is `fpp_UNMAPPED_…` — a compile error, only for a program that
+    // reaches it (no conformance suite did)
+    | "$atof" -> Some "fpp_atof_"
+    | "$ftoa6" -> Some "fpp_ftoa6_"
+    | "$memsize" -> Some "fpp_memsize_"
+    | "$memcopy" -> Some "fpp_memcopy_"
+    // the wasm DEBUG instruments (FPP_CONSCHECK, FPP_MATCHDBG, …) have no
+    // native runtime behind them: answer "live / not a ref" and do nothing
+    | "$fpdbglive" -> Some "fpp_dbg_live1_"
+    | "$fpslotref" -> Some "fpp_dbg_zero2_"
+    | "$fpdbgval" | "$fpdbgwit" | "$fpchkval" | "$fpchkrawcell" -> Some "fpp_dbg_zero2_"
+    | "$fpchkgenfield" -> Some "fpp_dbg_zero4_"
     | "$lappend" -> Some "fpp_wlappend"
     | "$fpalloc" -> Some "fpprt_alloc"
     | "$fpallocn" -> Some "fpprt_alloc_array"
@@ -595,6 +608,20 @@ and exprAny (ps : LStmt -> bool) (pe : LExpr -> bool) (e : LExpr) : bool =
      | _ -> false)
 
 let private isLoop (st : LStmt) : bool = match st with LWhile _ -> true | _ -> false
+
+let private jsCallS (st : LStmt) : bool =
+    match st with
+    | LCallVoidS (n, _) -> n.StartsWith "$jsi"
+    | _ -> false
+
+let private jsCallE (e : LExpr) : bool =
+    match e with
+    | LCall (n, _) -> n.StartsWith "$jsi"
+    | _ -> false
+
+/// Does the module call into JS interop anywhere? A native build cannot.
+let usesJsInterop (md : LModule) : bool =
+    md.MFuncs |> List.exists (fun f -> List.exists (stmtAny jsCallS jsCallE) f.LBody)
 
 let private usesPool (st : LStmt) : bool =
     match st with
@@ -989,6 +1016,30 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     L "      while (k) buf[w++] = d[--k]; }"
     L "    return fpp_wstr_of_units(buf, (uintptr_t)w); }"
     L "static uintptr_t fpp_wstr_of_char(uintptr_t c){ uint16_t u = (uint16_t)c; return fpp_wstr_of_units(&u, 1); }"
+    // a float parsed from a STRING (UTF-16 units, the length at one word)
+    L "static double fpp_atof_(uintptr_t s){"
+    L "    char buf[128]; uintptr_t n, i; uint16_t c;"
+    L "    if (!s) return 0.0;"
+    L "    n = fpp_ld_(s, FPPW); if (n > sizeof buf - 1) n = sizeof buf - 1;"
+    L "    for (i = 0; i < n; i++) { memcpy(&c, (void *)(s + 2*FPPW + 2*i), 2); buf[i] = (char)(c < 128 ? c : '?'); }"
+    L "    buf[n] = 0; return strtod(buf, 0); }"
+    // `%f`'s six-digit fallback, when the prelude's exact formatter is absent
+    L "static uintptr_t fpp_ftoa6_(uintptr_t x){"
+    L "    char b[352]; uint16_t u[352]; int k, i;"
+    L "    k = snprintf(b, sizeof b, \"%.6f\", fpp_ldf_(x, FPPW, 3)); if (k > 351) k = 351;"
+    L "    for (i = 0; i < k; i++) u[i] = (uint16_t)(unsigned char)b[i];"
+    L "    return fpp_wstr_of_units(u, (uintptr_t)k); }"
+    // the Mem module natively: no linear memory to measure, so the whole
+    // address range is in bounds; a copy is a memmove
+    L "static uintptr_t fpp_memsize_(void){ return (uintptr_t)0x7fffffff; }"
+    // `Memory.alloc`: raw memory the collector never sees — wasm bumps an
+    // arena in linear memory, natively it is zeroed C heap, never freed (the
+    // arena is not either)
+    L "static uintptr_t fpp_alloc_raw(uintptr_t n){ void *p = calloc(1, (size_t)(intptr_t)n ? (size_t)(intptr_t)n : 1); if (!p) abort(); return (uintptr_t)p; }"
+    L "static uintptr_t fpp_dbg_live1_(uintptr_t a){ (void)a; return 1; }"
+    L "static uintptr_t fpp_dbg_zero2_(uintptr_t a, uintptr_t b){ (void)a; (void)b; return 0; }"
+    L "static uintptr_t fpp_dbg_zero4_(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d){ (void)a; (void)b; (void)c; (void)d; return 0; }"
+    L "static uintptr_t fpp_memcopy_(uintptr_t d, uintptr_t s, uintptr_t n){ memmove((void *)d, (const void *)s, (size_t)(intptr_t)n); return 0; }"
     L "static uintptr_t fpp_cidof_(uintptr_t);"
     L "static uintptr_t fpp_info_(uintptr_t);"
     L "static uintptr_t fpp_vtslot_(uintptr_t, int);"
@@ -1518,17 +1569,7 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     line b "#include <stdio.h>"
     line b "#include <stdlib.h>"
     line b "extern uintptr_t fpprt_inline_hp_addr(void); extern uintptr_t fpprt_inline_limit_addr(void);"
-    line b "#define FPP_TODO(n) do { fputs(\"fpp: unimplemented in the C backend: \" n \"\\n\", stderr); abort(); } while (0)"
-    line b "static uintptr_t fpp_literNew(uintptr_t a){ (void)a; FPP_TODO(\"literNew\"); }"
-    line b "static uintptr_t fpp_literCur(uintptr_t a){ (void)a; FPP_TODO(\"literCur\"); }"
-    line b "static uintptr_t fpp_literNext(uintptr_t a){ (void)a; FPP_TODO(\"literNext\"); }"
-    line b "static uintptr_t fpp_isBuiltinSeq(uintptr_t a){ (void)a; FPP_TODO(\"isBuiltinSeq\"); }"
     
-    line b "static uintptr_t fpp_str_find(uintptr_t a, uintptr_t c, uintptr_t d){ (void)a;(void)c;(void)d; FPP_TODO(\"str_find\"); }"
-    line b "static uintptr_t fpp_strsub(uintptr_t a, uintptr_t c, uintptr_t d){ (void)a;(void)c;(void)d; FPP_TODO(\"strsub\"); }"
-    line b "static uintptr_t fpp_str_split_char(uintptr_t a, uintptr_t c){ (void)a;(void)c; FPP_TODO(\"str_split_char\"); }"
-    line b "static uintptr_t fpp_str_trim_start_chars(uintptr_t a, uintptr_t c){ (void)a;(void)c; FPP_TODO(\"str_trim_start\"); }"
-    line b "static uintptr_t fpp_str_trim_end_chars(uintptr_t a, uintptr_t c){ (void)a;(void)c; FPP_TODO(\"str_trim_end\"); }"
     // environment: the native answer is getenv, byte at a time like the shim
     line b "static uintptr_t fpp_rhash_(uintptr_t a, uintptr_t b){ (void)b; return (uintptr_t)fpp_hashv(a); }"
     // `fpprt_tid_scans` lives in the WASM shim, so the native build has no
@@ -1536,24 +1577,66 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // collector scan byte offset `off` of an object of type `tid`?
     line b "struct fpprt_type_intern { uint32_t size; uint32_t kind; uint32_t nrefs; const uint32_t *refoffs; const char *name; };"
     line b "extern struct fpprt_type_intern *fpprt_types_; extern uint32_t fpprt_ntypes_;"
-    line b "static uint32_t fpprt_tid_scans(uint32_t tid, uint32_t off){"
-    line b "    if (tid >= fpprt_ntypes_) return 1;"
+    // The answer is a pure function of (tid, off) once the types are
+    // registered, and generic list code asks it PER ELEMENT (3.8% of the
+    // native compiler's own run). So each tid's answer for the first 64 words
+    // is cached as a bitmask, filled on first use. A TAGGED object's payload
+    // index counts WORDS — `off / 4` was wasm's word and halved it here.
+    line b "static uint32_t fpprt_tid_scans_slow_(uint32_t tid, uint32_t off){"
     line b "    struct fpprt_type_intern *t = &fpprt_types_[tid];"
     line b "    if (t->kind == 0) { uint32_t i; for (i = 0; i < t->nrefs; i++) if (t->refoffs[i] == off) return 1; return 0; }"
-    line b "    if (t->kind == 5) return (off / 4) >= t->nrefs;"
-    line b "    if (t->kind == 1) return off >= 8;"
+    line b "    if (t->kind == 5) return (off / (uint32_t)sizeof(uintptr_t)) >= t->nrefs;"
+    line b "    if (t->kind == 1) return off >= 2 * (uint32_t)sizeof(uintptr_t);"
     line b "    return 0;"
+    line b "}"
+    line b "extern uint64_t *fpp_scanmask_; extern uint32_t fpp_scanmask_n_;"
+    line d "uint64_t *fpp_scanmask_; uint32_t fpp_scanmask_n_;"
+    line b "static uint32_t fpprt_tid_scans_fill_(uint32_t tid, uint32_t off) __attribute__((noinline));"
+    line b "static uint32_t fpprt_tid_scans_fill_(uint32_t tid, uint32_t off){"
+    line b "    uint32_t w; uint64_t m = (uint64_t)1 << 63;"
+    line b "    for (w = 0; w < 63; w++) if (fpprt_tid_scans_slow_(tid, w * (uint32_t)sizeof(uintptr_t))) m |= (uint64_t)1 << w;"
+    line b "    __atomic_store_n(&fpp_scanmask_[tid], m, __ATOMIC_RELAXED);"
+    line b "    return (uint32_t)((m >> (off / sizeof(uintptr_t))) & 1); }"
+    // the per-element fast path, INLINED at each call: as an out-of-line call
+    // it was 2.3% of a self-compile, nearly all of it call overhead
+    line b "static inline __attribute__((always_inline)) uint32_t fpprt_tid_scans(uint32_t tid, uint32_t off){"
+    line b "    if (tid >= fpprt_ntypes_) return 1;"
+    line b "    if (off % sizeof(uintptr_t) || off / sizeof(uintptr_t) >= 63) return fpprt_tid_scans_slow_(tid, off);"
+    line b "    if (__builtin_expect(tid >= __atomic_load_n(&fpp_scanmask_n_, __ATOMIC_ACQUIRE), 0)) return fpprt_tid_scans_slow_(tid, off);"
+    line b "    { uint64_t m = __atomic_load_n(&fpp_scanmask_[tid], __ATOMIC_RELAXED);"
+    line b "      if (__builtin_expect(!m, 0)) return fpprt_tid_scans_fill_(tid, off);"
+    line b "      return (uint32_t)((m >> (off / sizeof(uintptr_t))) & 1); }"
     line b "}"
     line b "static uintptr_t fpp_str_of_int(uintptr_t n){ char b[24]; int k = snprintf(b, sizeof b, \"%lld\", (long long)(intptr_t)n); return (uintptr_t)fpp_str_c(b, (size_t)k); }"
     line b "static uintptr_t fpp_str_of_char(uintptr_t c){ char b[8]; int k = snprintf(b, sizeof b, \"%c\", (int)c); return (uintptr_t)fpp_str_c(b, (size_t)k); }"
     line b "extern char *getenv(const char *);"
     line b "extern _Thread_local char fpp_envbuf_[256]; extern _Thread_local const char *fpp_envval_;"
     line d "_Thread_local char fpp_envbuf_[256]; _Thread_local const char *fpp_envval_;"
+    // THE ENVIRONMENT DOES NOT CHANGE UNDER A RUNNING PROGRAM, and getenv is a
+    // linear scan of it. The compiler's own debug flags are read inside hot
+    // lowering paths: natively that was 5% of a self-compile (on .NET the
+    // same reads are a cached dictionary and cost nothing measurable). So
+    // each name's answer is remembered — a small table, by content.
+    line b "struct fpp_envc_ { char name[64]; const char *val; int used; };"
+    line b "extern struct fpp_envc_ fpp_envcache_[256]; extern pthread_mutex_t fpp_envmu_;"
+    line d "struct fpp_envc_ fpp_envcache_[256]; pthread_mutex_t fpp_envmu_ = PTHREAD_MUTEX_INITIALIZER;"
+    line b "static const char *fpp_getenv_cached_(const char *nm, size_t n){"
+    line b "    uint32_t h = 2166136261u; size_t i; const char *v;"
+    line b "    if (n >= 63) return getenv(nm);"
+    line b "    for (i = 0; i < n; i++) h = (h ^ (unsigned char)nm[i]) * 16777619u;"
+    line b "    pthread_mutex_lock(&fpp_envmu_);"
+    line b "    for (i = 0; i < 256; i++) {"
+    line b "        struct fpp_envc_ *e = &fpp_envcache_[(h + i) & 255];"
+    line b "        if (!e->used) { e->used = 1; memcpy(e->name, nm, n + 1); e->val = getenv(nm); v = e->val;"
+    line b "                        pthread_mutex_unlock(&fpp_envmu_); return v; }"
+    line b "        if (strcmp(e->name, nm) == 0) { v = e->val; pthread_mutex_unlock(&fpp_envmu_); return v; } }"
+    line b "    pthread_mutex_unlock(&fpp_envmu_);"
+    line b "    return getenv(nm); }"
     line b "static uintptr_t fpp_fpenvget(uintptr_t p, uintptr_t n){"
     line b "    uintptr_t i; const uint16_t *src = (const uint16_t *)p;"
     line b "    if (n >= sizeof fpp_envbuf_) return (uintptr_t)-1;"
     line b "    for (i = 0; i < n; i++) fpp_envbuf_[i] = (char)(src[i] & 0xFF);"
-    line b "    fpp_envbuf_[n] = 0; fpp_envval_ = getenv(fpp_envbuf_);"
+    line b "    fpp_envbuf_[n] = 0; fpp_envval_ = fpp_getenv_cached_(fpp_envbuf_, (size_t)n);"
     line b "    if (!fpp_envval_) return (uintptr_t)-1;"
     line b "    return (uintptr_t)strlen(fpp_envval_);"
     line b "}"
@@ -1571,11 +1654,9 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // cannot fall behind a new one.
     let globals = dictNew<string, bool> ()
     for g in md.MGlobals do dictSet globals g true
-    // AN INITIALISER'S TARGET IS A GLOBAL TOO, and it is named the way the IR
-    // names it (`$g<hash>`) while `MGlobals` carries the definition SITE
-    // ("t.fpp:192"). The two lists are the same globals under two spellings,
-    // so the site-named ones are dead here — harmless — but a target missing
-    // from both is an undeclared identifier and the module does not compile.
+    // AN INITIALISER'S TARGET IS A GLOBAL TOO, under the IR's `$g<hash>` name
+    // like everything in `MGlobals`; one missing from both is an undeclared
+    // identifier and the module does not compile.
     for (nm, st2) in md.MInitStore do
         dictSet globals nm true
         // a struct global's LEAVES are globals too, and one the program only
@@ -1586,7 +1667,7 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // the backend's OWN globals. Walking the IR finds the ones lowered code
     // names, but these are set up by the startup and read by hand-written
     // helpers, so nothing in the captured tree mentions them.
-    for g in [ "$sbuf"; "$ti"; "$tiidx"; "$tiend"; "$ahp"; "$alim"; "$unord"
+    for g in [ "$sbuf"; "$ti"; "$tiidx"; "$tiend"; "$ahp"; "$alim"; "$atbl"; "$unord"
                "$cbfree"; "$cbnext" ] do
         dictSet globals g true
     let rec ge (e : LExpr) : unit =
@@ -1631,8 +1712,11 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     for g, _ in dictPairs globals do
         if g <> "$roots" && g <> "$sp" && (dictTryFind globalSlots g).IsNone then
             let t = match dictTryFind gTy g with Some t -> t | None -> W
-            line b ("extern " + cTy t + " g_" + cident g + ";")
-            line d (cTy t + " g_" + cident g + ";")
+            // the allocation cache is PER THREAD: each mutator bumps its own
+            // pointer, and a worker reading the main thread's would race it
+            let tls = if g = "$ahp" || g = "$alim" then "_Thread_local " else ""
+            line b ("extern " + tls + cTy t + " g_" + cident g + ";")
+            line d (tls + cTy t + " g_" + cident g + ";")
     line b ("#define g_" + cident "$roots" + " g_roots")
     line b ("#define g_" + cident "$sp" + " g_sp")
     line b ""
@@ -1697,6 +1781,10 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     line b "    { int k = __atomic_fetch_add(&fpp_wstk_next_, 1, __ATOMIC_ACQ_REL); fpprt_ref *s;"
     line b "      if (k >= __atomic_load_n(&fpp_wstk_n_, __ATOMIC_ACQUIRE)) { fputs(\"fpp: out of worker stacks\\n\", stderr); abort(); }"
     line b "      s = fpp_wstk_[k];"
+    // this thread's OWN allocation cache: the worker's mutator was attached
+    // by the pool, so its bump pointer and limit exist by now
+    line b ("      g_" + cident "$ahp" + " = (uintptr_t)fpprt_inline_hp_addr();")
+    line b ("      g_" + cident "$alim" + " = (uintptr_t)fpprt_inline_limit_addr();")
     line b "      g_sp = (uintptr_t)(s + 1) - g_roots;"
     line b "      fpp_stk_end_ = (uintptr_t)(s + FPP_WSTK_SLOTS);"
     line b "      fpp_tready_ = 1; } }"
@@ -1832,12 +1920,20 @@ let emitModuleParts (md : LModule) : string list * string list * string list * (
     // — the same two imports the wasm startup binds.
     line b ("g_" + cident "$ahp" + " = (uintptr_t)fpprt_inline_hp_addr();")
     line b ("g_" + cident "$alim" + " = (uintptr_t)fpprt_inline_limit_addr();")
+    line b ("g_" + cident "$atbl" + " = (uintptr_t)fpprt_inline_table();")
     line b "g_roots = (uintptr_t)FPP_ROOTS;"
     line b "g_sp = (uintptr_t)(FPP_ROOT_SLOTS_FIXED * sizeof(uintptr_t));"
     line b "fpp_stk_end_ = (uintptr_t)(FPP_ROOTS + FPP_ROOT_SLOTS);"
     line b "fpp_tready_ = 1;"
     line b "fpprt_add_static_roots(FPP_ROOTS, FPP_ROOT_SLOTS);"
     line b "fpp_register_types();"
+    // the scan-mask cache covers every type registered at startup; a later
+    // tid takes the slow path
+    // FIXED SIZE: most cell types register AFTER startup (a list's tid is
+    // chosen per element kind on first use), so sizing it to the startup
+    // count sent nearly every lookup down the slow path
+    line b "fpp_scanmask_ = calloc(65536, sizeof(uint64_t));"
+    line b "__atomic_store_n(&fpp_scanmask_n_, fpp_scanmask_ ? 65536u : 0u, __ATOMIC_RELEASE);"
     // THE DESCRIPTOR POOL. Witnesses are POINTERS INTO IT, so it must exist,
     // and stay put, before any generic code runs — it is metadata, never
     // collected, and a witness address has to remain valid across every

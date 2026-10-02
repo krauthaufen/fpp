@@ -64,6 +64,26 @@ at `module A`'s Word. Aliases are also keyed by declaration now
 (`$aliasdecl:path:offset`), and expansion follows the resolver's binding of the
 written token before falling back to the name.
 
+## The C backend is complete; what it costs is the shadow stack
+
+`fpp native -o prog <files>` builds an executable (C + fpprt, runtime objects
+cached per collector, `FPP_NATIVE_GC=mmc|semi`). Every helper name the lowering
+can call has a C twin — the audit is "grep WasmLin's call sites, check each is
+mapped or emitted" and is worth rerunning after adding a hand-written wasm
+helper; an unmapped one is a C compile error only for the program that reaches
+it, which no gate may. JS interop in a native build is a compile-time error.
+
+Native inline allocation works for BOTH collectors: the table writes ride a
+`$atbl` flag (`fpprt_inline_table`) so semi's table-less bump allocator takes
+the fast path too. The wasm reactor keeps its mmc-only rule — its code writes
+the table unconditionally.
+
+Two measurement traps from this pass: the self-host build links SEMI by default
+(and semi is the faster collector for the compiler's own run, 40 s vs mmc's 49);
+and a native profile showed `getenv` at 5% that the .NET profile never did —
+the env-gated debug flags are read in hot paths, cheap as a .NET dictionary and
+a linear scan natively. The C helper caches them.
+
 ## A global's root slot must be decided on the SAME type as its storage
 
 A one-field `[<Struct>]` collapses to its field, so `{ Ns : int64 }` (and

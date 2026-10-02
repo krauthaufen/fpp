@@ -1525,7 +1525,11 @@ type Workspace() =
             // property. Same lowering code, different target — a parameter
             // cannot disagree with itself the way two lowerings did.
             Fpp.Backend.WasmLin.setTargetWord 8
-            Fpp.Backend.WasmLin.inlineAlloc <- false
+            // the bump-pointer fast path is word-agnostic (hp and limit are
+            // separate loads, the header one word), and the C side gives each
+            // thread its own cache; a collector it does not match (semi)
+            // publishes a pair that fails every limit test
+            Fpp.Backend.WasmLin.inlineAlloc <- true
             Fpp.Backend.WasmLin.structGlobalLeaves <- false
             try
                 Fpp.Backend.WasmLin.captureProgramLowIR (fun () ->
@@ -1663,7 +1667,12 @@ type Workspace() =
     /// C against fpprt. Stubs land in EmitWarnings exactly as for wasm.
     member this.EmitProgramC () : string * string list =
         let md, errs = this.CaptureProgramLowIR ()
+        // JS INTEROP has no native meaning — there is no host page to call.
+        // Said here, at compile time: left to the C compiler it surfaced as an
+        // undeclared `fpp_UNMAPPED_$jsi_…`, naming nothing in the source.
+        let jsUse = Fpp.Backend.CLow.usesJsInterop md
         if not (List.isEmpty errs) then "", errs
+        elif jsUse then "", [ "JS interop ([<JsImport>] / jsCall / js values) is not available in a native build — target .wasm" ]
         else String.concat "\n" (Fpp.Backend.CLow.emitModule md), []
 
     /// Produce a fat-IR library from the current project files.
