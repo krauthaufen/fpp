@@ -57,6 +57,61 @@ let private symbolKind (detail : string) : int =
     | "let" -> 12
     | _ -> 13
 
+/// Where the incremental chain is kept between editor sessions: the same
+/// cache directory `fpp cache` manages, one file per set of loaded projects.
+/// File IO lives HERE, in the host — the compiler library only ever sees
+/// the chain as text.
+module ChainStore =
+    let private dir () : string =
+        match System.Environment.GetEnvironmentVariable "FPP_CACHE_DIR" with
+        | null | "" ->
+            let bas =
+                match System.Environment.GetEnvironmentVariable "XDG_CACHE_HOME" with
+                | null | "" ->
+                    System.IO.Path.Combine (
+                        System.Environment.GetFolderPath System.Environment.SpecialFolder.UserProfile, ".cache")
+                | x -> x
+            System.IO.Path.Combine (bas, "fpp")
+        | d -> d
+
+    /// the COMPILER build the chain was computed by: it holds inferred
+    /// types, so any change to the compiler makes it worthless
+    let stamp : string =
+        try
+            let asm = typeof<Workspace>.Assembly.Location
+            let fi = System.IO.FileInfo asm
+            asm + "|" + string fi.Length + "|" + string fi.LastWriteTimeUtc.Ticks
+        with _ -> "unknown"
+
+    let fileFor (projects : string list) : string =
+        if System.Environment.GetEnvironmentVariable "FPP_NO_CHAIN_CACHE" = "1" then ""
+        else
+            let key = String.concat ";" (List.sort projects)
+            let name =
+                match projects with
+                | [ p ] -> System.IO.Path.GetFileNameWithoutExtension p
+                | _ -> "projects"
+            System.IO.Path.Combine (dir (), "chain-" + name + "-" + string (uint32 (Fpp.Prelude.strHash key)) + ".sx")
+
+    let read (file : string) : string option =
+        try
+            if file <> "" && System.IO.File.Exists file then Some (System.IO.File.ReadAllText file) else None
+        with _ -> None
+
+    /// written beside and MOVED into place: a reader never sees half a file
+    let write (file : string) (text : string) : unit =
+        try
+            System.IO.Directory.CreateDirectory (System.IO.Path.GetDirectoryName file) |> ignore
+            let tmp = file + ".tmp"
+            System.IO.File.WriteAllText (tmp, text)
+            System.IO.File.Move (tmp, file, true)
+        with e -> eprintfn "fpp-lsp: could not keep the chain: %s" e.Message
+
+    let delete (file : string) : unit =
+        try
+            if file <> "" && System.IO.File.Exists file then System.IO.File.Delete file
+        with _ -> ()
+
 type Server(ws : Workspace) =
     let mutable exitRequested = false
     /// project files already loaded, so a second file from the same project
@@ -75,6 +130,15 @@ type Server(ws : Workspace) =
     /// the document edited most recently: published FIRST, from a check
     /// that stops at it
     let mutable lastEdited = ""
+    /// where the incremental chain is kept between sessions ("" = nowhere yet)
+    let mutable chainFile = ""
+    /// whether a kept chain exists for this project: when not, the first
+    /// complete check writes one rather than waiting for shutdown
+    let mutable chainSaved = false
+    /// the workspace's chain version when it was last kept or taken back
+    let mutable savedVersion = 0 - 1
+    /// set by `shutdown`: the stdio loop keeps the chain AFTER answering
+    let mutable saveAfterReply = false
 
     member _.ExitRequested = exitRequested
     member _.SetDeferDiagnostics (on : bool) = deferDiagnostics <- on
@@ -94,7 +158,34 @@ type Server(ws : Workspace) =
             | Some proj when not (loadedProjects.Contains proj) ->
                 loadedProjects.Add proj |> ignore
                 ws.LoadProject proj |> ignore
+                // the chain a previous session kept for these projects
+                chainFile <- ChainStore.fileFor (Seq.toList loadedProjects)
+                chainSaved <- false
+                (match ChainStore.read chainFile with
+                 | Some text ->
+                     let n = ws.ImportChain ChainStore.stamp text
+                     chainSaved <- n > 0
+                     savedVersion <- ws.ChainVersion
+                     eprintfn "fpp-lsp: kept chain: %d of %d files" n (List.length ws.ProjectFiles)
+                 | None -> ())
             | _ -> ()
+
+    /// Keep the chain for the next session. Costs seconds on a large
+    /// project (encode, verify, write), so it runs at shutdown and once
+    /// after the first complete check when nothing was kept yet.
+    member _.SaveChain () : unit =
+        if chainFile <> "" && ws.ChainVersion <> savedVersion then
+            let text = ws.ExportChain ChainStore.stamp
+            if text <> "" then
+                ChainStore.write chainFile text
+                chainSaved <- true
+                savedVersion <- ws.ChainVersion
+
+    /// the stdio loop asks after sending each batch of replies
+    member _.TakeSaveRequest () : bool =
+        let r = saveAfterReply
+        saveAfterReply <- false
+        r
 
     member private this.PublishDiagnostics (path : string) : JsonNode =
         this.PublishDiagnosticsList path (ws.AllDiagnostics path)
@@ -162,7 +253,11 @@ type Server(ws : Workspace) =
     /// once `cancel ()` says new input is waiting (the chain keeps what was
     /// done). Finished, it publishes every open document as a full flush.
     member this.FlushRest (cancel : unit -> bool) : JsonNode list =
-        if ws.CheckRest cancel then this.FlushDiagnostics () else []
+        if ws.CheckRest cancel then
+            let out = this.FlushDiagnostics ()
+            (if not chainSaved then this.SaveChain ())
+            out
+        else []
 
     /// Handle one incoming message; returns the messages to send back.
     member this.Handle (msg : JsonNode) : JsonNode list =
@@ -359,12 +454,18 @@ type Server(ws : Workspace) =
                  // republished — unchanged lists included, since the point
                  // is to see what a from-scratch check says
                  ws.ClearCaches ()
+                 ChainStore.delete chainFile
+                 chainSaved <- false
                  lastSent.Clear ()
                  respond null @ this.FlushDiagnostics ()
              | other ->
                  [ jobj [ "jsonrpc", jstr "2.0"; "id", id.DeepClone()
                           "error", jobj [ "code", jint -32601; "message", jstr ("unknown command " + other) ] ] ])
-        | "shutdown" -> respond null
+        | "shutdown" ->
+            // answered at once; the chain is kept right after the reply goes
+            // out, so the editor never waits seconds for a shutdown
+            saveAfterReply <- true
+            respond null
         | "exit" ->
             exitRequested <- true
             []

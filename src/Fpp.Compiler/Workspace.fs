@@ -385,7 +385,9 @@ module private Chain =
           ETree : Parser.ParseResult
           EBind : Analysis.Resolve.BindResult
           EInfer : Analysis.Infer.InferResult
-          ECe : (int * string) list }
+          ECe : (int * string) list
+          /// every name the file mentions (`namesOf`), for the selective recheck
+          ENames : Fpp.Prelude.Dict<string, bool> }
 
     let copyDict (src : Fpp.Prelude.Dict<'k, 'v>) : Fpp.Prelude.Dict<'k, 'v> =
         let d = dictNew<'k, 'v> ()
@@ -528,12 +530,16 @@ module private Chain =
           ROldEnd : int
           RShift : int
           ROldLen : int
+          /// an EARLIER edit this one follows: offsets go through it first.
+          /// Keystrokes compose — one span each — where diffing the first
+          /// text against the last would merge them into one wide span
+          RPrev : Reloc option
           mutable RFail : bool
           /// why it failed, for FPP_INC_TIMES
           mutable RWhy : string }
 
     let noReloc () : Reloc =
-        { RPath = "\000"; RStart = 2000000000; ROldEnd = 2000000000; RShift = 0; ROldLen = 2000000000; RFail = false; RWhy = "" }
+        { RPath = "\000"; RStart = 2000000000; ROldEnd = 2000000000; RShift = 0; ROldLen = 2000000000; RPrev = None; RFail = false; RWhy = "" }
 
     let relocOf (path : string) (oldT : string) (newT : string) : Reloc =
         let lo = strLen oldT
@@ -542,14 +548,24 @@ module private Chain =
         while p < lo && p < ln && charAt oldT p = charAt newT p do p <- p + 1
         let mutable s = 0
         while s < lo - p && s < ln - p && charAt oldT (lo - 1 - s) = charAt newT (ln - 1 - s) do s <- s + 1
-        { RPath = path; RStart = p; ROldEnd = lo - s; RShift = ln - lo; ROldLen = lo; RFail = false; RWhy = "" }
+        { RPath = path; RStart = p; ROldEnd = lo - s; RShift = ln - lo; ROldLen = lo; RPrev = None; RFail = false; RWhy = "" }
 
     /// Offsets at or past 10M are SYNTHETIC — a fixed bias plus a counter
     /// (derived instances at 300M, CE rewrites at 500M, stamps at 800M) —
     /// and name no source position, so no edit moves them. One between the
     /// end of the file and that bias could be EOF-relative (anonymous
     /// record types live past EOF), so it fails rather than guess.
-    let reloOff (r : Reloc) (o : int) : int =
+    let rec reloOff (r : Reloc) (o0 : int) : int =
+        let o =
+            match r.RPrev with
+            | Some pr ->
+                let x = reloOff pr o0
+                (if pr.RFail && not r.RFail then
+                    r.RFail <- true
+                    r.RWhy <- pr.RWhy)
+                pr.RFail <- false
+                x
+            | None -> o0
         if o < r.RStart then o
         elif o >= 10000000 then o
         elif o >= r.ROldEnd && o < r.ROldLen then o + r.RShift
@@ -557,6 +573,10 @@ module private Chain =
             (if not r.RFail then r.RWhy <- "offset " + string o)
             r.RFail <- true
             o
+
+    /// `r` after `prev`: offsets of the text `prev` started from, through both
+    let compose (prev : Reloc) (r : Reloc) : Reloc =
+        { r with RPrev = Some { prev with RFail = false; RWhy = "" } }
 
     let reloDef (r : Reloc) (d : Analysis.Resolve.Definition) : Analysis.Resolve.Definition =
         if d.Path = r.RPath then { d with Offset = reloOff r d.Offset } else d
@@ -618,7 +638,9 @@ module private Chain =
         { B : Fpp.Prelude.Builder
           Vars : Fpp.Prelude.Dict<int, int>
           mutable NextVar : int
-          R : Reloc }
+          R : Reloc
+          /// whether `@<offset>` in a key is the relocated file's own
+          At : bool }
 
     let fpS (f : Fp) (s : string) : unit = sbAdd f.B s
     let fpI (f : Fp) (i : int) : unit = sbAdd f.B (string i)
@@ -804,20 +826,20 @@ module private Chain =
     let fpTable (f : Fp) (name : string) (td : TDelta<'v>) (render : Fp -> 'v -> unit) : unit =
         fpS f "\n#"
         fpS f name
-        let keyed = td.Sets |> List.map (fun (k, v) -> (reloKey f.R true k, v)) |> List.sortBy fst
+        let keyed = td.Sets |> List.map (fun (k, v) -> (reloKey f.R f.At k, v)) |> List.sortBy fst
         for k, v in keyed do
             fpS f "\n"
             fpS f k
             fpS f "="
             render f v
-        for k in List.sort (List.map (reloKey f.R true) td.Removes) do
+        for k in List.sort (List.map (reloKey f.R f.At) td.Removes) do
             fpS f "\n-"
             fpS f k
 
     let fpVTable (f : Fp) (name : string) (vd : VDelta<'a>) (render : Fp -> 'a -> unit) : unit =
         fpS f "\n#"
         fpS f name
-        let keyed = vd.VSets |> List.map (fun (k, items, whole) -> (reloKey f.R true k, (items, whole))) |> List.sortBy fst
+        let keyed = vd.VSets |> List.map (fun (k, items, whole) -> (reloKey f.R f.At k, (items, whole))) |> List.sortBy fst
         for k, (items, whole) in keyed do
             fpS f "\n"
             fpS f k
@@ -825,14 +847,14 @@ module private Chain =
             for x in items do
                 render f x
                 fpS f ";"
-        for k in List.sort (List.map (reloKey f.R true) vd.VRemoves) do
+        for k in List.sort (List.map (reloKey f.R f.At) vd.VRemoves) do
             fpS f "\n-"
             fpS f k
 
     let fpBool (f : Fp) (b : bool) : unit = fpS f (if b then "T" else "F")
 
     let fingerprint (r : Reloc) (d : Delta) : string =
-        let f = { B = sbNew (); Vars = dictNew<int, int> (); NextVar = 0; R = r }
+        let f = { B = sbNew (); Vars = dictNew<int, int> (); NextVar = 0; R = r; At = true }
         fpTable f "imports" d.DImports fpDef
         fpTable f "schemes" d.DSchemes fpScheme
         fpTable f "aliases" d.DAliases fpVarsType
@@ -875,7 +897,8 @@ module private Chain =
             @ (d.DFields.Sets |> List.map fst) @ (d.DImports.Sets |> List.map fst)
         for k in keys do
             for o in atNumbers k do
-                if o >= r.ROldEnd && r.RShift <> 0 then dictSet ats o true
+                if reloOff r o <> o || r.RFail then dictSet ats o true
+                r.RFail <- false
         { MR = r; MCtors = ctors; MAts = ats }
 
     /// a string a later file holds must not NAME the edited file's moving
@@ -996,6 +1019,312 @@ module private Chain =
         if m.MR.RFail then None
         else Some { e with EDelta = d; EBind = b; EInfer = inf }
 
+    // ---- dependency by NAME, for an edit that changed a signature ---------
+
+    /// What the compiler calls on a file's behalf with no token to show for
+    /// it: the enumerator and object protocols, indexers, slicing. (Builder
+    /// methods of a computation expression are spelled in the DESUGARED
+    /// tree, which is what `namesOf` reads.)
+    let implicitNames =
+        [ "GetEnumerator"; "MoveNext"; "Current"; "Dispose"; "Reset"
+          "ToString"; "Equals"; "GetHashCode"; "CompareTo"
+          "Item"; "get_Item"; "set_Item"; "GetSlice"; "SetSlice"
+          "Invoke"; "Value"; "HasValue"; "Length"; "Count"; "new"
+          "Bind"; "Return"; "ReturnFrom"; "Yield"; "YieldFrom"; "Zero"; "Combine"
+          "Delay"; "Run"; "For"; "While"; "TryWith"; "TryFinally"; "Using"; "Source" ]
+
+    /// every identifier and operator a file's desugared tree mentions
+    let namesOf (tree : Parser.ParseResult) : Fpp.Prelude.Dict<string, bool> =
+        let d = dictNew<string, bool> ()
+        for tk in Green.tokens (GNode tree.Root) do
+            if tk.Kind = Syntax.Ident || tk.Kind = Syntax.Operator then dictSet d tk.Text true
+        for n in implicitNames do dictSet d n true
+        d
+
+    /// One rendering per table ENTRY ("table|key" -> text), each with its
+    /// own variable numbering, so two contributions compare entry by entry.
+    let entryFps (r : Reloc) (withAt : bool) (d : Delta) : Fpp.Prelude.Dict<string, string> =
+        let out = dictNew<string, string> ()
+        let fresh () : Fp = { B = sbNew (); Vars = dictNew<int, int> (); NextVar = 0; R = r; At = withAt }
+        let put (table : string) (k : string) (f : Fp) : unit =
+            dictSet out (table + "|" + reloKey r withAt k) (sbText f.B)
+        let gone (table : string) (k : string) : unit =
+            dictSet out (table + "|-" + reloKey r withAt k) "-"
+        for k, v in d.DImports.Sets do
+            let f = fresh ()
+            fpDef f v
+            put "imports" k f
+        for k, v in d.DSchemes.Sets do
+            let f = fresh ()
+            fpScheme f v
+            put "schemes" k f
+        for k, v in d.DAliases.Sets do
+            let f = fresh ()
+            fpVarsType f v
+            put "aliases" k f
+        for k, v in d.DFields.Sets do
+            let f = fresh ()
+            fpField f v
+            put "fields" k f
+        for k, v in d.DIfaces.Sets do
+            let f = fresh ()
+            fpIfaces f v
+            put "ifaces" k f
+        for k, v in d.DBases.Sets do
+            let f = fresh ()
+            fpVarsType f v
+            put "bases" k f
+        for k, v in d.DImpls.Sets do
+            let f = fresh ()
+            fpStrs f v
+            put "impls" k f
+        for k, v in d.DImplTys.Sets do
+            let f = fresh ()
+            fpImplTys f v
+            put "implTys" k f
+        for k, v in d.DStructTypes.Sets do
+            let f = fresh ()
+            fpBool f v
+            put "structTypes" k f
+        for k, v in d.DCtors.Sets do
+            let f = fresh ()
+            fpCtors f v
+            put "ctors" k f
+        for k, v in d.DClasses.Sets do
+            let f = fresh ()
+            fpClass f v
+            put "classes" k f
+        for k, items, whole in d.DInstances.VSets do
+            let f = fresh ()
+            fpS f (if whole then "=" else "+=")
+            for x in items do fpInstance f x
+            put "instances" k f
+        for k, v in d.DMemberOwner.Sets do
+            let f = fresh ()
+            fpS f v
+            put "memberOwner" k f
+        for k, items, whole in d.DTypePaths.VSets do
+            let f = fresh ()
+            fpS f (if whole then "=" else "+=")
+            for x in items do fpS f x
+            put "typePaths" k f
+        for k, v in d.DMembers.Sets do
+            let f = fresh ()
+            fpDef f v
+            put "members" k f
+        for k in d.DImports.Removes do gone "imports" k
+        for k in d.DSchemes.Removes do gone "schemes" k
+        for k in d.DAliases.Removes do gone "aliases" k
+        for k in d.DFields.Removes do gone "fields" k
+        for k in d.DIfaces.Removes do gone "ifaces" k
+        for k in d.DBases.Removes do gone "bases" k
+        for k in d.DImpls.Removes do gone "impls" k
+        for k in d.DImplTys.Removes do gone "implTys" k
+        for k in d.DStructTypes.Removes do gone "structTypes" k
+        for k in d.DCtors.Removes do gone "ctors" k
+        for k in d.DClasses.Removes do gone "classes" k
+        for k in d.DInstances.VRemoves do gone "instances" k
+        for k in d.DMemberOwner.Removes do gone "memberOwner" k
+        for k in d.DTypePaths.VRemoves do gone "typePaths" k
+        for k in d.DMembers.Removes do gone "members" k
+        out
+
+    /// the entries whose rendering differs, or that only one side has
+    let changedKeys (olds : Fpp.Prelude.Dict<string, string>) (news : Fpp.Prelude.Dict<string, string>) : string list =
+        let out = vecNew<string> ()
+        for k, v in dictPairs news do
+            match dictTryFind olds k with
+            | Some o -> if o <> v then vecAdd out k
+            | None -> vecAdd out k
+        for k, _ in dictPairs olds do
+            if (dictTryFind news k).IsNone then vecAdd out k
+        vecToList out
+
+    /// an identifier a file could MENTION (letters, digits, `_`, `'`)
+    let isPlainName (s : string) : bool =
+        let mutable ok = strLen s > 0 && not (isDigit (charAt s 0))
+        for i in 0 .. strLen s - 1 do
+            let c = charAt s i
+            if not (isAsciiLetter c || isDigit c || c = '_' || c = '\'') then ok <- false
+        ok
+
+    /// A change only class selection could notice — an instance, a class —
+    /// is read by NO name: every later file depends on it.
+    let isGlobalKey (ck : string) : bool =
+        ck.StartsWith "classes|" || ck.StartsWith "instances|"
+
+    /// Could a file mentioning `names` have read this changed entry? An
+    /// entry is named by its key's LAST segment (`M.f` -> f, `T.M#2` -> M,
+    /// `$arity:T:1` -> T); a scheme key (`path:offset`) through the
+    /// definition at that position. Anything without a plain name — an
+    /// operator member, a `type `/`autoopen ` export, an unknown position —
+    /// is read by everyone.
+    let relevant (names : Fpp.Prelude.Dict<string, bool>) (defNames : Fpp.Prelude.Dict<string, string>) (ck : string) : bool =
+        let bar = ck.IndexOf "|"
+        let table = ck.Substring (0, bar)
+        let key0 = ck.Substring (bar + 1)
+        let key = if key0.StartsWith "-" then key0.Substring 1 else key0
+        if isGlobalKey ck then true
+        elif key.IndexOf " " >= 0 then true
+        elif table = "schemes" then
+            match dictTryFind defNames key with
+            | Some n -> (dictTryFind names n).IsSome
+            | None -> true
+        else
+            let mutable cut = 0
+            for i in 0 .. strLen key - 1 do
+                let c = charAt key i
+                if c = '.' || c = ':' then cut <- i + 1
+            let tail = key.Substring cut
+            let h = tail.IndexOf "#"
+            let t1 = if h >= 0 then tail.Substring (0, h) else tail
+            let b = t1.IndexOf "`"
+            let name = if b >= 0 then t1.Substring (0, b) else t1
+            if not (isPlainName name) then true
+            else (dictTryFind names name).IsSome
+
+    /// The state of a SELECTIVE recheck: the edited file's signature
+    /// changed, so later files are re-checked only when they mention what
+    /// changed — and what a re-checked file changes joins the set.
+    type Selective =
+        { SR : Reloc
+          SMoves : Moves
+          SChanged : Fpp.Prelude.Vec<string>
+          /// scheme key (`path:offset`) -> the definition's name
+          SDefNames : Fpp.Prelude.Dict<string, string>
+          /// the edited file's position, and its entry as it was BEFORE the
+          /// edit — what every kept later file was computed against, so a
+          /// further keystroke in it compares with this, not with the last
+          /// keystroke's check
+          SAIdx : int
+          SOrigA : Entry
+          /// the previous entries of the later files, by position
+          SOld : Fpp.Prelude.Dict<int, Entry> }
+
+    let relevantAny (s : Selective) (names : Fpp.Prelude.Dict<string, bool>) : bool =
+        let mutable hit = false
+        for ck in vecToList s.SChanged do
+            if not hit && relevant names s.SDefNames ck then hit <- true
+        hit
+
+    /// name the scheme keys of one file's definitions, old (relocated) and new
+    let addDefNames (s : Selective) (r : Reloc) (oldB : Analysis.Resolve.BindResult) (newB : Analysis.Resolve.BindResult) : unit =
+        for d in oldB.Definitions do
+            let o = if d.Path = r.RPath then reloOff r d.Offset else d.Offset
+            dictSet s.SDefNames (d.Path + ":" + string o) d.Name
+        for d in newB.Definitions do
+            dictSet s.SDefNames (d.Path + ":" + string d.Offset) d.Name
+        r.RFail <- false
+
+/// The chain as TEXT, for the editor to keep between sessions. Each entry is
+/// its file's path and text, its contribution, resolution, inference and CE
+/// diagnostics; the tree is not kept — it is re-parsed on load.
+module private ChainCodec =
+    open Fpp.Core.Serialize
+
+    let tag = "fppchain1"
+
+    let encTD (enc : 'v -> Sx) (td : Chain.TDelta<'v>) : Sx =
+        L [ L (td.Sets |> List.map (fun (k, v) -> L [ S k; enc v ])); L (td.Removes |> List.map S) ]
+
+    let decTD (dec : Sx -> 'v) (x : Sx) : Chain.TDelta<'v> =
+        match x with
+        | L [ sets; rems ] ->
+            { Chain.Sets = dL sets |> List.choose (fun e -> match e with L [ k; v ] -> Some (dS k, dec v) | _ -> None)
+              Chain.Removes = dL rems |> List.map dS }
+        | _ -> { Chain.Sets = []; Chain.Removes = [] }
+
+    let encVD (enc : 'a -> Sx) (vd : Chain.VDelta<'a>) : Sx =
+        L [ L (vd.VSets |> List.map (fun (k, items, whole) -> L [ S k; L (List.map enc items); aB whole ]))
+            L (vd.VRemoves |> List.map S) ]
+
+    let decVD (dec : Sx -> 'a) (x : Sx) : Chain.VDelta<'a> =
+        match x with
+        | L [ sets; rems ] ->
+            { Chain.VSets =
+                dL sets |> List.choose (fun e ->
+                    match e with
+                    | L [ k; items; whole ] -> Some (dS k, List.map dec (dL items), dB whole)
+                    | _ -> None)
+              Chain.VRemoves = dL rems |> List.map dS }
+        | _ -> { Chain.VSets = []; Chain.VRemoves = [] }
+
+    let encIfaces (ms : (string * int) list) : Sx = L (ms |> List.map (fun (n, a) -> L [ S n; aI a ]))
+    let decIfaces (x : Sx) : (string * int) list =
+        dL x |> List.choose (fun a -> match a with L [ n; ar ] -> Some (dS n, dI ar) | _ -> None)
+    let encStrs (ss : string list) : Sx = L (List.map S ss)
+    let decStrs (x : Sx) : string list = dL x |> List.map dS
+    let encImplTys (ts : (Analysis.Types.Var list * Analysis.Types.Type) list) : Sx = L (List.map encVarsTy ts)
+    let decImplTys (x : Sx) : (Analysis.Types.Var list * Analysis.Types.Type) list = dL x |> List.map decVarsTy
+    let encCtors (cs : (int * Analysis.Types.Scheme) list) : Sx = L (cs |> List.map (fun (n, sc) -> L [ aI n; encScheme sc ]))
+    let decCtors (x : Sx) : (int * Analysis.Types.Scheme) list =
+        dL x |> List.choose (fun a -> match a with L [ n; sc ] -> Some (dI n, decScheme sc) | _ -> None)
+    let encStr (s : string) : Sx = S s
+
+    let encDelta (d : Chain.Delta) : Sx =
+        L [ encTD encDefP d.DImports; encTD encScheme d.DSchemes; encTD encVarsTy d.DAliases
+            encTD encFieldInfo d.DFields; encTD encIfaces d.DIfaces; encTD encVarsTy d.DBases
+            encTD encStrs d.DImpls; encTD encImplTys d.DImplTys; encTD aB d.DStructTypes
+            encTD encCtors d.DCtors; encTD encClassDef d.DClasses; encVD encInstanceDef d.DInstances
+            encTD encStr d.DMemberOwner; encVD encStr d.DTypePaths; encTD encDefP d.DMembers ]
+
+    let decDelta (x : Sx) : Chain.Delta option =
+        match x with
+        | L [ im; sc; al; fi; ifc; ba; impl; implt; st; ct; cl; ins; mo; tp; mem ] ->
+            Some
+                { Chain.DImports = decTD decDefP im; Chain.DSchemes = decTD decScheme sc
+                  Chain.DAliases = decTD decVarsTy al; Chain.DFields = decTD decFieldInfo fi
+                  Chain.DIfaces = decTD decIfaces ifc; Chain.DBases = decTD decVarsTy ba
+                  Chain.DImpls = decTD decStrs impl; Chain.DImplTys = decTD decImplTys implt
+                  Chain.DStructTypes = decTD dB st; Chain.DCtors = decTD decCtors ct
+                  Chain.DClasses = decTD decClassDef cl; Chain.DInstances = decVD decInstanceDef ins
+                  Chain.DMemberOwner = decTD dS mo; Chain.DTypePaths = decVD dS tp
+                  Chain.DMembers = decTD decDefP mem }
+        | _ -> None
+
+    /// one entry as it is kept: everything but the tree and the names, which
+    /// are re-derived from the text
+    type Kept =
+        { KPath : string
+          KText : string
+          KDelta : Chain.Delta
+          KBind : Analysis.Resolve.BindResult
+          KInfer : Analysis.Infer.InferResult
+          KCe : (int * string) list }
+
+    let encEntry (e : Chain.Entry) : Sx =
+        L [ S e.EPath; S e.EText; encDelta e.EDelta; encBindResult e.EBind; encInferResult e.EInfer
+            L (e.ECe |> List.map (fun (o, m) -> L [ aI o; S m ])) ]
+
+    let encKept (e : Kept) : Sx =
+        L [ S e.KPath; S e.KText; encDelta e.KDelta; encBindResult e.KBind; encInferResult e.KInfer
+            L (e.KCe |> List.map (fun (o, m) -> L [ aI o; S m ])) ]
+
+    let decKept (x : Sx) : Kept option =
+        match x with
+        | L [ p; t; d; b; i; ce ] ->
+            match decDelta d with
+            | Some delta ->
+                Some { KPath = dS p; KText = dS t; KDelta = delta; KBind = decBindResult b
+                       KInfer = decInferResult i
+                       KCe = dL ce |> List.choose (fun a -> match a with L [ o; m ] -> Some (dI o, dS m) | _ -> None) }
+            | None -> None
+        | _ -> None
+
+    let encode (key : string) (entries : Chain.Entry list) : string =
+        encodeTagged tag (fun () -> [ L [ A "key"; S key ]; L [ A "entries"; L (List.map encEntry entries) ] ])
+
+    let encodeKept (key : string) (entries : Kept list) : string =
+        encodeTagged tag (fun () -> [ L [ A "key"; S key ]; L [ A "entries"; L (List.map encKept entries) ] ])
+
+    /// the key, the entries, and the highest variable id the decode handed
+    /// out — read inside the decode, while it still holds the serializer
+    let decode (text : string) : (string * Kept list * int) option =
+        decodeTagged tag text (fun xs ->
+            let key = dS (field "key" xs)
+            let entries = dL (field "entries" xs) |> List.choose decKept
+            (key, entries, decodedMaxVarId ()))
+
 type Workspace() =
     let db = Db()
     /// What a computation expression asked its builder for and did not get,
@@ -1015,6 +1344,17 @@ type Workspace() =
     /// FPP_NO_CUTOFF=1 keeps the restart-from-the-change and drops the early
     /// cutoff — the comparison to make when a kept file is suspected stale
     let noCutoff = System.Environment.GetEnvironmentVariable "FPP_NO_CUTOFF" = "1"
+    /// a selective recheck cut short (by `stopAfter` or by new input): where
+    /// it stopped, and its state — the next check resumes there, or, when the
+    /// same file is edited again, starts over from its pre-edit baseline
+    let mutable pending : (int * Chain.Selective) option = None
+    /// FPP_NO_SELECTIVE=1 re-checks every file after a signature change
+    let noSelective = System.Environment.GetEnvironmentVariable "FPP_NO_SELECTIVE" = "1"
+    /// later files the last check KEPT by name, for tests
+    let mutable lastKept = 0
+    /// bumped whenever the chain gains a re-checked or moved entry, so a
+    /// host can tell a chain worth keeping from one it already kept
+    let mutable chainVersion = 0
     /// the last check's restart file and cutoff file (-1: none), for tests
     let mutable lastRestart = 0
     let mutable lastCutoff = 0 - 1
@@ -1114,9 +1454,77 @@ type Workspace() =
     /// for "is this a stale cache?".
     /// (restart file, cutoff file) of the last project check; -1 = no cutoff
     member _.LastIncremental : int * int = (lastRestart, lastCutoff)
+    /// how many later files the last check kept because they mention nothing
+    /// the edit changed
+    member _.LastKept : int = lastKept
+    /// changes whenever the chain does (see `ExportChain`)
+    member _.ChainVersion : int = chainVersion
+
+    /// what the chain was computed under, as text: the compiler build (the
+    /// host's `stamp`), the defines, each library by length and hash, the
+    /// parse seeds. A kept chain is only taken back under the same key.
+    member private this.ChainKeyText (stamp : string) : string =
+        let libs = this.Libraries |> List.map (fun (n, t) -> n + "#" + string (strLen t) + "#" + string (strHash t))
+        let aps =
+            this.ApSeed () |> List.map (fun a ->
+                a.ApCase + "," + a.ApFn + "," + string a.ApIndex + "," + string a.ApCount + ","
+                + (if a.ApPartial then "p" else "t") + "," + string a.ApParams)
+        let cops = this.CustomOpSeed () |> List.map (fun (a, b, c) -> a + "," + b + "," + c)
+        String.concat "\n"
+            [ stamp; String.concat ";" defines; String.concat ";" libs
+              String.concat ";" aps; String.concat ";" cops ]
+
+    /// The incremental chain as text, for the editor to keep between
+    /// sessions: "" unless it covers every project file as it now reads.
+    /// Verified the way the prelude snapshot is — decoded, re-encoded, and
+    /// refused unless the two texts agree, since a codec gap would otherwise
+    /// hand a later session silently different results.
+    member this.ExportChain (stamp : string) : string =
+        let files = this.ProjectFiles
+        let current =
+            incremental && List.length chain = List.length files && not (List.isEmpty files)
+            && List.forall2 (fun (e : Chain.Entry) (f : string) -> e.EPath = f && e.EText = this.FileText f) chain files
+        if not current then ""
+        else
+            let key = this.ChainKeyText stamp
+            let text = ChainCodec.encode key chain
+            match ChainCodec.decode text with
+            | Some (k2, back, _) -> if ChainCodec.encodeKept k2 back = text then text else ""
+            | None -> ""
+
+    /// Take back a chain `ExportChain` wrote, under the same `stamp`: the
+    /// next check then re-checks only what changed since. Answers how many
+    /// files it took. A file whose tree a computation-expression rewrite
+    /// produced ends it — that tree needs the file's inference to rebuild.
+    member this.ImportChain (stamp : string) (text : string) : int =
+        if not incremental then 0
+        else
+        match ChainCodec.decode text with
+        | Some (key, kept, maxId) when key = this.ChainKeyText stamp ->
+            // the decoded variables keep their ids: nothing new may reuse one
+            Analysis.Types.reserveIds (maxId + 1)
+            let out = vecNew<Chain.Entry> ()
+            let mutable ok = true
+            for e in kept do
+                if ok then
+                    let tree =
+                        if List.contains e.KPath this.ProjectFiles && this.FileText e.KPath = e.KText then this.ParseRaw e.KPath
+                        else Parser.parseSeeded (this.ApSeed ()) e.KText
+                    if Desugar.hasComp (GNode tree.Root) then ok <- false
+                    else
+                        vecAdd out
+                            { Chain.EPath = e.KPath; Chain.EText = e.KText; Chain.EDelta = e.KDelta
+                              Chain.ETree = tree; Chain.EBind = e.KBind; Chain.EInfer = e.KInfer
+                              Chain.ECe = e.KCe; Chain.ENames = Chain.namesOf tree }
+            chain <- vecToList out
+            chainKey <- (defines, this.Libraries, this.ApSeed (), this.CustomOpSeed ())
+            pending <- None
+            vecLen out
+        | _ -> 0
 
     member _.ClearCaches () : unit =
         chain <- []
+        pending <- None
         chainKey <- ([], [], [], [])
         dictClear ceDiagsByPath
         db.ClearDerived ()
@@ -1500,9 +1908,58 @@ type Workspace() =
             let fresh = vecNew<Chain.Entry> ()
             let mutable idx = k
             let mutable stopped = early
+            let mutable nKept = 0
+            // a cut-short SELECTIVE recheck: resumed when this check restarts
+            // where it stopped, restarted from its baseline when the edited
+            // file is what changed again — in both cases only while the later
+            // files are still the texts it was computed against
+            let pend = if early then None else pending
+            (if not early then pending <- None)
+            let tailOk (s : Chain.Selective) (from : int) : bool =
+                let mutable ok = true
+                let mutable j = 0
+                for f in files do
+                    (if j >= from then
+                        match dictTryFind s.SOld j with
+                        | Some e -> (if not (e.EPath = f && e.EText = this.FileText f) then ok <- false)
+                        | None -> ok <- false)
+                    j <- j + 1
+                ok
+            let sel = vecNew<Chain.Selective> ()
+            let baseline =
+                match pend with
+                | Some (pFrom, s) ->
+                    if pFrom = k && tailOk s k then
+                        vecAdd sel s
+                        None
+                    elif s.SAIdx = k && tailOk s (k + 1) then Some s
+                    else None
+                | None -> None
             for path in List.skip k files do
               (if cutAt < 0 && not stopped && cancel () then stopped <- true)
-              if cutAt < 0 && not stopped then
+              // SELECTIVE: a later file that mentions nothing the edit changed
+              // is kept as it was, moved past the edit
+              let kept =
+                  if cutAt < 0 && not stopped && vecLen sel = 1 then
+                      let s = vecGet sel 0
+                      match dictTryFind s.SOld idx with
+                      | Some old ->
+                          if old.EPath = path && not (Chain.relevantAny s old.ENames) then
+                              s.SR.RFail <- false
+                              match Chain.moveEntry s.SMoves old with
+                              | Some e ->
+                                  keep e
+                                  vecAdd fresh e
+                                  true
+                              | None -> false
+                          else false
+                      | None -> false
+                  else false
+              (if kept then
+                  nKept <- nKept + 1
+                  idx <- idx + 1
+                  (if path = stopAfter then stopped <- true))
+              if cutAt < 0 && not stopped && not kept then
                 let snap = if incremental then Some (Chain.copySnap live) else None
                 mark "snapshot"
                 // a CE diagnostic belongs to THIS check of the file: left from
@@ -1638,7 +2095,23 @@ type Workspace() =
                      mark "diff"
                      vecAdd fresh
                          { Chain.EPath = path; Chain.EText = this.FileText path; Chain.EDelta = delta
-                           Chain.ETree = p; Chain.EBind = b; Chain.EInfer = inf; Chain.ECe = ce }
+                           Chain.ETree = p; Chain.EBind = b; Chain.EInfer = inf; Chain.ECe = ce
+                           Chain.ENames = Chain.namesOf p }
+                     // a file re-checked DURING a selective recheck: what it
+                     // changed joins the set the files after it are tested on
+                     (if vecLen sel = 1 then
+                         let s = vecGet sel 0
+                         match dictTryFind s.SOld idx with
+                         | Some old ->
+                             s.SR.RFail <- false
+                             let olds = Chain.entryFps s.SR false old.EDelta
+                             let news = Chain.entryFps (Chain.noReloc ()) false delta
+                             let changed = Chain.changedKeys olds news
+                             if List.exists Chain.isGlobalKey changed then vecClear sel
+                             else
+                                 for ck in changed do vecAdd s.SChanged ck
+                                 Chain.addDefNames s s.SR old.EBind b
+                         | None -> ())
                      // EARLY CUTOFF: this file was checked before, and what it
                      // contributes reads the same once its offsets are moved by
                      // the edit — so every later file would come out as it did.
@@ -1648,15 +2121,32 @@ type Workspace() =
                      // tables every earlier re-checked file wrote, so its own
                      // contribution coming out the same says nothing once an
                      // earlier one did not
-                     (if idx = k && idx < List.length usable then
-                         let old = List.item idx usable
-                         let rest = List.skip (idx + 1) usable
+                     (if idx = k && vecLen sel = 0 && (baseline.IsSome || idx < List.length usable) then
+                         // the entry this file had BEFORE the edit, and the later
+                         // files computed against it
+                         let old, rest =
+                             match baseline with
+                             | Some bs ->
+                                 let v = vecNew<Chain.Entry> ()
+                                 let mutable j = idx + 1
+                                 for _ in List.skip (idx + 1) files do
+                                     (match dictTryFind bs.SOld j with
+                                      | Some e -> vecAdd v e
+                                      | None -> ())
+                                     j <- j + 1
+                                 bs.SOrigA, vecToList v
+                             | None -> List.item idx usable, List.skip (idx + 1) usable
                          let restFiles = List.skip (idx + 1) files
                          let aligned =
                              List.length rest = List.length restFiles
                              && List.forall2 (fun (e : Chain.Entry) (q : string) -> e.EPath = q && e.EText = this.FileText q) rest restFiles
                          if old.EPath = path && aligned && not (List.isEmpty rest) && not noCutoff then
-                             let r = Chain.relocOf path old.EText (this.FileText path)
+                             let r =
+                                 match baseline with
+                                 | Some bs when idx < List.length usable ->
+                                     // the baseline's edit, then this keystroke
+                                     Chain.compose bs.SR (Chain.relocOf path (List.item idx usable).EText (this.FileText path))
+                                 | _ -> Chain.relocOf path old.EText (this.FileText path)
                              let before = Chain.fingerprint r old.EDelta
                              let after = Chain.fingerprint (Chain.noReloc ()) delta
                              mark "fingerprint"
@@ -1683,18 +2173,46 @@ type Workspace() =
                                              vecAdd fresh e
                                          | None -> ()
                                      Analysis.Classes.invalidateIndex ()
-                                     cutAt <- idx)
+                                     cutAt <- idx
+                             // the SIGNATURE changed: what exactly did, entry by
+                             // entry, decides which later files must be re-checked
+                             elif not noSelective then
+                                 r.RFail <- false
+                                 let olds = Chain.entryFps r true old.EDelta
+                                 let news = Chain.entryFps (Chain.noReloc ()) true delta
+                                 let changed = Chain.changedKeys olds news
+                                 mark "changed"
+                                 (if timing then
+                                     eprintfn "INC changed: %s" (String.concat ", " (List.truncate 12 changed)))
+                                 if not (List.exists Chain.isGlobalKey changed) then
+                                     let tail = dictNew<int, Chain.Entry> ()
+                                     let mutable j = idx + 1
+                                     for e in rest do
+                                         dictSet tail j e
+                                         j <- j + 1
+                                     let s =
+                                         { Chain.SR = r; Chain.SMoves = Chain.movesOf r old.EDelta
+                                           Chain.SChanged = vecOfList changed
+                                           Chain.SDefNames = dictNew<string, string> ()
+                                           Chain.SAIdx = idx; Chain.SOrigA = old; Chain.SOld = tail }
+                                     Chain.addDefNames s r old.EBind b
+                                     vecAdd sel s)
                  | None -> ())
                 idx <- idx + 1
                 (if path = stopAfter then stopped <- true)
             (if incremental && not early then
+                (if vecLen fresh > 0 then chainVersion <- chainVersion + 1)
                 chain <- reused @ vecToList fresh
                 chainKey <- key
                 lastRestart <- k
-                lastCutoff <- cutAt)
+                lastCutoff <- cutAt
+                lastKept <- nKept
+                pending <-
+                    (if vecLen sel = 1 && cutAt < 0 && idx < List.length files then Some (idx, vecGet sel 0)
+                     else None))
             mark "keep"
             if timing then
-                eprintfn "INC restart at %d/%d, cutoff after %d, stop '%s'" k (List.length files) cutAt stopAfter
+                eprintfn "INC restart at %d/%d, cutoff after %d, kept %d by name, stop '%s'" k (List.length files) cutAt nKept stopAfter
                 eprintfn "INC phases: %s"
                     (String.concat ", " (vecToList phases |> List.map (fun (l, t) -> l + " " + string (int t))))
             // libraries declare their interfaces in their serialized core

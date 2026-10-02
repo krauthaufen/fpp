@@ -159,6 +159,69 @@ project check, which every build runs.
 `incfuzz.fsx` drives exactly that path — early answer, rest interrupted at a
 random point, resumed — and asserts the early answer equals the final one.
 
+### A SIGNATURE edit re-checks only the files that mention what changed
+
+When the edited file's contribution does NOT fingerprint the same, the
+change is computed ENTRY BY ENTRY (`entryFps`/`changedKeys`), and a later
+file is re-checked only if it MENTIONS a changed entry's name
+(`relevant`); otherwise it is kept, moved past the edit. A re-checked
+file's own changed entries join the set, which is what carries a change
+transitively (C uses A.f and changes its g; B mentions g). Measured on
+fpp.base, edits in its FIRST file: a new value keeps 24 of 24 later files
+(rest of the project 125 ms, was 6.5 s); a value whose type changes keeps
+the files that do not use it.
+
+Name-level, not read-level, and the reason is measured: every file SCANS
+the whole imports table (Resolve's "module M exports it" hint) and the
+whole fields table (record labels, a dozen sites), so a dependency on the
+keys a file READ is a dependency on everything. What a file can depend on
+without naming it is covered explicitly, and each is a place to look first
+if a kept file ever turns out stale:
+
+* a file's names come from its DESUGARED tree, so a computation
+  expression's builder calls (`Bind`, `Yield`, custom-op methods) count;
+  the enumerator/object/indexer protocol is added as `implicitNames`;
+* an entry is named by its key's LAST segment (`M.f` -> f, `T.M#2` -> M,
+  `$arity:T:1` -> T), a scheme key (`path:offset`) through the definition
+  at that position;
+* anything with no plain name — an operator member, a `type `/`autoopen `
+  export, an unknown position — and ANY change to classes or instances
+  (selection reads them by type, never by name) re-checks every later file.
+
+The state survives the editor's two-step publication: when the check stops
+after the edited file (`stopAfter`) or on new input, `pending` keeps the
+later files' previous entries, the changed set and the edited file's
+PRE-EDIT entry. The next run resumes where it stopped; a further keystroke
+in the same file compares with that baseline. Relocations COMPOSE per
+keystroke (`Reloc.RPrev`): diffing the first text against the last merged
+two separate edits into one wide span, every definition inside it
+"changed", and the selective check kept nothing — the unit test that
+found it edits two places. `FPP_NO_SELECTIVE=1` turns it off.
+
+### The chain is kept between editor sessions
+
+`ExportChain stamp` / `ImportChain stamp text` (codec: `ChainCodec`, on the
+prelude snapshot's encoders) and the LSP's `ChainStore` keep it in the
+cache directory as `chain-<project>-<hash>.sx`, keyed by the compiler
+build, the defines, each library by length and hash, and the parse seeds.
+Variables keep their ids (the decoded maximum is reserved before anything
+new is minted). Trees are re-parsed, and a file containing a computation
+expression ENDS the taken-back chain: its rewritten tree needs its
+inference. Export is verified like the prelude snapshot — decode,
+re-encode, compare — and refused on any difference.
+
+fpp.base: 29 MB, export ~4 s (with verification), import ~2 s; a session's
+first full answer 14 s -> 7 s on a loaded machine. Because export costs
+seconds, the LSP keeps the chain once after the first complete check when
+none was kept yet, and at `shutdown` — AFTER answering it, and only when
+`ChainVersion` moved since the last keep. `fpp cache clear` and the
+`fpp.clearCaches` command delete it; `FPP_NO_CHAIN_CACHE=1` skips it.
+
+The serializer's encoders and decoders share module-level state (the
+variable sink, the prelude-mode id table): every public entry point now
+takes one gate (`serialGate`), since an import beside a library decode on
+another thread corrupts both.
+
 ### The class-instance head index was ONE cache for every workspace
 
 `Classes.bucketed` cached its per-class head index in a module-level

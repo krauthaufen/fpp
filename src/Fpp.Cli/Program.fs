@@ -55,9 +55,12 @@ let private clearCache () : int =
     else
         let files = System.IO.Directory.GetFiles (dir, "prelude-*.sx")
         let dirs = System.IO.Directory.GetDirectories (dir, "native-*")
+        // the editor's kept incremental chains (see Fpp.Lsp.ChainStore)
+        let chains = System.IO.Directory.GetFiles (dir, "chain-*.sx")
+        for f in chains do System.IO.File.Delete f
         for f in files do System.IO.File.Delete f
         for d in dirs do System.IO.Directory.Delete (d, true)
-        printfn "cleared %s: %d prelude snapshot(s), %d native runtime build(s)" dir files.Length dirs.Length
+        printfn "cleared %s: %d prelude snapshot(s), %d native runtime build(s), %d editor chain(s)" dir files.Length dirs.Length chains.Length
         0
 
 let private preludeCacheFile (defines : string list) : string =
@@ -885,7 +888,7 @@ let main argv =
             eprintfn "  fpp dev [--port N]                          (build, serve, watch, reload)"
             eprintfn "  fpp bundle [-o dist]                        (a directory any static host can take)"
             eprintfn "  fpp npm <args>...                           (npm, in this project — for JS interop)"
-            eprintfn "  fpp cache clear | fpp cache path            (prelude snapshots, native runtime builds)"
+            eprintfn "  fpp cache clear | fpp cache path            (prelude snapshots, native runtime builds, editor chains)"
             eprintfn "      FPP_NO_PRELUDE_CACHE=1 skips the prelude snapshot for one run"
             2
     // written AFTER the build: a miss fills it during the compile

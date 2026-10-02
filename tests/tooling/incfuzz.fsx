@@ -37,7 +37,7 @@ let edit (fs : string list) (orig : Map<string, string>) (ws : Workspace) : stri
         let idx = [ 0 .. ls.Length - 1 ] |> List.filter (fun i -> pred ls.[i])
         if List.isEmpty idx then None else Some (List.item (rng.Next idx.Length) idx)
     let setLine i (s : string) = ls.[i] <- s
-    let kind = rng.Next 7
+    let kind = rng.Next 9
     let label =
         match kind with
         | 0 | 1 ->
@@ -70,6 +70,24 @@ let edit (fs : string list) (orig : Map<string, string>) (ws : Workspace) : stri
             // an indented `let` gains an annotation-free twin above it
             match pick (fun l -> l.StartsWith "    let " && not (l.Contains "\"")) with
             | Some i -> setLine i ("    let fuzzLocal = 1\n" + ls.[i]); "local-let"
+            | None -> "noop"
+        | 7 ->
+            // a module-level value changes TYPE: dependents that use it break
+            match pick (fun l -> System.Text.RegularExpressions.Regex.IsMatch (l, "^    let [A-Za-z_][A-Za-z0-9_]* = [0-9]")) with
+            | Some i ->
+                let l = ls.[i]
+                setLine i (l.Substring (0, l.IndexOf " = " + 3) + "\"retyped\"")
+                "value-type"
+            | None -> "noop"
+        | 8 ->
+            // a module-level value is RENAMED: its users lose it
+            match pick (fun l -> System.Text.RegularExpressions.Regex.IsMatch (l, "^ {0,4}let [A-Za-z_][A-Za-z0-9_]* ")) with
+            | Some i ->
+                let l = ls.[i]
+                let at = l.IndexOf "let " + 4
+                let stop = l.IndexOf (' ', at)
+                setLine i (l.Substring (0, stop) + "Renamed" + l.Substring stop)
+                "rename"
             | None -> "noop"
         | _ ->
             // revert the file

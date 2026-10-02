@@ -43,6 +43,11 @@ let rec private wr (sb : Vec<string>) (x : Sx) =
             wr sb x)
         vecAdd sb ")"
 
+/// The encoders and decoders share module-level state (the variable sink,
+/// the prelude-mode id table), so two running at once — the test runner
+/// does that — corrupt each other. Every public entry point takes this gate.
+let private serialGate = obj ()
+
 let toText (x : Sx) : string =
     let sb = vecNew<string> ()
     wr sb x
@@ -126,7 +131,7 @@ let private encConstraint (c : Constraint) : Sx =
     L [ A "k"; S c.Class; L (List.map encTy c.Args)
         L (c.Assoc |> List.map (fun (n, t) -> L [ S n; encTy t ])) ]
 
-let private encScheme (s : Scheme) : Sx =
+let encScheme (s : Scheme) : Sx =
     L [ A "s"; L (s.Quantified |> List.map (fun v -> A (string v.Id))); encTy s.Body
         L (List.map encConstraint s.Constraints) ]
 
@@ -281,7 +286,7 @@ let private decConstraint (x : Sx) : Constraint option =
                Assoc = assoc |> List.choose (fun a -> match a with L [ S n; t ] -> Some (n, decTy t) | _ -> None) }
     | _ -> None
 
-let private decScheme (x : Sx) : Scheme =
+let decScheme (x : Sx) : Scheme =
     match x with
     | L [ A "s"; L qs; body; L cs ] ->
         { Quantified = qs |> List.choose (fun q -> match q with A id -> Some (varById id) | _ -> None)
@@ -535,12 +540,12 @@ type PreludeSnapshot =
       PInferred : Infer.InferResult
       PBind : Resolve.BindResult }
 
-let private aI (i : int) : Sx = A (string i)
-let private aB (b : bool) : Sx = A (if b then "1" else "0")
-let private dB (x : Sx) : bool = match x with A "1" -> true | _ -> false
-let private dI (x : Sx) : int = match x with A a -> int a | _ -> 0
-let private dS (x : Sx) : string = match x with S t -> t | A t -> t | _ -> ""
-let private dL (x : Sx) : Sx list = match x with L xs -> xs | _ -> []
+let aI (i : int) : Sx = A (string i)
+let aB (b : bool) : Sx = A (if b then "1" else "0")
+let dB (x : Sx) : bool = match x with A "1" -> true | _ -> false
+let dI (x : Sx) : int = match x with A a -> int a | _ -> 0
+let dS (x : Sx) : string = match x with S t -> t | A t -> t | _ -> ""
+let dL (x : Sx) : Sx list = match x with L xs -> xs | _ -> []
 
 /// Sorted by key: a snapshot must not depend on hash order, both so the
 /// round-trip check compares like with like and so the file is reproducible.
@@ -580,22 +585,22 @@ let private decKind (x : Sx) : Resolve.DefKind =
 /// Access IS carried, unlike the package encoding: a package surface is
 /// public by construction, the prelude's is not, and a private definition
 /// restored as public changes what a project may name.
-let private encDefP (d : Resolve.Definition) : Sx =
+let encDefP (d : Resolve.Definition) : Sx =
     L [ S d.Name; encKind d.Kind; S d.Path; aI d.Offset; aI d.Length; aI d.Access ]
 
-let private decDefP (x : Sx) : Resolve.Definition =
+let decDefP (x : Sx) : Resolve.Definition =
     match x with
     | L [ S n; k; S p; o; l; ac ] ->
         { Name = n; Kind = decKind k; Path = p; Offset = dI o; Length = dI l; Access = dI ac }
     | _ -> { Name = "?"; Kind = Resolve.DefLet; Path = "?"; Offset = 0; Length = 0; Access = 0 }
 
-let private encVarsTy (vs : Var list, t : Type) : Sx = L [ encVarsP vs; encTy t ]
-let private decVarsTy (x : Sx) : Var list * Type =
+let encVarsTy (vs : Var list, t : Type) : Sx = L [ encVarsP vs; encTy t ]
+let decVarsTy (x : Sx) : Var list * Type =
     match x with
     | L [ vs; t ] -> decVarsP vs, decTy t
     | _ -> [], TCon ("unit", [])
 
-let private encFieldInfo (f : Infer.FieldInfo) : Sx =
+let encFieldInfo (f : Infer.FieldInfo) : Sx =
     L [ S f.TypeName; encVarsP f.Params; encVarsP f.Quantified; encTy f.FieldType
         (match f.DefKey with Some (p, o) -> L [ S p; aI o ] | None -> L [])
         aB f.IsStatic; aI f.Optionals
@@ -603,7 +608,7 @@ let private encFieldInfo (f : Infer.FieldInfo) : Sx =
         L (f.Constraints |> List.map encConstraint)
         aI f.Access ]
 
-let private decFieldInfo (x : Sx) : Infer.FieldInfo =
+let decFieldInfo (x : Sx) : Infer.FieldInfo =
     match x with
     | L [ S tn; ps; qs; ft; dk; st; op; pn; cs; ac ] ->
         { TypeName = tn; Params = decVarsP ps; Quantified = decVarsP qs
@@ -629,14 +634,14 @@ let private decInstMember (x : Sx) : Classes.InstMember =
           MInst = dL inst |> List.map dS }
     | _ -> { MPath = "?"; MOffset = 0; MName = "?"; MTakesUnit = false; MTupled = false; MInst = [] }
 
-let private encInstanceDef (i : Classes.InstanceDef) : Sx =
+let encInstanceDef (i : Classes.InstanceDef) : Sx =
     L [ S i.Class; encVarsP i.Params; L (List.map encTy i.Head)
         L (i.Assoc |> List.map (fun (n, t) -> L [ S n; encTy t ]))
         L (List.map encConstraint i.Context)
         L (i.Members |> List.map (fun (n, m) -> L [ S n; encInstMember m ]))
         aB i.Builtin; S i.Path; aI i.Offset ]
 
-let private decInstanceDef (x : Sx) : Classes.InstanceDef =
+let decInstanceDef (x : Sx) : Classes.InstanceDef =
     match x with
     | L [ S c; ps; hd; asc; ctx; ms; b; S p; o ] ->
         { Class = c; Params = decVarsP ps; Head = dL hd |> List.map decTy
@@ -648,14 +653,14 @@ let private decInstanceDef (x : Sx) : Classes.InstanceDef =
         { Class = "?"; Params = []; Head = []; Assoc = []; Context = []; Members = []
           Builtin = false; Path = "?"; Offset = 0 }
 
-let private encClassDef (c : Classes.ClassDef) : Sx =
+let encClassDef (c : Classes.ClassDef) : Sx =
     L [ S c.Name; encVarsP c.Params; L (c.ParamKinds |> List.map aI)
         L (c.DotMembers |> List.map S); L (c.Assoc |> List.map S)
         L (List.map encConstraint c.Supers)
         L (c.Members |> List.map (fun (n, sc) -> L [ S n; encScheme sc ]))
         S c.Path; aI c.Offset ]
 
-let private decClassDef (x : Sx) : Classes.ClassDef =
+let decClassDef (x : Sx) : Classes.ClassDef =
     match x with
     | L [ S n; ps; pk; dm; asc; sup; ms; S p; o ] ->
         { Name = n; Params = decVarsP ps; ParamKinds = dL pk |> List.map dI
@@ -681,7 +686,7 @@ let private encTables (t : Classes.Tables) : Sx =
                |> List.sortWith (fun (a, _) (b, _) -> compare a b)
                |> List.map (fun (k, v) -> L [ S k; L (vecToList v |> List.map S) ])) ] ]
 
-let private field (tag : string) (xs : Sx list) : Sx =
+let field (tag : string) (xs : Sx list) : Sx =
     match xs |> List.tryPick (fun x -> match x with L (A t :: rest) when t = tag -> Some rest | _ -> None) with
     | Some [ one ] -> one
     | Some rest -> L rest
@@ -815,7 +820,7 @@ let private decResolutions (x : Sx) : Resolve.Resolution list =
                      Def = { Name = nm; Kind = k; Path = pa; Offset = dof; Length = dl; Access = ac } }
     vecToList out
 
-let private encInferResult (r : Infer.InferResult) : Sx =
+let encInferResult (r : Infer.InferResult) : Sx =
     L [ L [ A "diagnostics"; eIS r.Diagnostics ]
         L [ A "warnings"; eIS r.Warnings ]
         L [ A "freshidents"; L (r.FreshIdents |> List.map aI) ]
@@ -846,7 +851,7 @@ let private encInferResult (r : Infer.InferResult) : Sx =
         L [ A "compstatements"; L (r.CompStatements |> List.map aI) ]
         L [ A "compvalues"; L (r.CompValues |> List.map aI) ] ]
 
-let private decInferResult (x : Sx) : Infer.InferResult =
+let decInferResult (x : Sx) : Infer.InferResult =
     let xs = dL x
     { Diagnostics = dIS (field "diagnostics" xs)
       Warnings = dIS (field "warnings" xs)
@@ -886,7 +891,7 @@ let private decInferResult (x : Sx) : Infer.InferResult =
       CompStatements = dL (field "compstatements" xs) |> List.map dI
       CompValues = dL (field "compvalues" xs) |> List.map dI }
 
-let private encBindResult (b : Resolve.BindResult) : Sx =
+let encBindResult (b : Resolve.BindResult) : Sx =
     L [ L [ A "defs"; L (b.Definitions |> List.map encDefP) ]
         L [ A "missing"; eIS b.Missing ]
         L [ A "accesserrors"; eIS b.AccessErrors ]
@@ -894,7 +899,7 @@ let private encBindResult (b : Resolve.BindResult) : Sx =
         L [ A "exports"; L (b.Exports |> List.map (fun (k, d) -> L [ S k; encDefP d ])) ]
         L [ A "members"; L (b.Members |> List.map (fun (k, d) -> L [ S k; encDefP d ])) ] ]
 
-let private decBindResult (x : Sx) : Resolve.BindResult =
+let decBindResult (x : Sx) : Resolve.BindResult =
     let xs = dL x
     let kd (y : Sx) = match y with L [ S k; d ] -> Some (k, decDefP d) | _ -> None
     { Definitions = dL (field "defs" xs) |> List.map decDefP
@@ -970,7 +975,7 @@ let private decodeSnapshotSx (x : Sx) : PreludeSnapshot option =
 /// for a node it does not know, so a codec gap is silent; re-encoding what
 /// was decoded and comparing the text is what turns that into a refusal.
 /// Answers None when the snapshot does not survive the trip.
-let encodePrelude (s : PreludeSnapshot) : string option =
+let private encodePreludeUnlocked (s : PreludeSnapshot) : string option =
     varSink <- dictNew<int, Var> ()
     collectVars <- true
     let text = toText (encodeSnapshotSx s)
@@ -995,7 +1000,7 @@ let encodePrelude (s : PreludeSnapshot) : string option =
     | Some t2 when t2 = text -> Some text
     | _ -> None
 
-let decodePrelude (text : string) : PreludeSnapshot option =
+let private decodePreludeUnlocked (text : string) : PreludeSnapshot option =
     let saved = preludeMode
     preludeMode <- true
     for k, _ in dictPairs preludeVars do dictRemove preludeVars k
@@ -1042,7 +1047,7 @@ let emptyLib () : LibContents =
 
 /// A library: exports for the resolver, schemes and TABLES for inference,
 /// decls for emission and (later) instantiation.
-let encodeLib (c : LibContents) : string =
+let private encodeLibUnlocked (c : LibContents) : string =
     toText (L [ A "fppir2"
                 L (A "x" :: List.map encDef c.LExports)
                 L (A "s" :: (c.LSchemes |> List.map (fun (k, sc) -> L [ S k; encScheme sc ])))
@@ -1060,7 +1065,7 @@ let encodeLib (c : LibContents) : string =
 /// Reads both shapes. `fppir1` — exports, schemes, decls and nothing else —
 /// is what every library built before the tables existed; it still loads,
 /// and still cannot resolve a class or a member declared inside it.
-let decodeLib (text : string) : LibContents =
+let private decodeLibUnlocked (text : string) : LibContents =
     // a TABLE section is `(tag value)` — one child, unwrapped
     let named (xs : Sx list) (tag : string) : Sx =
         match xs |> List.tryPick (fun x -> match x with L (A t :: rest) when t = tag -> Some rest | _ -> None) with
@@ -1122,3 +1127,72 @@ let decodeLib (text : string) : LibContents =
           LCtors = dictNew<string, (int * Scheme) list> ()
           LAliases = dictNew<string, Var list * Type> () }
     | _ -> emptyLib ()
+
+// ---- the editor's chain cache ----------------------------------------------
+//
+// The incremental chain (Workspace's `Chain`) saved between editor sessions.
+// It is one compiler run's state, like the prelude snapshot, so variables
+// keep their ORIGINAL ids — and the decoder restores them under those ids.
+
+/// `parts` encoded under `tag`, followed by the variable table (level and
+/// rigidity of every variable the parts mention)
+let private encodeTaggedUnlocked (tag : string) (parts : unit -> Sx list) : string =
+    varSink <- dictNew<int, Var> ()
+    collectVars <- true
+    let body = parts ()
+    collectVars <- false
+    let vars =
+        L [ A "vars"
+            L (dictPairs varSink
+               |> List.sortWith (fun (a, _) (b, _) -> compare a b)
+               |> List.map (fun (_, v) -> L [ aI v.Id; aI v.Level; aB v.Rigid ])) ]
+    toText (L ((A tag :: body) @ [ vars ]))
+
+/// the inverse: `f` reads the parts; None when the tag does not match
+let private decodeTaggedUnlocked (tag : string) (text : string) (f : Sx list -> 'a) : 'a option =
+    let saved = preludeMode
+    preludeMode <- true
+    for k, _ in dictPairs preludeVars do dictRemove preludeVars k
+    let r =
+        match parse text with
+        | L (A t :: xs) when t = tag ->
+            let v = f xs
+            for it in dL (field "vars" xs) do
+                match it with
+                | L [ i; lv; rg ] ->
+                    let tv = varById (dS i)
+                    tv.Level <- dI lv
+                    tv.Rigid <- dB rg
+                | _ -> ()
+            Some v
+        | _ -> None
+    preludeMode <- saved
+    r
+
+/// the highest variable id a decode handed out — the id supply must move
+/// past it before anything new is minted
+let decodedMaxVarId () : int =
+    let mutable m = 0
+    for _, v in dictPairs preludeVars do
+        if v.Id > m then m <- v.Id
+    m
+
+// ---- the public entry points, serialized (see `serialGate`) ----
+
+let encodePrelude (s : PreludeSnapshot) : string option =
+    withLock serialGate (fun () -> encodePreludeUnlocked s)
+
+let decodePrelude (text : string) : PreludeSnapshot option =
+    withLock serialGate (fun () -> decodePreludeUnlocked text)
+
+let encodeLib (c : LibContents) : string =
+    withLock serialGate (fun () -> encodeLibUnlocked c)
+
+let decodeLib (text : string) : LibContents =
+    withLock serialGate (fun () -> decodeLibUnlocked text)
+
+let encodeTagged (tag : string) (parts : unit -> Sx list) : string =
+    withLock serialGate (fun () -> encodeTaggedUnlocked tag parts)
+
+let decodeTagged (tag : string) (text : string) (f : Sx list -> 'a) : 'a option =
+    withLock serialGate (fun () -> decodeTaggedUnlocked tag text f)

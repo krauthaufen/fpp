@@ -237,6 +237,76 @@ let diagnosticQualityTests =
             for q, _ in texts do
                 Expect.equal (msgs (inc.AllDiagnostics q)) (msgs (fresh.AllDiagnostics q)) ("as a fresh check, " + q)
         }
+        test "a signature edit re-checks only the files that mention what changed" {
+            let a0 = "module A\nlet one = 1\nlet two = 2\n"
+            let texts =
+                [ "a.fpp", a0
+                  "b.fpp", "module B\nopen A\nlet useOne = one + 1\n"
+                  "c.fpp", "module C\nopen A\nlet useTwo = two + 1\n" ]
+            let inc = Workspace()
+            inc.SetIncremental true
+            for p, t in texts do inc.SetFileText p t
+            inc.SetProjectFiles (List.map fst texts)
+            let render (ws : Workspace) =
+                [ for p, _ in texts do
+                    for d in ws.AllDiagnostics p do
+                        yield sprintf "%s %d:%d %s" p d.Line d.Col d.Message
+                    for off in 0 .. (ws.FileText p).Length - 1 do
+                        yield sprintf "%s %d hover %A" p off (ws.HoverAt p off)
+                        match ws.DefinitionAt p off with
+                        | Some d -> yield sprintf "%s %d def %s:%d" p off d.Path d.Offset
+                        | None -> () ]
+            render inc |> ignore
+            let fresh () =
+                let ws = Workspace()
+                for q, _ in texts do ws.SetFileText q (inc.FileText q)
+                ws.SetProjectFiles (List.map fst texts)
+                ws
+            // `two` becomes a string: c uses it and breaks, b does not mention it
+            inc.SetFileText "a.fpp" "module A\nlet one = 1\nlet two = \"2\"\n"
+            inc.EarlyDiagnostics "a.fpp" |> ignore
+            // a second keystroke before the rest ran: compared with the file
+            // as it was BEFORE the first one
+            inc.SetFileText "a.fpp" "module A\n// x\nlet one = 1\nlet two = \"2\"\n"
+            inc.EarlyDiagnostics "a.fpp" |> ignore
+            Expect.isTrue (inc.CheckRest (fun () -> false)) "finished"
+            Expect.equal inc.LastKept 1 "b kept, c re-checked"
+            Expect.equal (render inc) (render (fresh ())) "identical to a fresh check"
+            Expect.isTrue (inc.AllDiagnostics "c.fpp" |> List.exists (fun d -> d.Severity = 1)) "c sees the change"
+        }
+        test "a kept chain answers what a fresh check answers" {
+            let texts =
+                [ "a.fpp", "module A\ntype R = { V : int }\nlet mk (n : int) : R = { V = n }\n"
+                  "b.fpp", "module B\nopen A\nlet twice (r : R) = mk (r.V * 2)\n"
+                  "c.fpp", "module C\nopen A\nopen B\nlet z = (twice (mk 21)).V\nlet bad : string = z\n" ]
+            let mk () =
+                let ws = Workspace()
+                ws.SetIncremental true
+                for p, t in texts do ws.SetFileText p t
+                ws.SetProjectFiles (List.map fst texts)
+                ws
+            let render (ws : Workspace) =
+                [ for p, _ in texts do
+                    for d in ws.AllDiagnostics p do
+                        yield sprintf "%s %d:%d %s" p d.Line d.Col d.Message
+                    for off in 0 .. (ws.FileText p).Length - 1 do
+                        yield sprintf "%s %d hover %A" p off (ws.HoverAt p off) ]
+            let first = mk ()
+            render first |> ignore
+            let kept = first.ExportChain "build-1"
+            Expect.isNotEmpty kept "a complete chain exports"
+            let second = mk ()
+            Expect.equal (second.ImportChain "build-2" kept) 0 "another compiler build takes nothing"
+            let third = mk ()
+            Expect.equal (third.ImportChain "build-1" kept) 3 "every file taken back"
+            Expect.isTrue (third.CheckRest (fun () -> false)) "complete"
+            Expect.equal (fst third.LastIncremental) 3 "nothing re-checked"
+            Expect.equal (render third) (render (mk ())) "identical to a fresh check"
+            third.SetFileText "a.fpp" "module A\n// edited\ntype R = { V : int }\nlet mk (n : int) : R = { V = n }\n"
+            let fresh = mk ()
+            fresh.SetFileText "a.fpp" (third.FileText "a.fpp")
+            Expect.equal (render third) (render fresh) "an edit after taking it back"
+        }
         test "clearing the caches answers the same" {
             let ws = Workspace()
             ws.SetIncremental true

@@ -64,5 +64,6 @@ let main _argv =
                         [ r :> System.Text.Json.Nodes.JsonNode ]
             for reply in replies do
                 Protocol.writeMessage stdout reply
+            if server.TakeSaveRequest () then server.SaveChain ()
             if server.ExitRequested then go <- false
     0
