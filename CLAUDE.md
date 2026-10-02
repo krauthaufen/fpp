@@ -64,7 +64,12 @@ at `module A`'s Word. Aliases are also keyed by declaration now
 (`$aliasdecl:path:offset`), and expansion follows the resolver's binding of the
 written token before falling back to the name.
 
-## The C backend is complete; what it costs is the shadow stack
+## The C backend is complete; the shadow stack is the price of PRECISE GC
+
+The collector is precise, always. Conservative stack scanning was suggested
+once as a way to close the native/.NET gap and REJECTED (2026-10-02): no
+heuristic roots. Performance work stays inside the precise model.
+
 
 `fpp native -o prog <files>` builds an executable (C + fpprt, runtime objects
 cached per collector, `FPP_NATIVE_GC=mmc|semi`). Every helper name the lowering

@@ -617,13 +617,11 @@ check's call. Inline allocation moved `fpprt_alloc` from 3.7% to 0.1% of the
 profile, but that time reappears in the callers: the compiler is not
 allocation-bound.
 
-**What is left is structural**, and not a finishing item: every pointer local
-in the generated C lives on an EXPLICIT shadow stack (push, reload, pop through
-memory), because the LowIR is shared with wasm, where nothing else can find a
-root. .NET keeps those in registers with stack maps. Closing the remaining
-~1.65x means conservative stack scanning (Whippet supports it for mmc) or
-stack maps for the native target — a redesign of how the native target roots,
-with the LowIR's push/pop becoming optional per target.
+**What is left is the shadow stack, and it stays.** Every pointer local in the
+generated C lives on an explicit shadow stack (push, reload, pop through
+memory) — that is what makes the collector PRECISE. Conservative stack
+scanning is ruled out by design decision (2026-10-02): precise GC, no
+heuristics. Native speed work happens within that model.
 
 ### The collector is part of every native measurement
 
