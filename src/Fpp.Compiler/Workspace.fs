@@ -326,9 +326,12 @@ module private WasmLinGate =
     let gate = obj ()
 
 /// THE INCREMENTAL PROJECT CHECK. Files are checked in compile order, each
-/// one reading and extending a set of project-wide tables. A snapshot of
-/// those tables BEFORE each file lets an edit restart from the first changed
-/// file instead of from the top: everything before it is reused as it was.
+/// one reading and extending a set of project-wide tables. Each file's
+/// CONTRIBUTION to those tables is kept as a delta, so an edit restarts from
+/// the first changed file by replaying the deltas before it — and when the
+/// changed file's contribution comes out the same as before (a body edit),
+/// the files after it are kept as well, their references into it moved by
+/// the edit's offset shift.
 module private Chain =
     type Snap =
         { SImports : Fpp.Prelude.Dict<string, Analysis.Resolve.Definition>
@@ -344,11 +347,40 @@ module private Chain =
           SClasses : Analysis.Classes.Tables
           SMembers : Fpp.Prelude.Dict<string, Analysis.Resolve.Definition> }
 
-    /// one checked file: the tables as they stood BEFORE it, and its outputs
+    /// what one file did to one table: the keys it set (new or replaced)
+    /// and the keys it removed
+    type TDelta<'v> =
+        { Sets : (string * 'v) list
+          Removes : string list }
+
+    /// the same for a table of VECTORS, which files extend in place: per
+    /// key the appended items, or (flag true) the vector's whole contents
+    type VDelta<'a> =
+        { VSets : (string * 'a list * bool) list
+          VRemoves : string list }
+
+    type Delta =
+        { DImports : TDelta<Analysis.Resolve.Definition>
+          DSchemes : TDelta<Analysis.Types.Scheme>
+          DAliases : TDelta<Analysis.Types.Var list * Analysis.Types.Type>
+          DFields : TDelta<Analysis.Infer.FieldInfo>
+          DIfaces : TDelta<(string * int) list>
+          DBases : TDelta<Analysis.Types.Var list * Analysis.Types.Type>
+          DImpls : TDelta<string list>
+          DImplTys : TDelta<(Analysis.Types.Var list * Analysis.Types.Type) list>
+          DStructTypes : TDelta<bool>
+          DCtors : TDelta<(int * Analysis.Types.Scheme) list>
+          DClasses : TDelta<Analysis.Classes.ClassDef>
+          DInstances : VDelta<Analysis.Classes.InstanceDef>
+          DMemberOwner : TDelta<string>
+          DTypePaths : VDelta<string>
+          DMembers : TDelta<Analysis.Resolve.Definition> }
+
+    /// one checked file: what it contributed, and its outputs
     type Entry =
         { EPath : string
           EText : string
-          ESnap : Snap
+          EDelta : Delta
           ETree : Parser.ParseResult
           EBind : Analysis.Resolve.BindResult
           EInfer : Analysis.Infer.InferResult
@@ -359,11 +391,6 @@ module private Chain =
         for k, v in dictPairs src do dictSet d k v
         d
 
-    /// refill `dst` from `src` IN PLACE: the check's closures hold `dst`
-    let refill (dst : Fpp.Prelude.Dict<'k, 'v>) (src : Fpp.Prelude.Dict<'k, 'v>) : unit =
-        dictClear dst
-        for k, v in dictPairs src do dictSet dst k v
-
     let copyVecDict (src : Fpp.Prelude.Dict<string, Fpp.Prelude.Vec<'a>>) : Fpp.Prelude.Dict<string, Fpp.Prelude.Vec<'a>> =
         let d = dictNew<string, Fpp.Prelude.Vec<'a>> ()
         for k, v in dictPairs src do
@@ -373,7 +400,7 @@ module private Chain =
         d
 
     /// the class tables' own copy: instance and type-path VECTORS are mutated
-    /// as files register, so each snapshot owns its vectors
+    /// as files register, so a copy owns its vectors
     let copyTables (t : Analysis.Classes.Tables) : Analysis.Classes.Tables =
         { Classes = copyDict t.Classes
           Instances = copyVecDict t.Instances
@@ -382,14 +409,590 @@ module private Chain =
           LogPicks = copyDict t.LogPicks
           PickLog = Fpp.Prelude.vecNew<string> () }
 
-    let refillTables (dst : Analysis.Classes.Tables) (src : Analysis.Classes.Tables) : unit =
-        refill dst.Classes src.Classes
-        refill dst.Instances (copyVecDict src.Instances)
-        refill dst.MemberOwner src.MemberOwner
-        refill dst.TypePaths (copyVecDict src.TypePaths)
-        // the instance index is keyed by class and a GLOBAL generation, not
-        // by table — restored contents must invalidate it
-        Analysis.Classes.invalidateIndex ()
+    let copySnap (s : Snap) : Snap =
+        { SImports = copyDict s.SImports
+          SSchemes = copyDict s.SSchemes
+          SAliases = copyDict s.SAliases
+          SFields = copyDict s.SFields
+          SIfaces = copyDict s.SIfaces
+          SBases = copyDict s.SBases
+          SImpls = copyDict s.SImpls
+          SImplTys = copyDict s.SImplTys
+          SStructTypes = copyDict s.SStructTypes
+          SCtors = copyDict s.SCtors
+          SClasses = copyTables s.SClasses
+          SMembers = copyDict s.SMembers }
+
+    // A value is "unchanged" when it is the SAME object: tables are only ever
+    // written with dictSet, so a key a file did not touch still holds the
+    // object it held before. A bool is boxed afresh and always reads as set,
+    // which only costs a redundant entry.
+    let diff (before : Fpp.Prelude.Dict<string, 'v>) (after : Fpp.Prelude.Dict<string, 'v>) : TDelta<'v> =
+        let sets = vecNew<string * 'v> ()
+        for k, v in dictPairs after do
+            match dictTryFind before k with
+            | Some o ->
+                if not (System.Object.ReferenceEquals (box o, box v)) then vecAdd sets (k, v)
+            | None -> vecAdd sets (k, v)
+        let removes = vecNew<string> ()
+        for k, _ in dictPairs before do
+            if (dictTryFind after k).IsNone then vecAdd removes k
+        { Sets = vecToList sets; Removes = vecToList removes }
+
+    let diffVec (before : Fpp.Prelude.Dict<string, Fpp.Prelude.Vec<'a>>) (after : Fpp.Prelude.Dict<string, Fpp.Prelude.Vec<'a>>) : VDelta<'a> =
+        let sets = vecNew<string * 'a list * bool> ()
+        for k, av in dictPairs after do
+            match dictTryFind before k with
+            | None -> vecAdd sets (k, vecToList av, true)
+            | Some bv ->
+                let n = vecLen bv
+                let mutable prefix = vecLen av >= n
+                let mutable i = 0
+                while prefix && i < n do
+                    if not (System.Object.ReferenceEquals (box (vecGet bv i), box (vecGet av i))) then prefix <- false
+                    i <- i + 1
+                if not prefix then vecAdd sets (k, vecToList av, true)
+                elif vecLen av > n then
+                    let added = vecNew<'a> ()
+                    for j in n .. vecLen av - 1 do vecAdd added (vecGet av j)
+                    vecAdd sets (k, vecToList added, false)
+        let removes = vecNew<string> ()
+        for k, _ in dictPairs before do
+            if (dictTryFind after k).IsNone then vecAdd removes k
+        { VSets = vecToList sets; VRemoves = vecToList removes }
+
+    let diffAll (b : Snap) (a : Snap) : Delta =
+        { DImports = diff b.SImports a.SImports
+          DSchemes = diff b.SSchemes a.SSchemes
+          DAliases = diff b.SAliases a.SAliases
+          DFields = diff b.SFields a.SFields
+          DIfaces = diff b.SIfaces a.SIfaces
+          DBases = diff b.SBases a.SBases
+          DImpls = diff b.SImpls a.SImpls
+          DImplTys = diff b.SImplTys a.SImplTys
+          DStructTypes = diff b.SStructTypes a.SStructTypes
+          DCtors = diff b.SCtors a.SCtors
+          DClasses = diff b.SClasses.Classes a.SClasses.Classes
+          DInstances = diffVec b.SClasses.Instances a.SClasses.Instances
+          DMemberOwner = diff b.SClasses.MemberOwner a.SClasses.MemberOwner
+          DTypePaths = diffVec b.SClasses.TypePaths a.SClasses.TypePaths
+          DMembers = diff b.SMembers a.SMembers }
+
+    let apply (d : Fpp.Prelude.Dict<string, 'v>) (td : TDelta<'v>) : unit =
+        for k, v in td.Sets do dictSet d k v
+        for k in td.Removes do dictRemove d k
+
+    let applyVec (d : Fpp.Prelude.Dict<string, Fpp.Prelude.Vec<'a>>) (vd : VDelta<'a>) : unit =
+        for k, items, whole in vd.VSets do
+            let existing = if whole then None else dictTryFind d k
+            let v =
+                match existing with
+                | Some v -> v
+                | None ->
+                    let nv = vecNew<'a> ()
+                    dictSet d k nv
+                    nv
+            for x in items do vecAdd v x
+        for k in vd.VRemoves do dictRemove d k
+
+    /// replay one file's contribution onto the live tables. The class
+    /// instance index is keyed by a GLOBAL generation, not by table, so the
+    /// caller invalidates it once the replay is done.
+    let applyAll (a : Snap) (d : Delta) : unit =
+        apply a.SImports d.DImports
+        apply a.SSchemes d.DSchemes
+        apply a.SAliases d.DAliases
+        apply a.SFields d.DFields
+        apply a.SIfaces d.DIfaces
+        apply a.SBases d.DBases
+        apply a.SImpls d.DImpls
+        apply a.SImplTys d.DImplTys
+        apply a.SStructTypes d.DStructTypes
+        apply a.SCtors d.DCtors
+        apply a.SClasses.Classes d.DClasses
+        applyVec a.SClasses.Instances d.DInstances
+        apply a.SClasses.MemberOwner d.DMemberOwner
+        applyVec a.SClasses.TypePaths d.DTypePaths
+        apply a.SMembers d.DMembers
+
+    // ---- relocation ---------------------------------------------------------
+
+    /// An edit as ONE replaced span of a file: offsets before it stay, offsets
+    /// after it move by `RShift`, and an offset inside it has no image — a
+    /// declaration that sits in the edited text is not "the same" one.
+    type Reloc =
+        { RPath : string
+          RStart : int
+          ROldEnd : int
+          RShift : int
+          ROldLen : int
+          mutable RFail : bool
+          /// why it failed, for FPP_INC_TIMES
+          mutable RWhy : string }
+
+    let noReloc () : Reloc =
+        { RPath = "\000"; RStart = 2000000000; ROldEnd = 2000000000; RShift = 0; ROldLen = 2000000000; RFail = false; RWhy = "" }
+
+    let relocOf (path : string) (oldT : string) (newT : string) : Reloc =
+        let lo = strLen oldT
+        let ln = strLen newT
+        let mutable p = 0
+        while p < lo && p < ln && charAt oldT p = charAt newT p do p <- p + 1
+        let mutable s = 0
+        while s < lo - p && s < ln - p && charAt oldT (lo - 1 - s) = charAt newT (ln - 1 - s) do s <- s + 1
+        { RPath = path; RStart = p; ROldEnd = lo - s; RShift = ln - lo; ROldLen = lo; RFail = false; RWhy = "" }
+
+    /// Offsets at or past 10M are SYNTHETIC — a fixed bias plus a counter
+    /// (derived instances at 300M, CE rewrites at 500M, stamps at 800M) —
+    /// and name no source position, so no edit moves them. One between the
+    /// end of the file and that bias could be EOF-relative (anonymous
+    /// record types live past EOF), so it fails rather than guess.
+    let reloOff (r : Reloc) (o : int) : int =
+        if o < r.RStart then o
+        elif o >= 10000000 then o
+        elif o >= r.ROldEnd && o < r.ROldLen then o + r.RShift
+        else
+            (if not r.RFail then r.RWhy <- "offset " + string o)
+            r.RFail <- true
+            o
+
+    let reloDef (r : Reloc) (d : Analysis.Resolve.Definition) : Analysis.Resolve.Definition =
+        if d.Path = r.RPath then { d with Offset = reloOff r d.Offset } else d
+
+    /// Keys embed offsets two ways: `<path>:<offset>` (schemes, alias
+    /// declarations) and `@<offset>` (instances, constructors). `withAt`
+    /// says whether the `@` ones are the relocated file's — true only for
+    /// the keys that file contributed itself.
+    let reloKey (r : Reloc) (withAt : bool) (k : string) : string =
+        let n = strLen k
+        let pl = strLen r.RPath
+        let b = sbNew ()
+        let mutable i = 0
+        while i < n do
+            let c = charAt k i
+            let atNum = withAt && c = '@' && i + 1 < n && isDigit (charAt k (i + 1))
+            let pathNum =
+                (not atNum) && pl > 0 && c = charAt r.RPath 0 && i + pl + 1 < n
+                && charAt k (i + pl) = ':' && isDigit (charAt k (i + pl + 1)) && substr k i pl = r.RPath
+            if atNum || pathNum then
+                let head = if atNum then 1 else pl + 1
+                sbAdd b (substr k i head)
+                let mutable j = i + head
+                let mutable v = 0
+                while j < n && isDigit (charAt k j) do
+                    v <- v * 10 + (int (charAt k j) - int '0')
+                    j <- j + 1
+                sbAdd b (string (reloOff r v))
+                i <- j
+            else
+                sbAdd b (substr k i 1)
+                i <- i + 1
+        sbText b
+
+    /// the `@<offset>` numbers in a key
+    let atNumbers (k : string) : int list =
+        let n = strLen k
+        let out = vecNew<int> ()
+        let mutable i = 0
+        while i < n do
+            if charAt k i = '@' && i + 1 < n && isDigit (charAt k (i + 1)) then
+                let mutable j = i + 1
+                let mutable v = 0
+                while j < n && isDigit (charAt k j) do
+                    v <- v * 10 + (int (charAt k j) - int '0')
+                    j <- j + 1
+                vecAdd out v
+                i <- j
+            else i <- i + 1
+        vecToList out
+
+    // ---- the fingerprint of a contribution ----------------------------------
+
+    /// A canonical rendering: keys sorted, type variables numbered by first
+    /// appearance (ids differ run to run), the edited file's offsets moved
+    /// by `R`. Two contributions with equal fingerprints say the same thing
+    /// to every later file.
+    type Fp =
+        { B : Fpp.Prelude.Builder
+          Vars : Fpp.Prelude.Dict<int, int>
+          mutable NextVar : int
+          R : Reloc }
+
+    let fpS (f : Fp) (s : string) : unit = sbAdd f.B s
+    let fpI (f : Fp) (i : int) : unit = sbAdd f.B (string i)
+    let fpOff (f : Fp) (path : string) (o : int) : unit =
+        fpI f (if path = f.R.RPath then reloOff f.R o else o)
+
+    let fpVar (f : Fp) (id : int) : unit =
+        let n =
+            match dictTryFind f.Vars id with
+            | Some n -> n
+            | None ->
+                let n = f.NextVar
+                f.NextVar <- n + 1
+                dictSet f.Vars id n
+                n
+        fpS f "'"
+        fpI f n
+
+    let rec fpType (f : Fp) (t : Analysis.Types.Type) : unit =
+        match Analysis.Types.prune t with
+        | Analysis.Types.TVar v -> fpVar f v.Id
+        | Analysis.Types.TCon (n, args) ->
+            // a declaration IDENTITY rides the alias table as a constructor
+            // name (`$aritydup` -> TCon "<path>:<offset>"), so a name may
+            // carry the edited file's offsets too
+            fpS f (reloKey f.R false n)
+            if not (List.isEmpty args) then
+                fpS f "<"
+                for a in args do
+                    fpType f a
+                    fpS f ","
+                fpS f ">"
+        | Analysis.Types.TFun (a, b) ->
+            fpS f "("
+            fpType f a
+            fpS f "->"
+            fpType f b
+            fpS f ")"
+        | Analysis.Types.TTuple ts ->
+            fpS f "("
+            for x in ts do
+                fpType f x
+                fpS f "*"
+            fpS f ")"
+        | Analysis.Types.TApp (h, args) ->
+            fpS f "@("
+            fpType f h
+            for a in args do
+                fpS f ","
+                fpType f a
+            fpS f ")"
+
+    let fpVars (f : Fp) (vs : Analysis.Types.Var list) : unit =
+        fpS f "["
+        for v in vs do fpType f (Analysis.Types.TVar v)
+        fpS f "]"
+
+    let fpTypes (f : Fp) (ts : Analysis.Types.Type list) : unit =
+        fpS f "["
+        for t in ts do
+            fpType f t
+            fpS f ";"
+        fpS f "]"
+
+    let fpStrs (f : Fp) (ss : string list) : unit =
+        fpS f "["
+        for s in ss do
+            fpS f s
+            fpS f ";"
+        fpS f "]"
+
+    let fpCon (f : Fp) (c : Analysis.Types.Constraint) : unit =
+        fpS f c.Class
+        fpTypes f c.Args
+        for n, t in c.Assoc do
+            fpS f n
+            fpS f "="
+            fpType f t
+
+    let fpCons (f : Fp) (cs : Analysis.Types.Constraint list) : unit =
+        fpS f "{"
+        for c in cs do
+            fpCon f c
+            fpS f ";"
+        fpS f "}"
+
+    let fpScheme (f : Fp) (s : Analysis.Types.Scheme) : unit =
+        fpVars f s.Quantified
+        fpCons f s.Constraints
+        fpType f s.Body
+
+    let fpDef (f : Fp) (d : Analysis.Resolve.Definition) : unit =
+        fpS f d.Name
+        fpS f "|"
+        fpS f (Analysis.Resolve.kindLabel d.Kind)
+        fpS f "|"
+        fpS f d.Path
+        fpS f "|"
+        fpOff f d.Path d.Offset
+        fpS f "|"
+        fpI f d.Length
+        fpS f "|"
+        fpI f d.Access
+
+    let fpVarsType (f : Fp) (vt : Analysis.Types.Var list * Analysis.Types.Type) : unit =
+        let vs, t = vt
+        fpVars f vs
+        fpType f t
+
+    let fpField (f : Fp) (fi : Analysis.Infer.FieldInfo) : unit =
+        fpS f fi.TypeName
+        fpVars f fi.Params
+        fpVars f fi.Quantified
+        fpType f fi.FieldType
+        (match fi.DefKey with
+         | Some (p, o) ->
+             fpS f p
+             fpS f ":"
+             fpOff f p o
+         | None -> fpS f "-")
+        fpS f (if fi.IsStatic then "S" else "I")
+        fpI f fi.Optionals
+        fpStrs f fi.ParamNames
+        fpCons f fi.Constraints
+        fpI f fi.Access
+
+    let fpInstMember (f : Fp) (m : Analysis.Classes.InstMember) : unit =
+        fpS f m.MPath
+        fpS f ":"
+        fpOff f m.MPath m.MOffset
+        fpS f m.MName
+        fpS f (if m.MTakesUnit then "u" else "-")
+        fpS f (if m.MTupled then "t" else "-")
+        fpStrs f m.MInst
+
+    let fpClass (f : Fp) (c : Analysis.Classes.ClassDef) : unit =
+        fpS f c.Name
+        fpVars f c.Params
+        for k in c.ParamKinds do fpI f k
+        fpStrs f c.DotMembers
+        fpStrs f c.Assoc
+        fpCons f c.Supers
+        for n, s in c.Members do
+            fpS f n
+            fpScheme f s
+        fpS f c.Path
+        fpOff f c.Path c.Offset
+
+    let fpInstance (f : Fp) (i : Analysis.Classes.InstanceDef) : unit =
+        fpS f i.Class
+        fpVars f i.Params
+        fpTypes f i.Head
+        for n, t in i.Assoc do
+            fpS f n
+            fpType f t
+        fpCons f i.Context
+        for n, m in i.Members do
+            fpS f n
+            fpInstMember f m
+        fpS f (if i.Builtin then "B" else "-")
+        fpS f i.Path
+        fpOff f i.Path i.Offset
+
+    let fpCtors (f : Fp) (cs : (int * Analysis.Types.Scheme) list) : unit =
+        for o, s in cs do
+            // a constructor list names offsets without a path; they are the
+            // declaring file's
+            fpI f (reloOff f.R o)
+            fpScheme f s
+            fpS f ";"
+
+    let fpIfaces (f : Fp) (ms : (string * int) list) : unit =
+        for n, k in ms do
+            fpS f n
+            fpI f k
+            fpS f ";"
+
+    let fpImplTys (f : Fp) (xs : (Analysis.Types.Var list * Analysis.Types.Type) list) : unit =
+        for x in xs do
+            fpVarsType f x
+            fpS f ";"
+
+    let fpTable (f : Fp) (name : string) (td : TDelta<'v>) (render : Fp -> 'v -> unit) : unit =
+        fpS f "\n#"
+        fpS f name
+        let keyed = td.Sets |> List.map (fun (k, v) -> (reloKey f.R true k, v)) |> List.sortBy fst
+        for k, v in keyed do
+            fpS f "\n"
+            fpS f k
+            fpS f "="
+            render f v
+        for k in List.sort (List.map (reloKey f.R true) td.Removes) do
+            fpS f "\n-"
+            fpS f k
+
+    let fpVTable (f : Fp) (name : string) (vd : VDelta<'a>) (render : Fp -> 'a -> unit) : unit =
+        fpS f "\n#"
+        fpS f name
+        let keyed = vd.VSets |> List.map (fun (k, items, whole) -> (reloKey f.R true k, (items, whole))) |> List.sortBy fst
+        for k, (items, whole) in keyed do
+            fpS f "\n"
+            fpS f k
+            fpS f (if whole then "=" else "+=")
+            for x in items do
+                render f x
+                fpS f ";"
+        for k in List.sort (List.map (reloKey f.R true) vd.VRemoves) do
+            fpS f "\n-"
+            fpS f k
+
+    let fpBool (f : Fp) (b : bool) : unit = fpS f (if b then "T" else "F")
+
+    let fingerprint (r : Reloc) (d : Delta) : string =
+        let f = { B = sbNew (); Vars = dictNew<int, int> (); NextVar = 0; R = r }
+        fpTable f "imports" d.DImports fpDef
+        fpTable f "schemes" d.DSchemes fpScheme
+        fpTable f "aliases" d.DAliases fpVarsType
+        fpTable f "fields" d.DFields fpField
+        fpTable f "ifaces" d.DIfaces fpIfaces
+        fpTable f "bases" d.DBases fpVarsType
+        fpTable f "impls" d.DImpls fpStrs
+        fpTable f "implTys" d.DImplTys fpImplTys
+        fpTable f "structTypes" d.DStructTypes fpBool
+        fpTable f "ctors" d.DCtors fpCtors
+        fpTable f "classes" d.DClasses fpClass
+        fpVTable f "instances" d.DInstances fpInstance
+        fpTable f "memberOwner" d.DMemberOwner fpS
+        fpVTable f "typePaths" d.DTypePaths fpS
+        fpTable f "members" d.DMembers fpDef
+        sbText f.B
+
+    // ---- moving a later file's references --------------------------------
+
+    /// What a LATER file must have relocated when the edited file's
+    /// contribution is unchanged: every (path, offset) naming the edited
+    /// file. Two kinds of reference carry no path, and each is matched
+    /// against what the edited file declared: a constructor offset, and an
+    /// `@<offset>` inside a string. Anything ambiguous sets `RFail`, and
+    /// the caller re-checks the file instead.
+    type Moves =
+        { MR : Reloc
+          /// constructor offsets the edited file declared
+          MCtors : Fpp.Prelude.Dict<int, bool>
+          /// `@<offset>` numbers of the edited file's that MOVE
+          MAts : Fpp.Prelude.Dict<int, bool> }
+
+    let movesOf (r : Reloc) (d : Delta) : Moves =
+        let ctors = dictNew<int, bool> ()
+        for _, cs in d.DCtors.Sets do
+            for o, _ in cs do dictSet ctors o true
+        let ats = dictNew<int, bool> ()
+        let keys =
+            (d.DMembers.Sets |> List.map fst) @ (d.DSchemes.Sets |> List.map fst)
+            @ (d.DFields.Sets |> List.map fst) @ (d.DImports.Sets |> List.map fst)
+        for k in keys do
+            for o in atNumbers k do
+                if o >= r.ROldEnd && r.RShift <> 0 then dictSet ats o true
+        { MR = r; MCtors = ctors; MAts = ats }
+
+    /// a string a later file holds must not NAME the edited file's moving
+    /// declarations, or keeping it would keep a stale name
+    /// a KEY a later file contributed carries that file's own `@<offset>`s,
+    /// so only the path is checked there
+    let checkKey (m : Moves) (s : string) : unit =
+        if not m.MR.RFail && s.IndexOf m.MR.RPath >= 0 then
+            m.MR.RFail <- true
+            m.MR.RWhy <- "key names the file: " + s
+
+    let checkStr (m : Moves) (s : string) : unit =
+        if not m.MR.RFail then
+            if s.IndexOf m.MR.RPath >= 0 then
+                m.MR.RFail <- true
+                m.MR.RWhy <- "names the file: " + s
+            elif s.IndexOf "@" >= 0 then
+                for o in atNumbers s do
+                    if (dictTryFind m.MAts o).IsSome then
+                        m.MR.RFail <- true
+                        m.MR.RWhy <- "names a moving @offset: " + s
+
+    let moveCtor (m : Moves) (own : Fpp.Prelude.Dict<int, bool>) (o : int) : int =
+        if (dictTryFind m.MCtors o).IsSome then
+            // the same offset declared in the later file too: no way to tell
+            (if (dictTryFind own o).IsSome then
+                m.MR.RFail <- true
+                m.MR.RWhy <- "constructor offset declared in both: " + string o)
+            reloOff m.MR o
+        else o
+
+    let moveInstMember (r : Reloc) (im : Analysis.Classes.InstMember) : Analysis.Classes.InstMember =
+        if im.MPath = r.RPath then { im with MOffset = reloOff r im.MOffset } else im
+
+    let moveTable (m : Moves) (td : TDelta<'v>) (mv : 'v -> 'v) : TDelta<'v> =
+        let sets = vecNew<string * 'v> ()
+        for k, v in td.Sets do
+            checkKey m k
+            vecAdd sets (k, mv v)
+        { Sets = vecToList sets; Removes = td.Removes }
+
+    let moveDelta (m : Moves) (own : Fpp.Prelude.Dict<int, bool>) (d : Delta) : Delta =
+        let r = m.MR
+        let same (x : 'v) : 'v = x
+        let mvField (fi : Analysis.Infer.FieldInfo) : Analysis.Infer.FieldInfo =
+            match fi.DefKey with
+            | Some (p, o) ->
+                if p = r.RPath then { fi with DefKey = Some (p, reloOff r o) } else fi
+            | None -> fi
+        let mvCtors (cs : (int * Analysis.Types.Scheme) list) : (int * Analysis.Types.Scheme) list =
+            cs |> List.map (fun (o, s) -> (moveCtor m own o, s))
+        let mvClass (c : Analysis.Classes.ClassDef) : Analysis.Classes.ClassDef =
+            if c.Path = r.RPath then { c with Offset = reloOff r c.Offset } else c
+        let mvInst (i : Analysis.Classes.InstanceDef) : Analysis.Classes.InstanceDef =
+            let ms = i.Members |> List.map (fun (n, im) -> (n, moveInstMember r im))
+            let off = if i.Path = r.RPath then reloOff r i.Offset else i.Offset
+            { i with Members = ms; Offset = off }
+        let insts = vecNew<string * Analysis.Classes.InstanceDef list * bool> ()
+        for k, items, whole in d.DInstances.VSets do
+            checkKey m k
+            vecAdd insts (k, List.map mvInst items, whole)
+        { DImports = moveTable m d.DImports (reloDef r)
+          DSchemes = moveTable m d.DSchemes same
+          DAliases = moveTable m d.DAliases same
+          DFields = moveTable m d.DFields mvField
+          DIfaces = moveTable m d.DIfaces same
+          DBases = moveTable m d.DBases same
+          DImpls = moveTable m d.DImpls same
+          DImplTys = moveTable m d.DImplTys same
+          DStructTypes = moveTable m d.DStructTypes same
+          DCtors = moveTable m d.DCtors mvCtors
+          DClasses = moveTable m d.DClasses mvClass
+          DInstances = { VSets = vecToList insts; VRemoves = d.DInstances.VRemoves }
+          DMemberOwner = moveTable m d.DMemberOwner same
+          DTypePaths = d.DTypePaths
+          DMembers = moveTable m d.DMembers (reloDef r) }
+
+    let moveBind (r : Reloc) (b : Analysis.Resolve.BindResult) : Analysis.Resolve.BindResult =
+        let uses = b.Resolutions |> List.map (fun u -> { u with Def = reloDef r u.Def })
+        { b with
+            Definitions = List.map (reloDef r) b.Definitions
+            Resolutions = uses
+            Exports = b.Exports |> List.map (fun (k, d) -> (k, reloDef r d))
+            Members = b.Members |> List.map (fun (k, d) -> (k, reloDef r d)) }
+
+    let moveInfer (m : Moves) (own : Fpp.Prelude.Dict<int, bool>) (i : Analysis.Infer.InferResult) : Analysis.Infer.InferResult =
+        let r = m.MR
+        for _, s in i.Diagnostics do checkStr m s
+        for _, s in i.Warnings do checkStr m s
+        for _, ss in i.InstSites do
+            for s in ss do checkStr m s
+        for _, s in i.MemberSites do checkStr m s
+        for _, s in i.FieldOwners do checkStr m s
+        for _, s in i.ClassPending do checkStr m s
+        for _, s in i.OpTypes do checkStr m s
+        for _, s in i.ShowTypes do checkStr m s
+        for _, s in i.StrTypes do checkStr m s
+        for _, s in i.CompBuilders do checkStr m s
+        for _, _, s in i.ExprTypes do checkStr m s
+        for _, _, s in i.DefTypes do checkStr m s
+        let ctorSites = i.CtorSites |> List.map (fun (u, o) -> (u, moveCtor m own o))
+        let classUses = i.ClassUses |> List.map (fun (u, im) -> (u, moveInstMember r im))
+        let mvPack (pk : string * int * string * string list) : string * int * string * string list =
+            let (p, o, n, xs) = pk
+            (p, (if p = r.RPath then reloOff r o else o), n, xs)
+        let packs = i.ExistPack |> List.map (fun (u, ps) -> (u, List.map mvPack ps))
+        { i with CtorSites = ctorSites; ClassUses = classUses; ExistPack = packs }
+
+    /// a later file's entry, moved past the edit — or None when something
+    /// in it could not be moved with certainty
+    let moveEntry (m : Moves) (e : Entry) : Entry option =
+        let own = dictNew<int, bool> ()
+        for d in e.EBind.Definitions do
+            if d.Path = e.EPath then dictSet own d.Offset true
+        let b = moveBind m.MR e.EBind
+        let inf = moveInfer m own e.EInfer
+        let d = moveDelta m own e.EDelta
+        if m.MR.RFail then None
+        else Some { e with EDelta = d; EBind = b; EInfer = inf }
 
 type Workspace() =
     let db = Db()
@@ -407,6 +1010,12 @@ type Workspace() =
     /// change here invalidates the whole chain
     let mutable chainKey : string list * (string * string) list * Parser.ApDef list * (string * string * string) list =
         ([], [], [], [])
+    /// FPP_NO_CUTOFF=1 keeps the restart-from-the-change and drops the early
+    /// cutoff — the comparison to make when a kept file is suspected stale
+    let noCutoff = System.Environment.GetEnvironmentVariable "FPP_NO_CUTOFF" = "1"
+    /// the last check's restart file and cutoff file (-1: none), for tests
+    let mutable lastRestart = 0
+    let mutable lastCutoff = 0 - 1
     // the ORACLE's view by default — the LSP and the tests see #if WASM
     // code; the CLI overrides per build target
     let mutable defines : string list = [ "WASM" ]
@@ -496,6 +1105,19 @@ type Workspace() =
     member _.SetIncremental (on : bool) : unit =
         incremental <- on
         if not on then chain <- []
+
+    /// Drop every cached result: the incremental chain and every derived
+    /// query (parses, checks, hovers). Inputs — file texts, the project —
+    /// stay, so the next request recomputes from scratch. The escape hatch
+    /// for "is this a stale cache?".
+    /// (restart file, cutoff file) of the last project check; -1 = no cutoff
+    member _.LastIncremental : int * int = (lastRestart, lastCutoff)
+
+    member _.ClearCaches () : unit =
+        chain <- []
+        chainKey <- ([], [], [], [])
+        dictClear ceDiagsByPath
+        db.ClearDerived ()
 
     member _.SetProjectFiles (paths : string list) : unit =
         db.SetInput "project" "" (box paths)
@@ -800,48 +1422,33 @@ type Workspace() =
                 | e :: es2, p :: ps2 when e.EPath = p && e.EText = this.FileText p -> common es2 ps2 (n + 1)
                 | _ -> n
             let k0 = common usable files 0
-            // the snapshot BEFORE file k is the one to restart from; with every
+            // the tables BEFORE file k are the ones to restart from; with every
             // cached file unchanged there is no "before" past the end, so the
             // last one is re-checked
             let k = if k0 > 0 && k0 >= List.length usable then k0 - 1 else k0
             let reused = List.truncate k usable
-            if k > 0 then
-                for e in reused do
-                    dictSet trees e.EPath e.ETree
-                    dictSet results e.EPath (e.EBind, e.EInfer)
-                    let v = vecNew<int * string> ()
-                    for d in e.ECe do vecAdd v d
-                    dictSet ceDiagsByPath e.EPath v
-                let sn = (List.item k usable).ESnap
-                Chain.refill imports sn.SImports
-                Chain.refill schemes sn.SSchemes
-                Chain.refill aliases sn.SAliases
-                Chain.refill fields sn.SFields
-                Chain.refill ifaces sn.SIfaces
-                Chain.refill bases sn.SBases
-                Chain.refill impls sn.SImpls
-                Chain.refill implTys sn.SImplTys
-                Chain.refill structTypes sn.SStructTypes
-                Chain.refill ctors sn.SCtors
-                Chain.refillTables classes sn.SClasses
-                Chain.refill members sn.SMembers
+            // the live tables, as one record (no copy)
+            let live =
+                { Chain.SImports = imports; Chain.SSchemes = schemes; Chain.SAliases = aliases
+                  Chain.SFields = fields; Chain.SIfaces = ifaces; Chain.SBases = bases
+                  Chain.SImpls = impls; Chain.SImplTys = implTys; Chain.SStructTypes = structTypes
+                  Chain.SCtors = ctors; Chain.SClasses = classes; Chain.SMembers = members }
+            // a file kept as it was: its outputs, and its contribution replayed
+            let keep (e : Chain.Entry) : unit =
+                dictSet trees e.EPath e.ETree
+                dictSet results e.EPath (e.EBind, e.EInfer)
+                let v = vecNew<int * string> ()
+                for d in e.ECe do vecAdd v d
+                dictSet ceDiagsByPath e.EPath v
+                Chain.applyAll live e.EDelta
+            for e in reused do keep e
+            (if k > 0 then Analysis.Classes.invalidateIndex ())
+            let mutable cutAt = 0 - 1
             let fresh = vecNew<Chain.Entry> ()
+            let mutable idx = k
             for path in List.skip k files do
-                let snap =
-                    if not incremental then None
-                    else
-                        Some { Chain.SImports = Chain.copyDict imports
-                               Chain.SSchemes = Chain.copyDict schemes
-                               Chain.SAliases = Chain.copyDict aliases
-                               Chain.SFields = Chain.copyDict fields
-                               Chain.SIfaces = Chain.copyDict ifaces
-                               Chain.SBases = Chain.copyDict bases
-                               Chain.SImpls = Chain.copyDict impls
-                               Chain.SImplTys = Chain.copyDict implTys
-                               Chain.SStructTypes = Chain.copyDict structTypes
-                               Chain.SCtors = Chain.copyDict ctors
-                               Chain.SClasses = Chain.copyTables classes
-                               Chain.SMembers = Chain.copyDict members }
+              if cutAt < 0 then
+                let snap = if incremental then Some (Chain.copySnap live) else None
                 // a CE diagnostic belongs to THIS check of the file: left from
                 // an earlier one it stuck after the error was fixed
                 dictSet ceDiagsByPath path (vecNew<int * string> ())
@@ -967,15 +1574,62 @@ type Workspace() =
                          match dictTryFind ceDiagsByPath path with
                          | Some v -> vecToList v
                          | None -> []
+                     let delta = Chain.diffAll sn live
                      vecAdd fresh
-                         { Chain.EPath = path; Chain.EText = this.FileText path; Chain.ESnap = sn
+                         { Chain.EPath = path; Chain.EText = this.FileText path; Chain.EDelta = delta
                            Chain.ETree = p; Chain.EBind = b; Chain.EInfer = inf; Chain.ECe = ce }
+                     // EARLY CUTOFF: this file was checked before, and what it
+                     // contributes reads the same once its offsets are moved by
+                     // the edit — so every later file would come out as it did.
+                     // Keep them, moved past the edit, when nothing in them
+                     // resists the move.
+                     // ONLY at the first re-checked file: a later one reads the
+                     // tables every earlier re-checked file wrote, so its own
+                     // contribution coming out the same says nothing once an
+                     // earlier one did not
+                     (if idx = k && idx < List.length usable then
+                         let old = List.item idx usable
+                         let rest = List.skip (idx + 1) usable
+                         let restFiles = List.skip (idx + 1) files
+                         let aligned =
+                             List.length rest = List.length restFiles
+                             && List.forall2 (fun (e : Chain.Entry) (q : string) -> e.EPath = q && e.EText = this.FileText q) rest restFiles
+                         if old.EPath = path && aligned && not (List.isEmpty rest) && not noCutoff then
+                             let r = Chain.relocOf path old.EText (this.FileText path)
+                             let before = Chain.fingerprint r old.EDelta
+                             let after = Chain.fingerprint (Chain.noReloc ()) delta
+                             (if System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1" && before <> after then
+                                 let la = before.Split '\n'
+                                 let lb = after.Split '\n'
+                                 let mutable i = 0
+                                 while i < la.Length && i < lb.Length && la.[i] = lb.[i] do i <- i + 1
+                                 eprintfn "INC fingerprint differs (fail=%b) at line %d:\n  old: %s\n  new: %s" r.RFail i
+                                     (if i < la.Length then la.[i] else "<end>") (if i < lb.Length then lb.[i] else "<end>"))
+                             (if System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1" && r.RFail then
+                                 eprintfn "INC no cutoff (fingerprint): %s" r.RWhy)
+                             if not r.RFail && before = after then
+                                 let m = Chain.movesOf r old.EDelta
+                                 let moved = rest |> List.map (Chain.moveEntry m)
+                                 (if System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1" && r.RFail then
+                                     eprintfn "INC no cutoff: %s" r.RWhy)
+                                 if List.forall (fun (x : Chain.Entry option) -> x.IsSome) moved then
+                                     for x in moved do
+                                         match x with
+                                         | Some e ->
+                                             keep e
+                                             vecAdd fresh e
+                                         | None -> ()
+                                     Analysis.Classes.invalidateIndex ()
+                                     cutAt <- idx)
                  | None -> ())
+                idx <- idx + 1
             (if incremental then
                 chain <- reused @ vecToList fresh
                 chainKey <- key)
+            lastRestart <- k
+            lastCutoff <- cutAt
             if System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1" then
-                eprintfn "INC restart at %d/%d" k (List.length files)
+                eprintfn "INC restart at %d/%d, cutoff after %d" k (List.length files) cutAt
             // libraries declare their interfaces in their serialized core
             for _, text in this.Libraries do
                 let ds = (Fpp.Core.Serialize.decodeLib text).LDecls

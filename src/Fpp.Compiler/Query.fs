@@ -114,5 +114,13 @@ type Db() =
             this.Recompute e
             e.Value
 
+    /// Forget every derived value; inputs stay. Nothing can dangle: only a
+    /// derived entry records dependencies, and they all go.
+    member _.ClearDerived () : unit =
+        let inputs = dictPairs table |> List.filter (fun (_, e) -> e.Compute.IsNone)
+        dictClear table
+        for qk, e in inputs do dictSet table qk e
+        revision <- revision + 1
+
     member this.MemoT<'a> (query : string) (key : string) (compute : unit -> 'a) : 'a =
         unbox<'a> (this.Memo query key (fun () -> box (compute ())))

@@ -64,36 +64,68 @@ at `module A`'s Word. Aliases are also keyed by declaration now
 (`$aliasdecl:path:offset`), and expansion follows the resolver's binding of the
 written token before falling back to the name.
 
-## The editor path: an edit re-checks from the first changed file
+## The editor path: re-check the changed file, keep the rest if its signature held
 
 `ProjectCheck` was ONE memo over every file, so a keystroke anywhere re-ran
 resolution and inference for the whole project: 6.2 s per edit on fpp.base
-(25 files, 26k lines), wherever the edit was. With `ws.SetIncremental true`
-(the LSP turns it on; one-shot builds leave it off) the check keeps a CHAIN:
-a snapshot of every project-wide table BEFORE each file, plus each file's
-tree, resolution, inference and CE diagnostics. A recheck restores the
-snapshot before the first file whose text changed and runs from there.
-Measured: an edit in the last file 6.2 s -> ~0.15 s end to end, the middle
-3.6 s, the first unchanged (restart-from-the-change is the whole idea).
+(25 files, 26k lines). With `ws.SetIncremental true` (the LSP turns it on;
+one-shot builds leave it off) the check keeps a CHAIN: per file, its tree,
+resolution, inference, CE diagnostics and its CONTRIBUTION to the
+project-wide tables — a delta (keys set, keys removed, items appended to the
+class tables' vectors), found by diffing a copy taken before the file against
+the tables after it, by object identity. A recheck replays the deltas of the
+unchanged prefix onto fresh tables and checks from the first changed file.
 
-Three things it depends on, each found the hard way:
+EARLY CUTOFF: when the changed file's new contribution FINGERPRINTS the same
+as its old one, every later file is kept as it was, its references into the
+changed file moved past the edit. Measured on fpp.base: a body or comment
+edit anywhere is 0.05-1 s (was 3.6-6.5 s in the middle and at the start); a
+signature change is still a full pass from the file on, as it must be.
 
-* snapshots are restored INTO the live tables (`dictClear` + refill), because
-  the check's closures hold those objects;
-* the Classes instance index is keyed by class name and a GLOBAL generation,
-  not by table — a restore must call `Classes.invalidateIndex`, or selection
-  reads instances from files that are being re-checked;
-* the cross-file parse SEEDS (active patterns, custom operations) were
-  rescanning every file per keystroke — 200-300 ms of each edit. They are
-  per-file memos now, and the engine's early cutoff keeps every other file's
-  parse when an edit declares nothing new.
+The edit is ONE replaced span (common prefix and suffix of the old and new
+text): offsets before it stay, after it shift, INSIDE it have no image and
+refuse the cutoff. The fingerprint renders the delta canonically — keys
+sorted, type variables numbered by first appearance (ids differ per run),
+the edited file's offsets relocated. What it took to make a comment edit
+compare equal, each found by the fuzz harness below:
 
-Equivalence is TESTED, not assumed: every file's diagnostics, hovers and the
-emitted wasm after edits at the end, middle and start of fpp.base are identical
-to a fresh workspace's, and `diagnostic quality` has a small in-repo version.
-An edit is still a full pass from the changed file on: early cutoff on an
-unchanged INTERFACE would need tables comparable across runs, and their keys
-carry offsets, which any edit shifts.
+* offsets live in KEYS (`<path>:<offset>` schemes, `$adecl:`, and
+  `instance@<offset>` with no path at all) and in a constructor NAME (the
+  `$aritydup` entry stores a declaration identity as `TCon "<path>:<off>"`);
+* offsets at or past 10M are SYNTHETIC (derived instances at 300M, ...) and
+  never move; between EOF and 10M they could be EOF-relative and refuse;
+* cutoff happens ONLY at the first re-checked file. A later file's own
+  contribution coming out equal says nothing once an earlier one did not —
+  it reads that file's tables too. Doing otherwise kept stale go-to-definition
+  targets, which is the first thing the fuzz found.
+
+Moving a later file (`Chain.moveEntry`) relocates every (path, offset) into
+the edited file — resolutions, exports, members, field `DefKey`s, instance
+and class-member paths, existential packs — plus the two path-less kinds,
+each matched against what the edited file declared: constructor offsets
+(`CtorSites`, ctor lists) and `@<offset>` inside strings. Anything that
+cannot be moved with certainty — a later file's string naming the edited
+file's path, an ambiguous constructor offset — refuses the cutoff and the
+file is re-checked. `FPP_INC_TIMES=1` prints the restart, the cutoff and,
+when refused, why; `FPP_NO_CUTOFF=1` turns the cutoff off.
+
+Equivalence is TESTED, not assumed. The fuzz harness makes random edits to
+fpp.base (comment lines, body digits, body spacing, new top-level values,
+nested lets, reverts) and after each compares every file's diagnostics,
+hover and go-to-definition, sampled across the text, plus the emitted wasm
+every tenth edit, against a fresh workspace: 30 edits, 0 mismatches. The
+in-repo version is `diagnostic quality`'s three-file test, at EVERY offset,
+which also asserts the cutoff fires for a comment and a body edit and not
+for a signature change.
+
+Also depended on: the Classes instance index is keyed by a GLOBAL
+generation, not by table, so a replay must call `Classes.invalidateIndex`;
+and the cross-file parse SEEDS (active patterns, custom operations) are
+per-file memos, or every keystroke rescans every file (200-300 ms).
+
+`ws.ClearCaches ()` drops the chain and every derived query; the LSP exposes
+it as the `fpp.clearCaches` command, and `fpp cache clear` empties the
+on-disk prelude snapshots and native runtime builds (`fpp cache path`).
 
 The LSP reads input on its own thread and only MARKS diagnostics stale on an
 edit; it publishes once the input has been quiet for 150 ms, for every open

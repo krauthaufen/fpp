@@ -157,7 +157,8 @@ type Server(ws : Workspace) =
                     "definitionProvider", jbool true
                     "hoverProvider", jbool true
                     "renameProvider", jobj [ "prepareProvider", jbool true ]
-                    "completionProvider", jobj [ "triggerCharacters", jarr [ jstr "." ] ] ]
+                    "completionProvider", jobj [ "triggerCharacters", jarr [ jstr "." ] ]
+                    "executeCommandProvider", jobj [ "commands", jarr [ jstr "fpp.clearCaches" ] ] ]
                 "serverInfo", jobj [ "name", jstr "fpp-lsp"; "version", jstr "0.1" ] ])
         | "initialized" -> []
         | "textDocument/didOpen" ->
@@ -326,6 +327,18 @@ type Server(ws : Workspace) =
                             jobj [ "range", range sl sc el ec; "newText", jstr newName ])
                     changes.[Uri.ofPath f] <- jarr edits
                 respond (jobj [ "changes", changes ])
+        | "workspace/executeCommand" ->
+            (match (fld ps "command").GetValue<string>() with
+             | "fpp.clearCaches" ->
+                 // every cached check goes, and every open document is
+                 // republished — unchanged lists included, since the point
+                 // is to see what a from-scratch check says
+                 ws.ClearCaches ()
+                 lastSent.Clear ()
+                 respond null @ this.FlushDiagnostics ()
+             | other ->
+                 [ jobj [ "jsonrpc", jstr "2.0"; "id", id.DeepClone()
+                          "error", jobj [ "code", jint -32601; "message", jstr ("unknown command " + other) ] ] ])
         | "shutdown" -> respond null
         | "exit" ->
             exitRequested <- true

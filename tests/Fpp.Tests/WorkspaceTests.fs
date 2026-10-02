@@ -174,6 +174,52 @@ let diagnosticQualityTests =
                 fresh.SetProjectFiles (List.map fst texts)
                 Expect.equal (render inc) (render fresh) ("identical after editing " + p)
         }
+        test "a body edit keeps the files after it, references moved" {
+            let a0 = "module A\ntype R = { V : int }\nlet mk (n : int) : R = { V = n }\nlet other = 3\n"
+            let texts =
+                [ "a.fpp", a0
+                  "b.fpp", "module B\nopen A\nlet twice (r : R) = mk (r.V * 2)\n"
+                  "c.fpp", "module C\nopen A\nopen B\nlet z = (twice (mk 21)).V + other\nlet bad : string = z\n" ]
+            let inc = Workspace()
+            inc.SetIncremental true
+            for p, t in texts do inc.SetFileText p t
+            inc.SetProjectFiles (List.map fst texts)
+            let render (ws : Workspace) =
+                [ for p, _ in texts do
+                    for d in ws.AllDiagnostics p do
+                        yield sprintf "%s %d:%d %s" p d.Line d.Col d.Message
+                    for off in 0 .. (ws.FileText p).Length - 1 do
+                        yield sprintf "%s %d hover %A" p off (ws.HoverAt p off)
+                        match ws.DefinitionAt p off with
+                        | Some d -> yield sprintf "%s %d def %s:%d" p off d.Path d.Offset
+                        | None -> () ]
+            render inc |> ignore
+            let check (label : string) (text : string) (cut : bool) =
+                inc.SetFileText "a.fpp" text
+                let fresh = Workspace()
+                for q, _ in texts do fresh.SetFileText q (inc.FileText q)
+                fresh.SetProjectFiles (List.map fst texts)
+                Expect.equal (render inc) (render fresh) ("identical after " + label)
+                Expect.equal (snd inc.LastIncremental) (if cut then 0 else -1) ("cutoff after " + label)
+            // a comment ABOVE the declarations: every offset in a.fpp moves,
+            // and b/c's references to `mk`, `R`, `other` must move with them
+            check "a comment" ("// note\n" + a0) true
+            // a body change: the signature is the same
+            check "a body" ("// note\n" + a0.Replace ("{ V = n }", "{ V = n + 1 }")) true
+            // a signature change: everything after re-checks
+            check "a signature" ("// note\n" + a0.Replace ("let other = 3", "let other = \"s\"")) false
+            check "back" a0 false
+        }
+        test "clearing the caches answers the same" {
+            let ws = Workspace()
+            ws.SetIncremental true
+            ws.SetFileText "a.fpp" "module A\nlet x : int = \"s\"\n"
+            ws.SetProjectFiles [ "a.fpp" ]
+            let before = ws.Diagnostics "a.fpp" |> List.map (fun d -> d.Message)
+            ws.ClearCaches ()
+            Expect.equal (ws.Diagnostics "a.fpp" |> List.map (fun d -> d.Message)) before "same diagnostics"
+            Expect.isNonEmpty before "the error is reported"
+        }
     ]
 
 [<Tests>]
@@ -187,6 +233,17 @@ let lspTests =
             match Fpp.Lsp.Protocol.readMessage ms with
             | Some m -> Expect.equal (m.["method"].GetValue<string>()) "initialize" "same method"
             | None -> failtest "no message read back"
+        }
+        test "fpp.clearCaches drops the caches and republishes" {
+            let server = Fpp.Lsp.Server.Server(Workspace())
+            let opn = JsonNode.Parse """{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/cc.fpp","languageId":"fpp","version":1,"text":"module C\nlet x : int = \"s\"\n"}}}"""
+            server.Handle opn |> ignore
+            let req = JsonNode.Parse """{"jsonrpc":"2.0","id":7,"method":"workspace/executeCommand","params":{"command":"fpp.clearCaches"}}"""
+            let out = server.Handle req
+            Expect.isTrue (out |> List.exists (fun m -> not (isNull m.["id"]) && m.["id"].GetValue<int>() = 7)) "answered"
+            let pubs = out |> List.filter (fun m -> not (isNull m.["method"]) && m.["method"].GetValue<string>() = "textDocument/publishDiagnostics")
+            Expect.equal pubs.Length 1 "the open document is republished"
+            Expect.isTrue (pubs.[0].["params"].["diagnostics"].AsArray().Count > 0) "with its error"
         }
         test "initialize advertises capabilities" {
             let server = Fpp.Lsp.Server.Server(Workspace())

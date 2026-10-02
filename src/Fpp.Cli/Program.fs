@@ -29,6 +29,37 @@ let private readSource (path : string) : string =
 /// `FPP_NO_PRELUDE_CACHE=1` turns it off; `FPP_CACHE_DIR` moves it.
 let mutable private cacheFilePath = ""
 
+/// Where every on-disk cache lives: the prelude snapshots and the native
+/// runtime objects. `fpp cache clear` empties it.
+let private fppCacheDir () : string =
+    match System.Environment.GetEnvironmentVariable "FPP_CACHE_DIR" with
+    | null | "" ->
+        let bas =
+            match System.Environment.GetEnvironmentVariable "XDG_CACHE_HOME" with
+            | null | "" ->
+                System.IO.Path.Combine (
+                    System.Environment.GetFolderPath System.Environment.SpecialFolder.UserProfile,
+                    ".cache")
+            | x -> x
+        System.IO.Path.Combine (bas, "fpp")
+    | d -> d
+
+/// `fpp cache clear`: delete the prelude snapshots and the native runtime
+/// builds. Only what this compiler writes there — `prelude-*.sx` and
+/// `native-*` — so a cache dir pointed somewhere shared loses nothing else.
+let private clearCache () : int =
+    let dir = fppCacheDir ()
+    if not (System.IO.Directory.Exists dir) then
+        printfn "nothing cached (%s does not exist)" dir
+        0
+    else
+        let files = System.IO.Directory.GetFiles (dir, "prelude-*.sx")
+        let dirs = System.IO.Directory.GetDirectories (dir, "native-*")
+        for f in files do System.IO.File.Delete f
+        for d in dirs do System.IO.Directory.Delete (d, true)
+        printfn "cleared %s: %d prelude snapshot(s), %d native runtime build(s)" dir files.Length dirs.Length
+        0
+
 let private preludeCacheFile (defines : string list) : string =
     try
         if System.Environment.GetEnvironmentVariable "FPP_NO_PRELUDE_CACHE" = "1" then ""
@@ -38,18 +69,7 @@ let private preludeCacheFile (defines : string list) : string =
             else
                 let fi = System.IO.FileInfo asm
                 let stamp = asm + "|" + string fi.Length + "|" + string fi.LastWriteTimeUtc.Ticks
-                let dir =
-                    match System.Environment.GetEnvironmentVariable "FPP_CACHE_DIR" with
-                    | null | "" ->
-                        let bas =
-                            match System.Environment.GetEnvironmentVariable "XDG_CACHE_HOME" with
-                            | null | "" ->
-                                System.IO.Path.Combine (
-                                    System.Environment.GetFolderPath System.Environment.SpecialFolder.UserProfile,
-                                    ".cache")
-                            | x -> x
-                        System.IO.Path.Combine (bas, "fpp")
-                    | d -> d
+                let dir = fppCacheDir ()
                 // the DEFINE SET is part of the key: the prelude preprocesses
                 // per target, so a native project and a wasm one have
                 // different preludes from the one binary. The source hash
@@ -439,8 +459,7 @@ let private buildNative (strict : bool) (out : string) (files : string list) : i
         for h in System.IO.Directory.GetFiles (rt, "*.h") do sb.Append(h).Append(System.IO.File.GetLastWriteTimeUtc(h).Ticks) |> ignore
         let bytes = System.Security.Cryptography.SHA256.HashData (System.Text.Encoding.UTF8.GetBytes (sb.ToString ()))
         System.Convert.ToHexString(bytes).Substring (0, 16)
-    let home = System.Environment.GetFolderPath System.Environment.SpecialFolder.UserProfile
-    let cache = System.IO.Path.Combine (home, ".cache", "fpp", "native-" + gcName + "-" + key)
+    let cache = System.IO.Path.Combine (fppCacheDir (), "native-" + gcName + "-" + key)
     System.IO.Directory.CreateDirectory cache |> ignore
     let objs = rtSrcs |> List.map (fun f -> System.IO.Path.Combine (cache, System.IO.Path.GetFileNameWithoutExtension f + ".o"))
     let failed =
@@ -846,6 +865,10 @@ let main argv =
                  Web.bundle dir outDir (fun () -> build false defs out files = 0)
              | None -> eprintfn "error: no .fppproj here — `fpp new <name>` makes one"; 1)
         | "npm" :: rest -> Web.npm (System.IO.Directory.GetCurrentDirectory ()) rest
+        | [ "cache"; "clear" ] -> clearCache ()
+        | [ "cache"; "path" ] ->
+            printfn "%s" (fppCacheDir ())
+            0
         | _ ->
             eprintfn "usage:"
             eprintfn "  fpp check [--strict] <project.fppproj> | fpp check [--strict] <file>..."
@@ -862,6 +885,8 @@ let main argv =
             eprintfn "  fpp dev [--port N]                          (build, serve, watch, reload)"
             eprintfn "  fpp bundle [-o dist]                        (a directory any static host can take)"
             eprintfn "  fpp npm <args>...                           (npm, in this project — for JS interop)"
+            eprintfn "  fpp cache clear | fpp cache path            (prelude snapshots, native runtime builds)"
+            eprintfn "      FPP_NO_PRELUDE_CACHE=1 skips the prelude snapshot for one run"
             2
     // written AFTER the build: a miss fills it during the compile
     preludeCacheStore cacheFilePath
