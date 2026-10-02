@@ -142,6 +142,20 @@ chain keeps whatever it got through):
   queued and resumed at the next quiet spell; finished, every open document
   is republished, since dependents change too.
 
+Every PER-FILE answer reads the same way in the editor: hover, completion,
+go-to-definition and diagnostics of file X come from `CheckThrough X`, the
+project checked only that far, since X cannot see the files after it. A
+hover right after a signature edit in fpp.base's first file answers in
+milliseconds instead of waiting 6.5 s for the dependents. One-shot builds
+keep ONE full check (`ResultsFor`) — emission must see one set of results.
+
+Profiled (FPP_INC_TIMES=1 prints the phases): a body edit's cost is the
+INFERENCE of the edited file — 190 ms in gen-box2, 700 ms in gen-trafo —
+and everything around it (replay, snapshot, diff, fingerprint, move) is
+under 100 ms. `monoMs` is the clock: Stopwatch is stubbed in the self-hosted
+compiler, and a stub takes its whole enclosing function with it — the
+project check, which every build runs.
+
 `incfuzz.fsx` drives exactly that path — early answer, rest interrupted at a
 random point, resumed — and asserts the early answer equals the final one.
 

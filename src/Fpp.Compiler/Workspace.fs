@@ -1310,7 +1310,7 @@ type Workspace() =
     /// file has no builder types to go on and gets the conservative form.
     member this.ParseFile (path : string) : Parser.ParseResult =
         if List.contains path this.ProjectFiles then
-            match dictTryFind (this.ProjectCheck ()).Trees path with
+            match dictTryFind (this.ResultsFor path).Trees path with
             | Some t -> t
             | None -> this.ParseStandalone path
         else this.ParseStandalone path
@@ -1325,6 +1325,22 @@ type Workspace() =
     member this.ProjectCheck () : ProjectResults =
         db.MemoT "projectCheck" "" (fun () -> fst (this.RunCheck "" (fun () -> false)))
 
+    /// The project checked THROUGH one file: everything a per-file answer —
+    /// its tree, diagnostics, hovers, completions — can depend on, since a
+    /// file never sees the files after it. In the editor this is what those
+    /// answers read, so a hover right after a signature edit does not wait
+    /// for the dependents.
+    member this.CheckThrough (path : string) : ProjectResults =
+        db.MemoT "checkThrough" path (fun () -> fst (this.RunCheck path (fun () -> false)))
+
+    /// what a per-file query reads: the check through that file when the
+    /// workspace is incremental (the editor), the whole project otherwise —
+    /// a one-shot build checks once, and its emission must see ONE set of
+    /// results
+    member private this.ResultsFor (path : string) : ProjectResults =
+        if incremental && List.contains path this.ProjectFiles then this.CheckThrough path
+        else this.ProjectCheck ()
+
     /// The project check itself, RESUMABLE: it stops after the file
     /// `stopAfter` ("" = none) or before any file once `cancel ()` says so,
     /// and the incremental chain keeps whatever it got through — the next
@@ -1332,6 +1348,23 @@ type Workspace() =
     /// Outside the memo on purpose: the editor checks the file being typed
     /// in first and publishes it, then the rest, abandoned on new input.
     member private this.RunCheck (stopAfter : string) (cancel : unit -> bool) : ProjectResults * bool =
+            // FPP_INC_TIMES=1: where an incremental check spends its time, per phase
+            let timing = System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1"
+            let tLast = vecNew<float> ()
+            vecAdd tLast (if timing then monoMs () else 0.0)
+            let phases = vecNew<string * float> ()
+            let mark (label : string) : unit =
+                if timing then
+                    let now = monoMs ()
+                    let spent = now - vecGet tLast 0
+                    vecSet tLast 0 now
+                    let mutable found = false
+                    for i in 0 .. vecLen phases - 1 do
+                        let l, t = vecGet phases i
+                        if l = label then
+                            vecSet phases i (l, t + spent)
+                            found <- true
+                    if not found then vecAdd phases (label, spent)
             // seed from the prelude cache: COPIES, since the project mutates
             let cached = BuiltinCache.force defines
             let imports = BuiltinCache.copyDict cached.Imports
@@ -1417,6 +1450,7 @@ type Workspace() =
                                   Analysis.Resolve.Length = strLen m
                                   Analysis.Resolve.Access = 0 }
                     | _ -> ()
+            mark "setup"
             let trees = dictNew<string, Parser.ParseResult> ()
             let mutable tParse = 0
             let mutable tResolve = 0
@@ -1435,7 +1469,16 @@ type Workspace() =
             // replaying the first k deltas IS the tables before file k — with
             // every file unchanged, nothing is re-checked at all
             let k = k0
-            let reused = List.truncate k usable
+            // the file to stop after, by position; one BEFORE the restart point
+            // is answered by the chain as it stands: replay through it, check
+            // nothing, and leave the chain alone
+            let mutable stopIdx = 0 - 1
+            let mutable si = 0
+            for f in files do
+                (if f = stopAfter && stopIdx < 0 then stopIdx <- si)
+                si <- si + 1
+            let early = stopIdx >= 0 && stopIdx < k
+            let reused = List.truncate (if early then stopIdx + 1 else k) usable
             // the live tables, as one record (no copy)
             let live =
                 { Chain.SImports = imports; Chain.SSchemes = schemes; Chain.SAliases = aliases
@@ -1451,19 +1494,22 @@ type Workspace() =
                 dictSet ceDiagsByPath e.EPath v
                 Chain.applyAll live e.EDelta
             for e in reused do keep e
+            mark "replay"
             (if k > 0 then Analysis.Classes.invalidateIndex ())
             let mutable cutAt = 0 - 1
             let fresh = vecNew<Chain.Entry> ()
             let mutable idx = k
-            let mutable stopped = false
+            let mutable stopped = early
             for path in List.skip k files do
               (if cutAt < 0 && not stopped && cancel () then stopped <- true)
               if cutAt < 0 && not stopped then
                 let snap = if incremental then Some (Chain.copySnap live) else None
+                mark "snapshot"
                 // a CE diagnostic belongs to THIS check of the file: left from
                 // an earlier one it stuck after the error was fixed
                 dictSet ceDiagsByPath path (vecNew<int * string> ())
                 let raw = this.ParseRaw path
+                mark "parse"
                 // The PROBE. A computation expression's shape depends on what
                 // its builder declares — `Run` and `Delay` are there only if
                 // the builder has them — so the file is resolved and inferred
@@ -1557,6 +1603,7 @@ type Workspace() =
                             dictSet ceDiagsByPath path v)
                         { raw with Root = rewritten }
                 dictSet trees path p
+                mark "probe+desugar"
                 let b = Analysis.Resolve.resolve path imports p.Root
                 for full, d in b.Exports do dictSet imports full d
                 // An extension on an ABBREVIATION belongs to what the
@@ -1577,7 +1624,9 @@ type Workspace() =
                                  dictSet members (target + k.Substring dot) d
                              | _ -> ())
                         | None -> ()
+                mark "resolve"
                 let inf = Analysis.Infer.infer path p.Root b schemes aliases fields ifaces bases impls implTys structTypes ctors classes
+                mark "infer"
                 dictSet results path (b, inf)
                 (match snap with
                  | Some sn ->
@@ -1586,6 +1635,7 @@ type Workspace() =
                          | Some v -> vecToList v
                          | None -> []
                      let delta = Chain.diffAll sn live
+                     mark "diff"
                      vecAdd fresh
                          { Chain.EPath = path; Chain.EText = this.FileText path; Chain.EDelta = delta
                            Chain.ETree = p; Chain.EBind = b; Chain.EInfer = inf; Chain.ECe = ce }
@@ -1609,6 +1659,7 @@ type Workspace() =
                              let r = Chain.relocOf path old.EText (this.FileText path)
                              let before = Chain.fingerprint r old.EDelta
                              let after = Chain.fingerprint (Chain.noReloc ()) delta
+                             mark "fingerprint"
                              (if System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1" && before <> after then
                                  let la = before.Split '\n'
                                  let lb = after.Split '\n'
@@ -1621,6 +1672,7 @@ type Workspace() =
                              if not r.RFail && before = after then
                                  let m = Chain.movesOf r old.EDelta
                                  let moved = rest |> List.map (Chain.moveEntry m)
+                                 mark "move"
                                  (if System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1" && r.RFail then
                                      eprintfn "INC no cutoff: %s" r.RWhy)
                                  if List.forall (fun (x : Chain.Entry option) -> x.IsSome) moved then
@@ -1635,13 +1687,16 @@ type Workspace() =
                  | None -> ())
                 idx <- idx + 1
                 (if path = stopAfter then stopped <- true)
-            (if incremental then
+            (if incremental && not early then
                 chain <- reused @ vecToList fresh
-                chainKey <- key)
-            lastRestart <- k
-            lastCutoff <- cutAt
-            if System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1" then
-                eprintfn "INC restart at %d/%d, cutoff after %d" k (List.length files) cutAt
+                chainKey <- key
+                lastRestart <- k
+                lastCutoff <- cutAt)
+            mark "keep"
+            if timing then
+                eprintfn "INC restart at %d/%d, cutoff after %d, stop '%s'" k (List.length files) cutAt stopAfter
+                eprintfn "INC phases: %s"
+                    (String.concat ", " (vecToList phases |> List.map (fun (l, t) -> l + " " + string (int t))))
             // libraries declare their interfaces in their serialized core
             for _, text in this.Libraries do
                 let ds = (Fpp.Core.Serialize.decodeLib text).LDecls
@@ -1668,10 +1723,8 @@ type Workspace() =
     /// will say about it — and when the edit kept the file's signature, the
     /// early cutoff finishes the whole chain on the way.
     member this.EarlyDiagnostics (path : string) : DiagnosticInfo list =
-        if not (List.contains path this.ProjectFiles) then this.AllDiagnostics path
-        else
-            let pr, _ = this.RunCheck path (fun () -> false)
-            this.DiagnosticsIn pr path @ this.WarningsIn pr path
+        // the per-file queries already read the check THROUGH the file
+        this.AllDiagnostics path
 
     /// Continue the incremental check through the rest of the project,
     /// stopping before any file once `cancel ()` is true. True when every
@@ -1705,8 +1758,8 @@ type Workspace() =
         // the project, never recomputed per path. Falling through to the
         // standalone path asked the query store for text nobody ever set,
         // and hover on any prelude-defined name killed the language server.
-        if path = Builtin.path then (this.ProjectCheck ()).BuiltinInfer else
-        match dictTryFind (this.ProjectCheck ()).Files path with
+        if path = Builtin.path then (this.ResultsFor path).BuiltinInfer else
+        match dictTryFind (this.ResultsFor path).Files path with
         | Some (_, i) -> i
         | None ->
             Analysis.Infer.infer path (this.ParseFile path).Root (this.Resolve path)
@@ -1717,7 +1770,7 @@ type Workspace() =
     /// incomplete match. Kept apart from `Diagnostics`, which every build and
     /// test reads as "the errors".
     member this.Warnings (path : string) : DiagnosticInfo list =
-        db.MemoT "warnings" path (fun () -> this.WarningsIn (this.ProjectCheck ()) path)
+        db.MemoT "warnings" path (fun () -> this.WarningsIn (this.ResultsFor path) path)
 
     /// a file's type-check result inside one project check's results
     member private this.TypeCheckIn (pr : ProjectResults) (path : string) : Analysis.Infer.InferResult =
@@ -1754,7 +1807,7 @@ type Workspace() =
         this.Diagnostics path @ this.Warnings path
 
     member this.Diagnostics (path : string) : DiagnosticInfo list =
-        db.MemoT "diagnostics" path (fun () -> this.DiagnosticsIn (this.ProjectCheck ()) path)
+        db.MemoT "diagnostics" path (fun () -> this.DiagnosticsIn (this.ResultsFor path) path)
 
     member private this.DiagnosticsIn (pr : ProjectResults) (path : string) : DiagnosticInfo list =
             let r = this.ParseIn pr path
@@ -1880,7 +1933,7 @@ type Workspace() =
             Outline.items starts r.Root.Children)
 
     member this.Resolve (path : string) : Analysis.Resolve.BindResult =
-        match dictTryFind (this.ProjectCheck ()).Files path with
+        match dictTryFind (this.ResultsFor path).Files path with
         | Some (b, _) -> b
         | None -> Analysis.Resolve.resolve path (dictNew ()) (this.ParseFile path).Root
 
@@ -2720,7 +2773,7 @@ type Workspace() =
     /// generalized type, which is the part that makes a list worth reading.
     /// Returns (label, kind, type, qualified name).
     member this.Completions (path : string) : (string * string * string * string) list =
-        let r = this.ProjectCheck ()
+        let r = this.ResultsFor path
         let seen = dictNew<string, bool> ()
         let out = vecNew<string * string * string * string> ()
         let typeOf (d : Analysis.Resolve.Definition) =
@@ -2750,7 +2803,7 @@ type Workspace() =
     /// dot actually offers, where the flat export list cannot know the
     /// receiver. (label, rendered type).
     member this.MemberCompletions (path : string) (dotOffset : int) : (string * string) list =
-        let r = this.ProjectCheck ()
+        let r = this.ResultsFor path
         let inf = this.TypeCheck path
         let byExpr =
             inf.ExprTypes
@@ -2870,7 +2923,7 @@ type Workspace() =
             // definition lives in ANOTHER file, where this file's DefTypes
             // has nothing to say.
             let scheme =
-                dictTryFind (this.ProjectCheck ()).Schemes (d.Path + ":" + string d.Offset)
+                dictTryFind (this.ResultsFor path).Schemes (d.Path + ":" + string d.Offset)
             (match scheme with
              | Some sch -> Some (basis + " : " + Analysis.Types.schemeString sch)
              | None ->
@@ -2888,7 +2941,7 @@ type Workspace() =
                     t.Kind = Ident && offset >= t.Offset && offset < t.Offset + strLen t.Text)
             match tok with
             | Some t ->
-                let cls = this.ProjectCheck ()
+                let cls = this.ResultsFor path
                 (match dictTryFind cls.Classes.MemberOwner t.Text with
                  | Some owner ->
                      (match dictTryFind cls.Classes.Classes owner with

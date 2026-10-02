@@ -88,6 +88,11 @@ let singleBits (v : float32) : int = System.BitConverter.SingleToInt32Bits v
 /// a warning to stderr — self-hosted this is a no-op (stdout carries the
 /// compiledrive protocol and must stay clean)
 let ewarn (s : string) : unit = System.Console.Error.WriteLine s
+
+/// The monotonic clock, in milliseconds — the prelude's `monoMs`, which the
+/// self-hosted compiler gets from there. For diagnostics timing only.
+let monoMs () : float =
+    float (System.Diagnostics.Stopwatch.GetTimestamp ()) * 1000.0 / float System.Diagnostics.Stopwatch.Frequency
 /// serialize a critical section. The self-hosted compiler is single-threaded
 /// (wasm), so its bootstrap seam runs the body directly.
 let withLock (gate : obj) (f : unit -> 'a) : 'a = lock gate f
