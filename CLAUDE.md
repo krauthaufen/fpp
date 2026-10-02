@@ -222,6 +222,39 @@ variable sink, the prelude-mode id table): every public entry point now
 takes one gate (`serialGate`), since an import beside a library decode on
 another thread corrupts both.
 
+### Inference indexes the field table; within-file incrementality was measured and set aside
+
+A profile of fpp.base's inference (`dotnet-trace` on the `fsi.dll` process
+itself — `dotnet fsi` launches it as a CHILD, so tracing `dotnet` profiles
+the CLI host and nothing else) put a fifth of the work in ONE pattern:
+`dictPairs fields |> List.choose ...`, a scan of every field the project
+declares, run per record literal and per label. Twelve sites did it — "the
+fields of record T" and "which records declare label X". The table is now
+indexed by owner and by label (`fieldsOwnedBy`/`fieldsLabelled`, kept by
+`setField`, the only way Infer writes `fields`); each site keeps its own
+filter over its bucket, so results are unchanged, and buckets keep
+insertion order since some callers take the first or last match. A cold
+fpp.base check: 7.1-7.4 s -> 5.0-5.2 s, A/B alternated twice.
+
+MEASURED AND REVERTED: a per-class validity check plus a merged-candidate
+cache for `Classes.bucketed` (the profile showed its re-sort at ~7% of
+self time). Cold checks did not move (5.0 vs 4.9-5.1 s); do not re-add it
+without a number.
+
+WITHIN-FILE incrementality (re-infer only the edited declaration) was
+investigated and is NOT done. `FPP_INC_TIMES=1` shows the split: the
+declaration loop is ~93% of a file's inference (gen-trafo: 650 of 700 ms,
+end-of-file passes ~40), spread over 270 top-level declarations — the
+expensive ones TYPES with members and INSTANCES, interleaved through the
+file. Before the loop, inference registers every type, class and instance
+of the file keyed by ABSOLUTE OFFSET (predeclaration, instance
+registration), and inference keeps ~90 file-wide mutable tables plus one
+type-variable graph across declarations. So resuming at the edited
+declaration needs either an edit after the file's last type/instance
+(almost never, in these files) or inference state that is
+position-independent — a redesign of the inference module, not an
+increment on it.
+
 ### The class-instance head index was ONE cache for every workspace
 
 `Classes.bucketed` cached its per-class head index in a module-level

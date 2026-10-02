@@ -177,7 +177,48 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
           (structTypes : Dict<string, bool>)
           (ctors : Dict<string, (int * Scheme) list>)
           (classes : Classes.Tables) : InferResult =
+    let tInfer00 = monoMs ()
     let st = TypeState()
+    /// The field table, INDEXED: by owner (a key up to its last dot) and by
+    /// label (its last segment, an overload ordinal `#n` dropped). The record
+    /// lookups — "the fields of record T", "which records declare label X" —
+    /// scanned every field the project declares, once per record literal and
+    /// per label: a fifth of inference on fpp.base. Built once per file, kept
+    /// current by `setField`, the only way this file writes `fields`. Buckets
+    /// keep insertion order, which is `dictPairs`' order — several callers
+    /// take the first or the last match, and each keeps its own filter.
+    let fieldsByOwner = dictNew<string, Vec<string>> ()
+    let fieldsByLabel = dictNew<string, Vec<string>> ()
+    let fileUnder (idx : Dict<string, Vec<string>>) (b : string) (k : string) : unit =
+        match dictTryFind idx b with
+        | Some v -> vecAdd v k
+        | None ->
+            let v = vecNew<string> ()
+            vecAdd v k
+            dictSet idx b v
+    let indexFieldKey (k : string) : unit =
+        let bare = if k.Contains "#" then k.Substring (0, k.IndexOf "#") else k
+        let dot = k.LastIndexOf '.'
+        (if dot > 0 then fileUnder fieldsByOwner (k.Substring (0, dot)) k)
+        let bdot = bare.LastIndexOf '.'
+        fileUnder fieldsByLabel (if bdot >= 0 then bare.Substring (bdot + 1) else bare) k
+    for k, _ in dictPairs fields do indexFieldKey k
+    let setField (k : string) (fi : FieldInfo) : unit =
+        (if (dictTryFind fields k).IsNone then indexFieldKey k)
+        dictSet fields k fi
+    let bucketPairs (idx : Dict<string, Vec<string>>) (b : string) : (string * FieldInfo) list =
+        match dictTryFind idx b with
+        | Some v ->
+            vecToList v |> List.choose (fun k ->
+                match dictTryFind fields k with
+                | Some fi -> Some (k, fi)
+                | None -> None)
+        | None -> []
+    /// every (key, field) whose key is `<tn>.<something>` — a superset of
+    /// what any "fields of record tn" filter keeps
+    let fieldsOwnedBy (tn : string) : (string * FieldInfo) list = bucketPairs fieldsByOwner tn
+    /// every (key, field) whose last segment is `m`
+    let fieldsLabelled (m : string) : (string * FieldInfo) list = bucketPairs fieldsByLabel m
     let diags = vecNew<int * string> ()
     /// every `null` literal and the variable it was typed at, judged AFTER
     /// inference: `null` takes a fresh variable so annotation and context
@@ -914,13 +955,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         // `fields` is the project-wide table, so this crosses files.
         (match fi.DefKey with
          | Some (dp, doff) when fi.Optionals > 0 || not (List.isEmpty fi.ParamNames) ->
-             dictSet fields ("$sig:" + dp + ":" + string doff) fi
+             setField ("$sig:" + dp + ":" + string doff) fi
          | _ -> ())
-        if (dictTryFind fields key).IsNone then dictSet fields key fi
+        if (dictTryFind fields key).IsNone then setField key fi
         else
             let mutable k = 2
             while (dictTryFind fields (key + "#" + string k)).IsSome do k <- k + 1
-            dictSet fields (key + "#" + string k) fi
+            setField (key + "#" + string k) fi
 
     // ---- builtin members on `string` --------------------------------------
     // F# code says `name.StartsWith "$<"`, so F++ has to mean it. A string is
@@ -2705,7 +2746,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 | None ->
                     if (dictTryFind recordsReg tn).IsSome then
                         let fs =
-                            dictPairs fields
+                            fieldsOwnedBy tn
                             |> List.choose (fun (k, fi) ->
                                 if fi.TypeName = tn && fi.DefKey.IsNone && not fi.IsStatic
                                    && k.StartsWith (tn + ".")
@@ -2778,7 +2819,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 | None ->
                     if (dictTryFind recordsReg tn).IsSome then
                         let fs =
-                            dictPairs fields
+                            fieldsOwnedBy tn
                             |> List.choose (fun (k, fi) ->
                                 if fi.TypeName = tn && fi.DefKey.IsNone && not fi.IsStatic
                                    && k.StartsWith (tn + ".")
@@ -2849,7 +2890,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     | None ->
                         if (dictTryFind recordsReg tn).IsSome then
                             let fs =
-                                dictPairs fields
+                                fieldsOwnedBy tn
                                 |> List.choose (fun (k, fi) ->
                                     if fi.TypeName = tn && fi.DefKey.IsNone && not fi.IsStatic
                                        && k.StartsWith (tn + ".")
@@ -4031,7 +4072,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             let owner =
                 match fieldNames with
                 | first :: _ ->
-                    dictPairs fields
+                    fieldsLabelled first
                     |> List.choose (fun (k, fi) ->
                         if k = fi.TypeName + "." + first && not (k.Contains "$") && fi.DefKey.IsNone && not fi.IsStatic
                         then Some fi else None)
@@ -4068,7 +4109,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          false,
                          fieldNames
                          |> List.tryPick (fun m ->
-                             dictPairs fields
+                             fieldsLabelled m
                              |> List.tryPick (fun (k, fi) ->
                                  if k = fi.TypeName + "." + m && not (k.Contains "$")
                                     && fi.DefKey.IsNone && not fi.IsStatic
@@ -5732,7 +5773,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                     let byLabel () =
                                         if List.isEmpty labels then None
                                         else
-                                            dictPairs fields
+                                            fieldsLabelled ht.Text
                                             |> List.tryPick (fun (k, (fi : FieldInfo)) ->
                                                 let mem =
                                                     let bare = if k.Contains "#" then k.Substring (0, k.IndexOf "#") else k
@@ -7843,7 +7884,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          | _ -> None)
                     | _ -> None
                 let recFieldsOf (tn : string) =
-                    dictPairs fields
+                    fieldsOwnedBy tn
                     |> List.choose (fun (k, fi) ->
                         if fi.TypeName = tn && k.StartsWith (tn + ".")
                            && not (k.Contains "$") && fi.DefKey.IsNone && not fi.IsStatic
@@ -7882,7 +7923,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         // labels means the BASE.
                         let first = List.head fieldNames
                         let cands =
-                            dictPairs fields
+                            fieldsLabelled first
                             |> List.choose (fun (k, fi) ->
                                 if k = fi.TypeName + "." + first && not (k.Contains "$")
                                    && fi.DefKey.IsNone && not fi.IsStatic
@@ -8044,7 +8085,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      let nearest =
                          fieldNames
                          |> List.tryPick (fun m ->
-                             dictPairs fields
+                             fieldsLabelled m
                              |> List.tryPick (fun (k, fi) ->
                                  if k = fi.TypeName + "." + m && not (k.Contains "$")
                                     && fi.DefKey.IsNone && not fi.IsStatic
@@ -9316,16 +9357,16 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                    FieldType = ft; DefKey = None; IsStatic = false; Optionals = 0; ParamNames = []; Constraints = []; Access = 0 }
                              // bare name: last declaration wins (F# shadowing);
                              // qualified key: dot-access on a known record type
-                             dictSet fields t.Text info
-                             dictSet fields (name + "." + t.Text) info
-                             if isOpt then dictSet fields (name + "." + t.Text + "$opt") info
+                             setField t.Text info
+                             setField (name + "." + t.Text) info
+                             if isOpt then setField (name + "." + t.Text + "$opt") info
                              // mutability rides the PROJECT-WIDE fields
                              // table under a prefix key no field scan can
                              // match (a suffix key read as a real field and
                              // broke the struct layouts; a local dict lost
                              // cross-file declarations)
                              if tokensOf f |> List.exists (fun tk -> tk.Kind = Keyword && tk.Text = "mutable") then
-                                 dictSet fields ("$mut:" + name + "." + t.Text) info
+                                 setField ("$mut:" + name + "." + t.Text) info
                          | _ -> ())
             | UnionCase ->
                 let caseTok = tokensOf m |> List.tryFind (fun t -> t.Kind = Ident)
@@ -9492,10 +9533,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      let info =
                          { TypeName = name; Params = paramVarList (); Quantified = []
                            FieldType = ft; DefKey = None; IsStatic = false; Optionals = 0; ParamNames = []; Constraints = []; Access = 0 }
-                     dictSet fields nameTok.Text info
-                     dictSet fields (name + "." + nameTok.Text) info
+                     setField nameTok.Text info
+                     setField (name + "." + nameTok.Text) info
                      if tokensOf m |> List.exists (fun tk -> tk.Kind = Keyword && tk.Text = "mutable") then
-                         dictSet fields ("$mut:" + name + "." + nameTok.Text) info
+                         setField ("$mut:" + name + "." + nameTok.Text) info
                  | _ -> ())
             | MemberDecl when tokensOf m |> List.exists (fun t -> t.Kind = Keyword && t.Text = "new") ->
                 // an explicit constructor determines how the type is built
@@ -10848,8 +10889,25 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     root.Children |> List.iter (scanKind ClassDecl inferClassDecl)
     root.Children |> List.iter (scanKind InstanceDecl inferInstanceDecl)
 
+    let inferTiming = System.Environment.GetEnvironmentVariable "FPP_INC_TIMES" = "1"
+    let tInfer0 = if inferTiming then monoMs () else 0.0
     predeclareAndGroups root.Children
-    for c in root.Children do inferDecl c
+    let tInfer1 = if inferTiming then monoMs () else 0.0
+    let declTimes = vecNew<string * float> ()
+    for c in root.Children do
+        let t0 = if inferTiming then monoMs () else 0.0
+        inferDecl c
+        (if inferTiming then
+            let label =
+                match Green.tokens c with
+                | tk :: _ -> tk.Text + "@" + string tk.Offset
+                | [] -> "?"
+            vecAdd declTimes (label, monoMs () - t0))
+    let tInfer2 = if inferTiming then monoMs () else 0.0
+    (if inferTiming then
+        let all = vecToList declTimes |> List.sortBy (fun (_, t) -> 0.0 - t)
+        eprintfn "INFER %d top-level children; slowest: %s" (vecLen declTimes)
+            (String.concat ", " (List.truncate 8 all |> List.map (fun (l, t) -> l + " " + string (int t)))))
 
     // every [<Struct>] whose fields are unmanaged IS Unmanaged — derived,
     // never written (the class is sealed); a generic struct derives with
@@ -11131,7 +11189,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         match prune recvTy with
         | TVar _ ->
             let cands =
-                dictPairs fields
+                fieldsLabelled name
                 |> List.filter (fun (k, fi) ->
                     k = fi.TypeName + "." + name && fi.DefKey.IsNone && not fi.IsStatic
                     && not (k.Contains "$")
@@ -11222,7 +11280,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                   && (((dictTryFind fields name).IsNone
                        && List.isEmpty (fieldCandidates name)
                        && (dictTryFind classes.MemberOwner name).IsNone
-                       && not (dictPairs fields
+                       && not (fieldsLabelled name
                                |> List.exists (fun (k, _) -> k.EndsWith ("." + name))))
                       // A receiver that CANNOT INHERIT is the exception to
                       // "the name exists somewhere, so the guess may be
@@ -11245,7 +11303,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                            || (dictTryFind unionsReg tn).IsSome)
                           && (dictTryFind fields (tn + "." + name)).IsNone
                           && List.isEmpty (fieldCandidates (tn + "." + name))
-                          && dictPairs fields
+                          && fieldsLabelled name
                              |> List.exists (fun (k, _) -> k.EndsWith ("." + name)))) ->
                 vecAdd diags (offset, tn + " has no member " + name)
             // the member EXISTS on the receiver's type but is private: the
@@ -11597,6 +11655,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                + "' may indicate a case not covered by the pattern(s)")
                 | _ -> None)
 
+    (if inferTiming then
+        eprintfn "INFER %s: setup+classes %d, predeclare %d, declarations %d, end passes %d ms"
+            path (int (tInfer0 - tInfer00)) (int (tInfer1 - tInfer0)) (int (tInfer2 - tInfer1)) (int (monoMs () - tInfer2)))
     { Diagnostics = vecToList diags
       Warnings = matchWarnings ()
       FreshIdents =
