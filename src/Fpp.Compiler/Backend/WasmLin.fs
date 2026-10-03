@@ -16024,7 +16024,11 @@ let private emitFuncLow (st : St) (m : Mod) (dbgName : string) (brPays : Dict<st
                 let i = k.IndexOf ':'
                 if i > 0 then " at " + (if k.StartsWith "$" then k.Substring 2 else k) else ""
             | None -> ""
-        if not (e0.Contains "$class:" && e0.Contains "#") then
+        // ...but NOT in top-level INIT code: nothing ever stamps an init, so a
+        // symbolic marker there can never resolve, and the stub is a trap at
+        // startup. Quiet, it shipped a program that built clean under
+        // `--strict` and died on its first statement.
+        if isInit || not (e0.Contains "$class:" && e0.Contains "#") then
             vecAdd st.Warnings ("stubbed " + dbgName + where + " (" + e0 + ")")
         else
             vecAdd st.Warnings ("quietstub " + dbgName + where + " (" + e0 + ")")

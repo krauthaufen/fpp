@@ -255,6 +255,43 @@ declaration needs either an edit after the file's last type/instance
 position-independent — a redesign of the inference module, not an
 increment on it.
 
+### Five defects the inference-state audit found (each reproduced first)
+
+Auditing every piece of Infer's file-wide state for the within-file
+incrementality design (~/claude/fpp-intrafile-incremental.md) turned up
+defects that had nothing to do with incrementality. Each was reproduced
+before it was fixed; two suspected ones did NOT reproduce and were left
+alone (a class use appended after the pool drained — class dots resolve
+before defaulting, so the late path never adds one; and `tyScope` not being
+reset — no observable effect).
+
+* **A class use nothing will ever specialize TRAPPED, silently.** A pending
+  use (`Class:member:#<var>`) waits for its binding to be stamped; in
+  top-level code nothing is, and WasmLin downgraded the resulting stub to a
+  QUIET one (the downgrade exists for unstamped generic templates). `let v =
+  Zero` then `v.Size` built clean under `--strict` and died on its first
+  statement. Two halves: inference now reports a pending use whose variable
+  no binding/member/instance of the file quantifies ("the type here cannot be
+  determined ... add a type annotation"), and an INIT's marker stub is never
+  quiet — `--strict` catches whatever inference misses.
+* **An immutable field written through a receiver typed LATER.** `let setIt
+  r = r.X <- 5`: the dot parks, so the `<-` had no owner to check and the
+  write went through; F# reports FS0005. A dotted target that is not yet a
+  known field is re-checked at the end of the file, once the label rule has
+  placed it (only a DATA field records an owner, so a setter never trips it).
+* **Per-FILE facts read across files.** `abstractTypes`, `concreteMembers`
+  and `staticMemberOwner` were filled for this file only: an abstract class
+  constructed from another file was accepted, a class inheriting a `default`
+  from another file was told it did not implement the member, and a bare
+  overloaded static of another file's `[<AutoOpen>]` type was rejected. The
+  first two ride the interface table now (`$abstract:<T>`, `$concrete:<T>`,
+  next to `$union:<T>` — keys starting `$` are never interface names to the
+  readers that iterate it); the static owner is found through the member
+  table's definition key. `crossfile-gate.sh` pins all three.
+* **A subtype-bound case violation was reported twice** — two identical
+  end-pass loops.
+* Dead state removed: `explicitCtorTypes` (write-only), `optionalsAt`.
+
 ### The class-instance head index was ONE cache for every workspace
 
 `Classes.bucketed` cached its per-class head index in a module-level

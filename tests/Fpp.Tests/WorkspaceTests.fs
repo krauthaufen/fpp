@@ -307,6 +307,23 @@ let diagnosticQualityTests =
             fresh.SetFileText "a.fpp" (third.FileText "a.fpp")
             Expect.equal (render third) (render fresh) "an edit after taking it back"
         }
+        test "a subtype-bound case violation is reported once" {
+            let ws = Workspace()
+            ws.SetFileText "t.fpp" "type IShow =\n    abstract Show : unit -> string\ntype Plain() =\n    member _.X = 1\ntype Box =\n    | Showable of 'a when 'a :> IShow\nlet b = Showable (Plain ())\n"
+            let hits = ws.Diagnostics "t.fpp" |> List.filter (fun d -> d.Message.Contains "does not implement IShow")
+            Expect.equal (List.length hits) 1 "one diagnostic for one mistake"
+        }
+        test "a class use nothing will ever specialize is an error, not a trap" {
+            let src (annot : string) =
+                "class Sizey<'a>\n    member 'a.Size : int\ninstance Sizey<int>\n    member x.Size = 4\ninstance Sizey<float>\n    member x.Size = 8\nlet v" + annot + " = Zero\nprintfn \"%d\" v.Size\n"
+            let ws = Workspace()
+            ws.SetFileText "t.fpp" (src "")
+            let hits = ws.Diagnostics "t.fpp" |> List.filter (fun d -> d.Message.Contains "cannot be determined")
+            Expect.equal (hits |> List.map (fun d -> d.Line)) [ 7 ] "reported at the use (0-based line)"
+            let ok = Workspace()
+            ok.SetFileText "t.fpp" (src " : int")
+            Expect.isEmpty (ok.Diagnostics "t.fpp") "an annotation settles it"
+        }
         test "clearing the caches answers the same" {
             let ws = Workspace()
             ws.SetIncremental true

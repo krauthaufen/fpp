@@ -27,6 +27,13 @@
 #     every annotation and reached the backend as `unsupported unknown T` — a
 #     stub, silent without --strict. It is what stopped fpp.rendering's
 #     scene.fpp from building as separate files.
+#   * facts a type declaration records for ITS OWN FILE only: a `default`
+#     implementation inherited by a class in another file read as missing
+#     ("does not implement inherited abstract member"), an `[<AbstractClass>]`
+#     constructed from another file was accepted, and a bare overloaded static
+#     of another file's `[<AutoOpen>]` type was rejected ("string vs int").
+#     They ride the project-wide tables now (`$abstract:`/`$concrete:`, and the
+#     member table's definition keys).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -115,6 +122,24 @@ type Ev(value : int) =
 type Ev with
     member x.Extended = x.Value + 1
 FPP
+cat > "$out/base.fpp" <<'FPP'
+module XBase
+type Greeter() =
+    abstract Greet : unit -> string
+    default _.Greet () = "base"
+[<AutoOpen>]
+type Tools =
+    static member Twice (x : int) : int = x * 2
+    static member Twice (x : string) : string = x + x
+FPP
+cat > "$out/derived.fpp" <<'FPP'
+module XDerived
+open XBase
+type Derived() =
+    inherit Greeter()
+let d1 = printfn "greet %s" ((Derived()).Greet ())
+let d2 = printfn "twice %d %s" (Twice 21) (Twice "ab")
+FPP
 cat > "$out/collide.fpp" <<'FPP'
 module XCollide
 open XSecond
@@ -124,7 +149,7 @@ let c2 = printfn "ext %d" ev.Extended
 FPP
 
 "$fpp" build --strict -o "$out/x.wasm" "$out/lib.fpp" "$out/use.fpp" \
-    "$out/first.fpp" "$out/second.fpp" "$out/collide.fpp"
+    "$out/first.fpp" "$out/second.fpp" "$out/base.fpp" "$out/derived.fpp" "$out/collide.fpp"
 "$wt" run -W gc=y,exceptions=y "$out/x.wasm" > "$out/got.txt" 2>&1
 
 cat > "$out/want.txt" <<'EXP'
@@ -133,11 +158,30 @@ class=x
 pair 5
 ce Diffuse Linear
 tok 7 4
+greet base
+twice 42 abab
 own 12
 ext 13
 EXP
-if diff -u "$out/want.txt" "$out/got.txt"; then
-    echo "CROSSFILE OK (alias ctor, autoopen type, active pattern, custom op, static, same-name extension)"
-else
+if ! diff -u "$out/want.txt" "$out/got.txt"; then
     echo "CROSSFILE MISMATCH"; exit 1
 fi
+
+# an abstract class constructed from ANOTHER file must be rejected
+cat > "$out/abs.fpp" <<'FPP'
+module XAbs
+[<AbstractClass>]
+type Shape() =
+    abstract Area : unit -> float
+FPP
+cat > "$out/absuse.fpp" <<'FPP'
+module XAbsUse
+open XAbs
+let s = Shape()
+FPP
+if "$fpp" check "$out/abs.fpp" "$out/absuse.fpp" > "$out/abs.txt" 2>&1; then
+    echo "CROSSFILE: constructing another file's abstract class was accepted"; exit 1
+fi
+grep -q "cannot instantiate 'Shape': it is abstract" "$out/abs.txt" \
+    || { echo "CROSSFILE: wrong diagnostic for the abstract class"; cat "$out/abs.txt"; exit 1; }
+echo "CROSSFILE OK (alias ctor, autoopen type, active pattern, custom op, static, same-name extension, inherited default, autoopen overload, abstract across files)"

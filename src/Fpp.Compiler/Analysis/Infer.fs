@@ -243,13 +243,6 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// (loop offset, collection-token offset, collection type, binder type)
     let lateLoopSources = vecNew<int * int * Type * Type> ()
     let instRaw = vecNew<int * Type list> ()
-    // types whose constructors are EXPLICIT (`val` fields + `new(...)`):
-    // the one ctor family whose overload calls must carry a specialization
-    // demand (the generic ctor body's element representation otherwise
-    // disagrees with concrete readers). Kept THIS narrow on purpose:
-    // demanding every overloaded ctor call re-poisoned StructTuple stamps
-    // into unbounded instantiation growth (the old `&& false`).
-    let explicitCtorTypes = dictNew<string, bool> ()
     // index expressions whose RECEIVER is an array: `a.[i] <- v` may tie the
     // value to the element type, which a member setter's shape may not
     let arrIndexTargets = dictNew<int, bool> ()
@@ -690,6 +683,17 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// slot with a body here is already filled, so a derived class need not
     /// fill it again.
     let concreteMembers = dictNew<string, bool> ()
+    // Both facts are needed by OTHER files too — a class declared abstract in
+    // one file is constructed in another, a base with a `default` is
+    // inherited across files — so they also ride the project-wide interface
+    // table, like the `$union:` case lists: `$abstract:<Type>` (present = abstract)
+    // and `$concrete:<Type>` (the members it supplies a body for).
+    let isAbstractType (tn : string) : bool =
+        (dictTryFind abstractTypes tn).IsSome || (dictTryFind ifaces ("$abstract:" + tn)).IsSome
+    let concreteOf (tn : string) : string list =
+        match dictTryFind ifaces ("$concrete:" + tn) with
+        | Some ms -> List.map fst ms
+        | None -> []
     let memberSitesRaw = vecNew<int * string> ()
     let fieldOwnersRaw = vecNew<int * string> ()
     let pendingOwners = vecNew<int * Type> ()
@@ -700,6 +704,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// field-ident offset -> the record type it resolved to, for the
     /// assignment mutability check
     let recordFieldOwnerAt = dictNew<int, string> ()
+    /// a field assignment whose target had no owner yet when it was typed —
+    /// its dot parked — checked again once the end passes have placed it
+    let pendingMutChecks = vecNew<int * string> ()
     /// definition offsets of `let mutable` binders (this file) — the only
     /// idents `<-` may target
     let mutableLets = dictNew<int, bool> ()
@@ -920,8 +927,6 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// name is an OVERLOAD: it keeps its own entry under an ordinal suffix
     /// ("HashMap.CopyTo#2"), assigned in declaration order — the same order
     /// the resolver assigns, so the two suffixes name the same definition.
-    /// use-site offset -> how many trailing arguments that use may omit
-    let optionalsAt = dictNew<int, int> ()
 
     /// a STATIC member's definition -> its owner type, so a bare use of an
     /// `[<AutoOpen>]` type's static can be selected like `Type.Member`
@@ -2484,6 +2489,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// class-member use offset -> the instance member it resolved to
     let classUsesRaw = vecNew<int * Classes.InstMember> ()
     let classPendingRaw = vecNew<int * string> ()
+    /// the TYPE each pending class use waited on, judged at the end of the
+    /// file: a variable no binding of this file generalizes is one nothing
+    /// will ever stamp, and the use would trap
+    let classPendingTypes = vecNew<int * string * Type> ()
     /// pendingClassUses indexes already resolved IN SCOPE (a GADT clause
     /// resolves its own uses while the branch's refinements still hold)
     let classUseConsumed = dictNew<int, bool> ()
@@ -3162,7 +3171,18 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     let overloadedStaticOwner (t : Token) : string option =
         match dictTryFind useDefs t.Offset with
         | Some d ->
-            (match dictTryFind staticMemberOwner (d.Path, d.Offset) with
+            // a static declared in ANOTHER file is not in this file's
+            // `staticMemberOwner`; the member table knows it by definition
+            let owner =
+                match dictTryFind staticMemberOwner (d.Path, d.Offset) with
+                | Some tn -> Some tn
+                | None ->
+                    fieldsLabelled t.Text
+                    |> List.tryPick (fun (_, (fi : FieldInfo)) ->
+                        match fi.DefKey with
+                        | Some (p, o) when fi.IsStatic && p = d.Path && o = d.Offset -> Some fi.TypeName
+                        | _ -> None)
+            (match owner with
              | Some tn when List.length (fieldCandidates (tn + "." + t.Text)) > 1 -> Some tn
              | _ -> None)
         | None -> None
@@ -3521,7 +3541,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     match c.Args |> List.tryHead |> Option.map prune with
                     | Some (TCon (_, targs) as ct) when not (List.isEmpty targs) -> typeConName ct
                     | Some (TCon (n, _)) -> n
-                    | Some (TVar v) -> "#" + string v.Id
+                    | Some (TVar v) ->
+                        vecAdd classPendingTypes (offset, c.Class, TVar v)
+                        "#" + string v.Id
                     // an APPLIED variable (`Shows<'f<int>>`) names itself
                     // `#7$<int>`: substName rewrites the `#7` inside it at
                     // the stamp, yielding `list$<int>` — the instantiation
@@ -4832,7 +4854,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                       // constructed: silence here built a
                                       // stub object whose first dispatch
                                       // trapped
-                                      (if (dictTryFind abstractTypes ctorName).IsSome then
+                                      (if isAbstractType ctorName then
                                           vecAdd diags (ht.Offset, "cannot instantiate '" + ctorName + "': it is abstract")
                                        elif (dictTryFind ctors ctorName).IsNone
                                             && (dictTryFind ifaces ctorName).IsSome then
@@ -5251,9 +5273,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                    // template the stamper drops, leaving the
                                    // call to name nothing
                                    // NOT gated on the class being declared in
-                                   // THIS file. `explicitCtorTypes` is filled
-                                   // while inferring a type declaration, so it
-                                   // holds only local classes — while this arm
+                                   // THIS file. The old gate (a table of
+                                   // explicit-constructor types, since removed)
+                                   // was filled while inferring a type
+                                   // declaration, so it held only local classes — while this arm
                                    // also serves the prelude's, whose `ctors`
                                    // entry is project-wide. Undemanded, the
                                    // constructor never stamped: the canonical
@@ -6382,13 +6405,24 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                        vecAdd diags (t.Offset, "'" + t.Text + "' is not mutable")
                                    | _ -> ())
                               | None -> ())
+                          // a dotted target whose dot PARKED is not known to be
+                          // a field yet: keep it for the end, where the check
+                          // below runs once the dot is placed (only a DATA
+                          // field records an owner, so a setter never trips it)
+                          (if op.Text = "<-" && byrefTarget.IsNone && not isRecordField
+                              && l.NodeKind = DotExpr && not isArrayIndex && not isIndexer
+                              && not (nodesOf l |> List.exists (fun m -> m.NodeKind = ListExpr)) then
+                              match Green.tokens (GNode l) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                              | Some t -> vecAdd pendingMutChecks (t.Offset, t.Text)
+                              | None -> ())
                           (if op.Text = "<-" && isRecordField then
                               match Green.tokens (GNode l) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
                               | Some t ->
                                   (match dictTryFind recordFieldOwnerAt t.Offset with
                                    | Some tn when not ((dictTryFind fields ("$mut:" + tn + "." + t.Text)).IsSome) ->
                                        vecAdd diags (t.Offset, "the field '" + t.Text + "' of " + tn + " is not mutable")
-                                   | _ -> ())
+                                   | Some _ -> ()
+                                   | None -> vecAdd pendingMutChecks (t.Offset, t.Text))
                               | None -> ())
                           tUnit
                       | _ ->
@@ -8790,7 +8824,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         pendingStructAttr <- false
         if pendingAbstractAttr then
             (match tokensOf n |> List.tryFind (fun t -> t.Kind = Ident) with
-             | Some t -> dictSet abstractTypes t.Text true
+             | Some t ->
+                 dictSet abstractTypes t.Text true
+                 dictSet ifaces ("$abstract:" + t.Text) []
              | None -> ())
         pendingAbstractAttr <- false
         curBlockMemberSigs <- dictNew<string, int> ()
@@ -9105,7 +9141,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             if not (isAbstractM m)
                || tokensOf m |> List.exists (fun t -> t.Kind = Keyword && t.Text = "default") then
                 match memberNameTok m with
-                | Some t -> dictSet concreteMembers (name + "." + t.Text) true
+                | Some t ->
+                    dictSet concreteMembers (name + "." + t.Text) true
+                    let prev = match dictTryFind ifaces ("$concrete:" + name) with Some l -> l | None -> []
+                    if not (prev |> List.exists (fun (m, _) -> m = t.Text)) then
+                        dictSet ifaces ("$concrete:" + name) (prev @ [ (t.Text, 0) ])
                 | None -> ()
         let seenAbstract = dictNew<string, bool> ()
         for m in memberDecls |> List.filter isAbstractM do
@@ -9197,7 +9237,8 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  | Some slots ->
                      for mn, _ in slots do
                          if (dictTryFind have mn).IsNone
-                            && (dictTryFind concreteMembers (bn + "." + mn)).IsNone then
+                            && (dictTryFind concreteMembers (bn + "." + mn)).IsNone
+                            && not (List.contains mn (concreteOf bn)) then
                              match tokensOf n |> List.tryFind (fun t -> t.Kind = Ident) with
                              | Some t ->
                                  vecAdd diags
@@ -9211,6 +9252,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 for k, _ in dictPairs concreteMembers do
                     if k.StartsWith (bn + ".") then
                         dictSet have (k.Substring (strLen bn + 1)) true
+                for mn in concreteOf bn do dictSet have mn true
                 cur <-
                     match dictTryFind bases bn with
                     | Some (_, TCon (nb, _)) -> Some nb
@@ -9590,7 +9632,6 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      dictSet predeclaredCtorOffsets off false
                      dictSet ctors name (prior @ [ off, csch ])
                      dictSet ctorParamNames off (paramNames m)
-                     dictSet explicitCtorTypes name true
                  | None -> ())
             | MemberDecl ->
                 (match pendingCustomOp, memberNameOf m with
@@ -10942,7 +10983,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     // records, aliases and arity variants construct through their own paths
     for coff, cname in vecToList noCtorSitesRaw do
         if (arityVariants cname |> List.forall (fun v -> (dictTryFind ctors v).IsNone))
-           && (dictTryFind abstractTypes cname).IsNone
+           && not (isAbstractType cname)
            && (dictTryFind ifaces cname).IsNone
            && (dictTryFind unionCasesReg cname).IsNone
            && (dictTryFind aliases cname).IsNone
@@ -11143,26 +11184,6 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
          | _ -> ())
 
     // retry parked dot-accesses
-    // subtype bounds on constructed cases: the packed value must
-    // implement the interface the case demands
-    for off, ty, ifc in vecToList pendingSubChecks do
-        (match prune ty with
-         | TCon (tn0, _) ->
-             let rec implements (tn : string) (depth : int) : bool =
-                 depth < 16
-                 && ((match dictTryFind impls tn with
-                      | Some ifs -> List.contains ifc ifs
-                      | None -> false)
-                     || (match dictTryFind bases tn with
-                         | Some (_, bt) ->
-                             (match prune bt with
-                              | TCon (bn, _) -> bn = ifc || implements bn (depth + 1)
-                              | _ -> false)
-                         | None -> false))
-             if tn0 <> ifc && not (implements tn0 0) then
-                 vecAdd diags (off, tn0 + " does not implement " + ifc + ", which this case requires")
-         | _ -> ())
-
     // retry the dots the pre-defaulting pass could not place: defaulting
     // may have ground the receiver they were waiting on
     let mutable parked = vecToList dotsLeft
@@ -11658,6 +11679,45 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     (if inferTiming then
         eprintfn "INFER %s: setup+classes %d, predeclare %d, declarations %d, end passes %d ms"
             path (int (tInfer0 - tInfer00)) (int (tInfer1 - tInfer0)) (int (tInfer2 - tInfer1)) (int (monoMs () - tInfer2)))
+    // a field assignment whose dot parked: `let setIt r = r.X <- 5` has no
+    // receiver type when the `<-` is typed, the label rule places it only at
+    // the end, and the check above found no owner and said nothing — so an
+    // IMMUTABLE field was written, where F# reports FS0005
+    for off, fname in vecToList pendingMutChecks do
+        match dictTryFind recordFieldOwnerAt off with
+        | Some tn when not ((dictTryFind fields ("$mut:" + tn + "." + fname)).IsSome) ->
+            vecAdd diags (off, "the field '" + fname + "' of " + tn + " is not mutable")
+        | _ -> ()
+    // A CLASS USE NOTHING WILL EVER STAMP. A pending use names its type
+    // variable and waits for the enclosing binding to be specialized — but
+    // if no binding of this file quantifies that variable (top-level code,
+    // a value whose type defaulting could not settle), no copy is ever made,
+    // and the backend could only emit a trap: `let v = Zero` then `v.Size`
+    // built clean and died on its first statement. Report it here instead.
+    (let quantified = dictNew<int, bool> ()
+     let mark (vs : Var list) = for v in vs do dictSet quantified v.Id true
+     for _, sch in dictPairs defSchemes do mark sch.Quantified
+     for _, (fi : FieldInfo) in dictPairs fields do
+         match fi.DefKey with
+         | Some (p, _) when p = path ->
+             mark fi.Params
+             mark fi.Quantified
+         | _ -> ()
+     for _, v in dictPairs classes.Instances do
+         for i in vecToList v do
+             if i.Path = path then mark i.Params
+     for _, cd in dictPairs classes.Classes do
+         if cd.Path = path then mark cd.Params
+     for k, _ in dictPairs skolemCases do dictSet quantified k true
+     let reported = dictNew<int, bool> ()
+     for off, cls, ty in vecToList classPendingTypes do
+         match prune ty with
+         | TVar v when not (dictTryFind quantified v.Id).IsSome && not (dictTryFind reported off).IsSome ->
+             dictSet reported off true
+             vecAdd diags
+                 (off, "the type here cannot be determined, so no instance of " + cls
+                       + " can be chosen for it; add a type annotation")
+         | _ -> ())
     { Diagnostics = vecToList diags
       Warnings = matchWarnings ()
       FreshIdents =
