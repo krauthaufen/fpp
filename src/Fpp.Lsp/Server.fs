@@ -112,6 +112,28 @@ module ChainStore =
             if file <> "" && System.IO.File.Exists file then System.IO.File.Delete file
         with _ -> ()
 
+    /// The PRELUDE snapshot, as the CLI keeps one (`prelude-*.sx`): a session
+    /// otherwise infers the whole prelude before its first answer. Keyed by
+    /// the compiler build; the snapshot carries its prelude's source hash
+    /// and is refused on a mismatch (a define set it was not built for).
+    let preludeFile : string =
+        if System.Environment.GetEnvironmentVariable "FPP_NO_PRELUDE_CACHE" = "1" then ""
+        else System.IO.Path.Combine (dir (), "prelude-lsp-" + string (uint32 (Fpp.Prelude.strHash stamp)) + ".sx")
+
+    /// load the snapshot before anything infers, and ask for one to be built
+    let beginPrelude () : unit =
+        if preludeFile <> "" then
+            Fpp.PreludeCache.wanted <- true
+            match read preludeFile with
+            | Some text -> Fpp.PreludeCache.input <- text
+            | None -> ()
+
+    /// store what a miss produced (once)
+    let keepPrelude () : unit =
+        if preludeFile <> "" && Fpp.PreludeCache.output <> "" then
+            write preludeFile Fpp.PreludeCache.output
+            Fpp.PreludeCache.output <- ""
+
 type Server(ws : Workspace) =
     let mutable exitRequested = false
     /// project files already loaded, so a second file from the same project
@@ -256,6 +278,7 @@ type Server(ws : Workspace) =
         if ws.CheckRest cancel then
             let out = this.FlushDiagnostics ()
             (if not chainSaved then this.SaveChain ())
+            ChainStore.keepPrelude ()
             out
         else []
 

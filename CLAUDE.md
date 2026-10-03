@@ -217,6 +217,11 @@ none was kept yet, and at `shutdown` — AFTER answering it, and only when
 `ChainVersion` moved since the last keep. `fpp cache clear` and the
 `fpp.clearCaches` command delete it; `FPP_NO_CHAIN_CACHE=1` skips it.
 
+The LSP also keeps a PRELUDE snapshot (`prelude-lsp-<stamp>.sx`, the CLI's
+mechanism): loaded before the first workspace infers, built on a miss and
+stored after the first complete check. A session's first answer on fpp.base
+went 6.0-6.3 s -> 5.3-5.4 s with it.
+
 The serializer's encoders and decoders share module-level state (the
 variable sink, the prelude-mode id table): every public entry point now
 takes one gate (`serialGate`), since an import beside a library decode on

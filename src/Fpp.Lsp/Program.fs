@@ -6,6 +6,8 @@ open Fpp
 let main _argv =
     let stdin = System.Console.OpenStandardInput()
     let stdout = System.Console.OpenStandardOutput()
+    // the prelude snapshot, loaded before the first workspace infers anything
+    Server.ChainStore.beginPrelude ()
     let ws = Workspace()
     // an edit re-checks from the first changed file, not from the top
     ws.SetIncremental true
