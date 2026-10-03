@@ -3459,11 +3459,53 @@ type Workspace() =
                     Green.tokens (GNode (this.ParseFile path).Root)
                     |> List.tryFind (fun t ->
                         t.Kind = Syntax.Ident && offset >= t.Offset && offset < t.Offset + strLen t.Text)
+                // a record FIELD is not in the member table: its definition
+                // is the DefField of that name inside the owner's declaration
+                let fieldDefOf (owner : string) (name : string) : Analysis.Resolve.Definition option =
+                    let bare = match owner.IndexOf "$" with i when i > 0 -> owner.Substring (0, i) | _ -> owner
+                    dictPairs r.Files
+                    |> List.tryPick (fun (_, (b, _)) ->
+                        let types = b.Definitions |> List.filter (fun t -> t.Kind = Analysis.Resolve.DefType) |> List.sortBy (fun t -> t.Offset)
+                        b.Definitions
+                        |> List.tryFind (fun fd ->
+                            fd.Kind = Analysis.Resolve.DefField && fd.Name = name
+                            && (types |> List.filter (fun t -> t.Offset < fd.Offset) |> List.tryLast
+                                |> Option.map (fun t -> t.Name = bare) |> Option.defaultValue false)))
                 (match tok with
                  | Some t ->
-                     inf.MemberSites
-                     |> List.tryFind (fun (off, _) -> off = t.Offset)
-                     |> Option.bind (fun (_, tn) -> dictTryFind r.Members (tn + "." + t.Text))
+                     match inf.MemberSites |> List.tryFind (fun (off, _) -> off = t.Offset) with
+                     | Some (_, tn) ->
+                         (match dictTryFind r.Members (tn + "." + t.Text) with
+                          | Some md -> Some md
+                          | None -> fieldDefOf tn t.Text)
+                     | None ->
+                         // a LABEL of a record literal or pattern: its type is
+                         // the one inference recorded at the opening brace
+                         let rec find (g : Green) : int option =
+                             match g with
+                             | GNode n when n.NodeKind = Syntax.RecordExpr || n.NodeKind = Syntax.RecordPat ->
+                                 let isLabel =
+                                     n.Children |> List.exists (fun c ->
+                                         match c with
+                                         | GNode f when f.NodeKind = Syntax.RecordExprField || f.NodeKind = Syntax.IdentPat ->
+                                             f.Children
+                                             |> List.takeWhile (fun x ->
+                                                 match x with
+                                                 | GToken k -> not (k.Kind = Syntax.Operator && k.Text = "=")
+                                                 | _ -> false)
+                                             |> List.exists (fun x -> match x with GToken k -> k.Offset = t.Offset | _ -> false)
+                                         | _ -> false)
+                                 if isLabel then
+                                     Green.firstTokenWhere (fun _ -> true) g |> Option.map (fun b -> b.Offset)
+                                 else n.Children |> List.tryPick find
+                             | GNode n -> n.Children |> List.tryPick find
+                             | GToken _ -> None
+                         match find (GNode (this.ParseRaw path).Root) with
+                         | Some brace ->
+                             (match inf.FieldOwners |> List.tryFind (fun (off, _) -> off = brace) with
+                              | Some (_, owner) -> fieldDefOf owner t.Text
+                              | None -> None)
+                         | None -> None
                  | None -> None)
             | None -> None
         let def =
@@ -3480,20 +3522,141 @@ type Workspace() =
                     dictSet seen key true
                     vecAdd out (file, off, len)
             (if d.Path <> Builtin.path then add d.Path d.Offset d.Length)
-            // the spellings this definition answers to as a member
-            // ("Type.Member"), so dot-bound uses are found too
-            let memberKeys =
-                dictPairs r.Members
-                |> List.filter (fun (_, md) -> md.Path = d.Path && md.Offset = d.Offset)
-                |> List.map fst
-            for file, (b, inf) in dictPairs r.Files do
+            for file, (b, _) in dictPairs r.Files do
                 for u in b.Resolutions do
                     if u.Def.Path = d.Path && u.Def.Offset = d.Offset then
                         add file u.UseOffset u.UseLength
-                if not (List.isEmpty memberKeys) then
-                    for off, tn in inf.MemberSites do
-                        if List.contains (tn + "." + d.Name) memberKeys then
-                            add file off (strLen d.Name)
+            // a MEMBER or a record FIELD is also reached through a dot, a
+            // record literal or a record pattern, which inference binds by
+            // the owner TYPE. Rename the whole family: an abstract member,
+            // its default, every override and every interface implementation
+            // are one name — renaming one of them alone breaks the program
+            let ownerOfKey (k : string) : string list =
+                // "T.m", "T.m#2", or "T.I.m" for an interface implementation
+                let segs = k.Split '.'
+                if segs.Length >= 3 then [ segs.[0]; segs.[1] ]
+                elif segs.Length = 2 then [ segs.[0] ]
+                else []
+            let memberOfKey (k : string) : string =
+                let segs = k.Split '.'
+                let last = segs.[segs.Length - 1]
+                match last.IndexOf "#" with
+                | i when i > 0 -> last.Substring (0, i)
+                | _ -> last
+            let isMember = d.Kind = Analysis.Resolve.DefMember
+            let isField = d.Kind = Analysis.Resolve.DefField
+            let owners0 =
+                if isMember then
+                    dictPairs r.Members
+                    |> List.filter (fun (_, md) -> md.Path = d.Path && md.Offset = d.Offset)
+                    |> List.collect (fun (k, _) -> ownerOfKey k)
+                elif isField then
+                    // a field sits inside its type's declaration: the nearest
+                    // type defined before it in the same file owns it
+                    match dictTryFind r.Files d.Path with
+                    | Some (b, _) ->
+                        b.Definitions
+                        |> List.filter (fun t -> t.Kind = Analysis.Resolve.DefType && t.Offset < d.Offset)
+                        |> List.sortBy (fun t -> t.Offset)
+                        |> List.tryLast
+                        |> Option.map (fun t -> [ t.Name ])
+                        |> Option.defaultValue []
+                    | None -> []
+                else []
+            if not (List.isEmpty owners0) then
+                // the family: every type joined to the owner through a base,
+                // an implemented interface, or an interface-qualified member
+                let edges = dictNew<string, Vec<string>> ()
+                let link (a : string) (b : string) =
+                    for (x, y) in [ (a, b); (b, a) ] do
+                        match dictTryFind edges x with
+                        | Some v -> vecAdd v y
+                        | None ->
+                            let v = vecNew<string> ()
+                            vecAdd v y
+                            dictSet edges x v
+                if isMember then
+                    for t, (_, bt) in dictPairs r.Bases do
+                        match Analysis.Types.prune bt with
+                        | Analysis.Types.TCon (bn, _) -> link t bn
+                        | _ -> ()
+                    for t, ifs in dictPairs r.Impls do
+                        for i in ifs do link t i
+                    for k, _ in dictPairs r.Members do
+                        match ownerOfKey k with
+                        | [ t; i ] -> link t i
+                        | _ -> ()
+                let family = dictNew<string, bool> ()
+                let queue = vecNew<string> ()
+                for o in owners0 do
+                    dictSet family o true
+                    vecAdd queue o
+                let mutable qi = 0
+                while qi < vecLen queue do
+                    let t = vecGet queue qi
+                    qi <- qi + 1
+                    match dictTryFind edges t with
+                    | Some v ->
+                        for n in vecToList v do
+                            if (dictTryFind family n).IsNone then
+                                dictSet family n true
+                                vecAdd queue n
+                    | None -> ()
+                let inFamily (tn : string) =
+                    let bare = match tn.IndexOf "$" with i when i > 0 -> tn.Substring (0, i) | _ -> tn
+                    (dictTryFind family bare).IsSome
+                // the member definitions of the family
+                if isMember then
+                    for k, md in dictPairs r.Members do
+                        if memberOfKey k = d.Name && md.Path <> Builtin.path
+                           && (ownerOfKey k |> List.exists (fun o -> (dictTryFind family o).IsSome)) then
+                            add md.Path md.Offset (strLen d.Name)
+                // the uses: a dot bound to a family type AT A TOKEN THAT IS
+                // THE NAME (the owner alone matched every member of the type),
+                // and the labels of record literals and patterns of the owner
+                for file, (_, inf) in dictPairs r.Files do
+                    if file <> Builtin.path then
+                        let identAt = dictNew<int, string> ()
+                        for tk in Green.tokens (GNode (this.ParseRaw file).Root) do
+                            if tk.Kind = Syntax.Ident then dictSet identAt tk.Offset tk.Text
+                        for off, tn in inf.MemberSites do
+                            if inFamily tn && dictTryFind identAt off = Some d.Name then
+                                add file off (strLen d.Name)
+                        if isField then
+                            let braces = dictNew<int, bool> ()
+                            for off, tn in inf.FieldOwners do
+                                if inFamily tn then dictSet braces off true
+                            let rec walk (g : Green) =
+                                match g with
+                                | GNode n when n.NodeKind = Syntax.RecordExpr || n.NodeKind = Syntax.RecordPat ->
+                                    let opens =
+                                        match Green.firstTokenWhere (fun _ -> true) g with
+                                        | Some t -> (dictTryFind braces t.Offset).IsSome
+                                        | None -> false
+                                    (if opens then
+                                        for c in n.Children do
+                                            match c with
+                                            | GNode f when f.NodeKind = Syntax.RecordExprField || f.NodeKind = Syntax.IdentPat ->
+                                                // the LAST identifier before `=`
+                                                // (a label may be qualified)
+                                                let labelToks =
+                                                    f.Children
+                                                    |> List.takeWhile (fun x ->
+                                                        match x with
+                                                        | GToken t -> not (t.Kind = Syntax.Operator && t.Text = "=")
+                                                        | _ -> false)
+                                                    |> List.choose (fun x ->
+                                                        match x with
+                                                        | GToken t when t.Kind = Syntax.Ident -> Some t
+                                                        | _ -> None)
+                                                (match List.tryLast labelToks with
+                                                 | Some t when t.Text = d.Name -> add file t.Offset (strLen t.Text)
+                                                 | _ -> ())
+                                            | _ -> ())
+                                    for c in n.Children do walk c
+                                | GNode n -> for c in n.Children do walk c
+                                | GToken _ -> ()
+                            walk (GNode (this.ParseRaw file).Root)
             vecToList out |> List.sortBy (fun (f, o, _) -> (f, o))
         | _ -> []
 

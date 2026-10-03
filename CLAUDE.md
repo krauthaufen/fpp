@@ -342,6 +342,21 @@ stamped with the generation.
   definition's scheme, parameter, field, member), dot-bound members through
   MemberSites and the member table; definitions carry the `declaration`
   modifier.
+* RENAME is measured, not assumed: `tooling/rename-gate.sh` renames 30
+  targets of every kind — record type and FIELD, union and case, class,
+  interface, abstract/default/override/interface-implemented member,
+  property, module, function, value, parameter — from the definition and
+  from uses, and each renamed program must build and print what the
+  original printed. It found four wrong renames, two of them CORRUPTING:
+  dot-bound uses were matched by OWNER alone, so renaming `Name` on a class
+  rewrote the first four letters of `this.Describe` on the same class. A
+  member now renames as a FAMILY (abstract, default, every override and
+  interface implementation, across the types joined by bases, implemented
+  interfaces and `T.I.m` keys), a dot use only where the token IS the name,
+  and a record field through its dot uses and the labels of record literals,
+  copy-and-update and patterns (the literal's type is what inference recorded
+  at its `{`). A field is not in the member table; its owner is the nearest
+  type declared before it.
 * RECOVERY: a missing operand at the end of a line (`let two = a +`) made
   `errorUntilRecovery` take the next line's `let` as its first token, and the
   error node swallowed the whole next declaration — its uses reported
