@@ -25,6 +25,32 @@ let private jarr (items : JsonNode list) : JsonNode =
 /// as one — the compiler's own sources stay inside the subset it supports.
 let private fld (n : JsonNode) (key : string) : JsonNode = n.Item key
 
+/// the semantic token types this server reports, in legend order
+let private semanticKinds =
+    [ "namespace"; "type"; "enumMember"; "function"; "variable"; "parameter"; "property"; "method" ]
+
+/// The modules an "unbound value" diagnostic names as exporting the value:
+/// "unbound value 'x' — module M exports it (so do A, B); open M or write M.x"
+let private exportingModules (msg : string) : (string * string list) option =
+    let head = "unbound value '"
+    if not (msg.StartsWith head) then None
+    else
+        let q = msg.IndexOf ("'", head.Length)
+        let m = msg.IndexOf " — module "
+        let e = msg.IndexOf " exports it"
+        if q < 0 || m < 0 || e < m then None
+        else
+            let name = msg.Substring (head.Length, q - head.Length)
+            let first = msg.Substring (m + 10, e - m - 10)
+            let more =
+                let so = msg.IndexOf "(so do "
+                if so < 0 then []
+                else
+                    let close = msg.IndexOf (")", so)
+                    if close < 0 then []
+                    else (msg.Substring (so + 7, close - so - 7)).Split ", " |> Array.toList
+            Some (name, first :: more)
+
 let private range (sl : int) (sc : int) (el : int) (ec : int) : JsonNode =
     jobj [ "start", jobj [ "line", jint sl; "character", jint sc ]
            "end", jobj [ "line", jint el; "character", jint ec ] ]
@@ -299,7 +325,13 @@ type Server(ws : Workspace) =
                     "hoverProvider", jbool true
                     "renameProvider", jobj [ "prepareProvider", jbool true ]
                     "completionProvider", jobj [ "triggerCharacters", jarr [ jstr "." ] ]
-                    "executeCommandProvider", jobj [ "commands", jarr [ jstr "fpp.clearCaches" ] ] ]
+                    "executeCommandProvider", jobj [ "commands", jarr [ jstr "fpp.clearCaches" ] ]
+                    "referencesProvider", jbool true
+                    "codeActionProvider", jobj [ "codeActionKinds", jarr [ jstr "quickfix" ] ]
+                    "semanticTokensProvider",
+                        jobj [ "legend", jobj [ "tokenTypes", jarr (semanticKinds |> List.map jstr)
+                                                "tokenModifiers", jarr [ jstr "declaration" ] ]
+                               "full", jbool true ] ]
                 "serverInfo", jobj [ "name", jstr "fpp-lsp"; "version", jstr "0.1" ] ])
         | "initialized" -> []
         | "textDocument/didOpen" ->
@@ -470,6 +502,95 @@ type Server(ws : Workspace) =
                             jobj [ "range", range sl sc el ec; "newText", jstr newName ])
                     changes.[Uri.ofPath f] <- jarr edits
                 respond (jobj [ "changes", changes ])
+        | "textDocument/references" ->
+            let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
+            let line = (fld (fld ps "position") "line").GetValue<int>()
+            let ch = (fld (fld ps "position") "character").GetValue<int>()
+            let starts = Lines.starts (ws.FileText path)
+            let offset = (if line < starts.Length then starts.[line] else 0) + ch
+            let includeDecl =
+                match fld ps "context" with
+                | null -> true
+                | c -> (match fld c "includeDeclaration" with null -> true | v -> v.GetValue<bool>())
+            let occs = ws.ReferencesAt path offset
+            let declAt =
+                match ws.DefinitionAt path offset with
+                | Some d -> Some (d.Path, d.Offset)
+                | None -> None
+            let locs =
+                occs
+                |> List.filter (fun (f, o, _) -> includeDecl || Some (f, o) <> declAt)
+                |> List.map (fun (f, o, l) ->
+                    let fStarts = Lines.starts (ws.FileText f)
+                    let sl, sc = Lines.toLineCol fStarts o
+                    let el, ec = Lines.toLineCol fStarts (o + l)
+                    jobj [ "uri", jstr (Uri.ofPath f); "range", range sl sc el ec ])
+            respond (jarr locs)
+        | "textDocument/codeAction" ->
+            // QUICK FIXES for what the compiler already knows how to fix: a
+            // value some module exports but this file never opened
+            let uri = (fld (fld ps "textDocument") "uri").GetValue<string>()
+            let path = this.MapPath (Uri.toPath uri)
+            let text = ws.FileText path
+            let lines = text.Split '\n'
+            // where an `open` goes: after the last top-level `open`, else
+            // after the `module` header, else at the top
+            let insertLine =
+                let mutable lastOpen = -1
+                let mutable header = -1
+                for i in 0 .. lines.Length - 1 do
+                    if lines.[i].StartsWith "open " then lastOpen <- i
+                    elif header < 0 && lines.[i].StartsWith "module " then header <- i
+                if lastOpen >= 0 then lastOpen + 1 elif header >= 0 then header + 1 else 0
+            let diags =
+                match fld ps "context" with
+                | null -> []
+                | c -> (match fld c "diagnostics" with null -> [] | d -> d.AsArray() |> Seq.toList)
+            let actions =
+                [ for d in diags do
+                    let msg = (fld d "message").GetValue<string>()
+                    match exportingModules msg with
+                    | Some (name, mods) ->
+                        for m in mods do
+                            let insert =
+                                jobj [ "range", range insertLine 0 insertLine 0; "newText", jstr ("open " + m + "\n") ]
+                            let openEdit = JsonObject()
+                            openEdit.[uri] <- jarr [ insert ]
+                            yield jobj [ "title", jstr ("open " + m)
+                                         "kind", jstr "quickfix"
+                                         "diagnostics", jarr [ d.DeepClone() ]
+                                         "edit", jobj [ "changes", openEdit ] ]
+                            let qualify = jobj [ "range", (fld d "range").DeepClone(); "newText", jstr (m + "." + name) ]
+                            let qualEdit = JsonObject()
+                            qualEdit.[uri] <- jarr [ qualify ]
+                            yield jobj [ "title", jstr ("write " + m + "." + name)
+                                         "kind", jstr "quickfix"
+                                         "diagnostics", jarr [ d.DeepClone() ]
+                                         "edit", jobj [ "changes", qualEdit ] ]
+                    | None -> () ]
+            respond (jarr actions)
+        | "textDocument/semanticTokens/full" ->
+            let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
+            let starts = Lines.starts (ws.FileText path)
+            // the protocol's encoding: per token (deltaLine, deltaStart,
+            // length, type index, modifier bits), positions relative to the
+            // previous token
+            let data = JsonArray()
+            let mutable prevLine = 0
+            let mutable prevCol = 0
+            for o, l, k, isDef in ws.SemanticTokens path do
+                let line, col = Lines.toLineCol starts o
+                let dl = line - prevLine
+                let dc = if dl = 0 then col - prevCol else col
+                let kind = match List.tryFindIndex (fun x -> x = k) semanticKinds with Some i -> i | None -> 4
+                data.Add (jint dl)
+                data.Add (jint dc)
+                data.Add (jint l)
+                data.Add (jint kind)
+                data.Add (jint (if isDef then 1 else 0))
+                prevLine <- line
+                prevCol <- col
+            respond (jobj [ "data", data ])
         | "workspace/executeCommand" ->
             (match (fld ps "command").GetValue<string>() with
              | "fpp.clearCaches" ->

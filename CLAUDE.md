@@ -326,6 +326,31 @@ collection" deep in inference, once the incremental tests added enough
 churn. The index lives in the `Tables` it indexes now (`HeadIndex`), still
 stamped with the generation.
 
+## Editor features: references, quick fixes, semantic tokens, recovery
+
+* `textDocument/references` runs the RENAME search (`OccurrencesAt`), which
+  already covers resolver uses and dot-bound member uses (via MemberSites)
+  project-wide; unlike rename it also answers for a PRELUDE definition (its
+  uses only — the prelude is not a project file).
+* `textDocument/codeAction` turns the resolver's "unbound value 'x' — module
+  M exports it (so do A, B); open M or write M.x" into two quick fixes per
+  module: insert `open M` (after the last top-level `open`, else after the
+  `module` header) or qualify the use. The diagnostic text IS the contract
+  (`exportingModules`); change one, change the other.
+* `textDocument/semanticTokens/full` classifies every bound identifier by
+  what it resolves to (module, type, union case, function vs value — by the
+  definition's scheme, parameter, field, member), dot-bound members through
+  MemberSites and the member table; definitions carry the `declaration`
+  modifier.
+* RECOVERY: a missing operand at the end of a line (`let two = a +`) made
+  `errorUntilRecovery` take the next line's `let` as its first token, and the
+  error node swallowed the whole next declaration — its uses reported
+  unbound, its hover vanished. Recovery now takes NOTHING when the current
+  token starts a declaration on a fresh line at or left of the offside
+  column (the same condition its own loop already stops on). A
+  `diagnostic quality` test pins four half-typed shapes: one diagnostic each,
+  every later declaration intact.
+
 ## An incomplete match warns — only when a missing value can be NAMED
 
 FS0025, conservatively: bool, unions (nested case patterns included), lists and

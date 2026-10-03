@@ -324,6 +324,18 @@ let diagnosticQualityTests =
             ok.SetFileText "t.fpp" (src " : int")
             Expect.isEmpty (ok.Diagnostics "t.fpp") "an annotation settles it"
         }
+        test "a half-typed declaration does not take the next one with it" {
+            let good = "module R\nlet one = 1\nlet addOne (x : int) = x + one\nlet two = addOne one\nlet three = addOne two\nlet four = addOne three\n"
+            for broken in [ "let two ="; "let two = addOne (one"; "let two = one."; "let two = addOne one +" ] do
+                let text = good.Replace ("let two = addOne one", broken)
+                let ws = Workspace()
+                ws.SetFileText "/r.fpp" text
+                ws.SetProjectFiles [ "/r.fpp" ]
+                let ds = ws.AllDiagnostics "/r.fpp"
+                Expect.equal (List.length ds) 1 ("one diagnostic for: " + broken)
+                Expect.isSome (ws.HoverAt "/r.fpp" (text.IndexOf "let three" + 4)) ("`three` survives: " + broken)
+                Expect.isSome (ws.HoverAt "/r.fpp" (text.IndexOf "let four" + 4)) ("`four` survives: " + broken)
+        }
         test "clearing the caches answers the same" {
             let ws = Workspace()
             ws.SetIncremental true
@@ -358,6 +370,36 @@ let lspTests =
             let pubs = out |> List.filter (fun m -> not (isNull m.["method"]) && m.["method"].GetValue<string>() = "textDocument/publishDiagnostics")
             Expect.equal pubs.Length 1 "the open document is republished"
             Expect.isTrue (pubs.[0].["params"].["diagnostics"].AsArray().Count > 0) "with its error"
+        }
+        test "references, quick fixes and semantic tokens" {
+            let ws = Workspace()
+            ws.SetFileText "/a.fpp" "module A\nlet twice (x : int) = x * 2\n"
+            ws.SetFileText "/b.fpp" "module B\nopen A\nlet y = twice 4\nlet z = twice y\n"
+            ws.SetFileText "/c.fpp" "module C\nlet w = twice 1\n"
+            ws.SetProjectFiles [ "/a.fpp"; "/b.fpp"; "/c.fpp" ]
+            // every use across files, and the definition
+            let refs = ws.ReferencesAt "/a.fpp" 13 |> List.map (fun (f, o, _) -> f, o)
+            Expect.equal refs [ ("/a.fpp", 13); ("/b.fpp", 24); ("/b.fpp", 40) ] "definition and both uses"
+            // c.fpp never opened A: the diagnostic names the fix, the code
+            // action carries it
+            let server = Fpp.Lsp.Server.Server(ws)
+            let diag = ws.Diagnostics "/c.fpp" |> List.find (fun d -> d.Message.Contains "module A exports it")
+            let req =
+                JsonNode.Parse (
+                    sprintf "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///c.fpp\"},\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"context\":{\"diagnostics\":[{\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"message\":%s}]}}}"
+                        diag.Line diag.Col diag.EndLine diag.EndCol diag.Line diag.Col diag.EndLine diag.EndCol
+                        (System.Text.Json.JsonSerializer.Serialize diag.Message))
+            match server.Handle req with
+            | [ resp ] ->
+                let titles = resp.["result"].AsArray() |> Seq.map (fun a -> a.["title"].GetValue<string>()) |> Seq.toList
+                Expect.equal titles [ "open A"; "write A.twice" ] "both fixes offered"
+                let edit = resp.["result"].[0].["edit"].["changes"].["file:///c.fpp"].[0]
+                Expect.equal (edit.["newText"].GetValue<string>()) "open A\n" "inserted after the module header"
+                Expect.equal (edit.["range"].["start"].["line"].GetValue<int>()) 1 "line after `module C`"
+            | _ -> failtest "expected one response"
+            // semantic tokens: what each identifier IS
+            let toks = ws.SemanticTokens "/a.fpp" |> List.map (fun (o, _, k, d) -> o, k, d)
+            Expect.equal toks [ (7, "namespace", true); (13, "function", true); (20, "parameter", true); (31, "parameter", false) ] "classified"
         }
         test "initialize advertises capabilities" {
             let server = Fpp.Lsp.Server.Server(Workspace())

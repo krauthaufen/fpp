@@ -3381,7 +3381,73 @@ type Workspace() =
     /// as (file, offset, length). Empty when the offset names nothing
     /// renameable — a prelude definition is not the user's to rename,
     /// and renaming what cannot be fully found would silently break code.
+    /// Every occurrence a RENAME would edit: the definition and all uses,
+    /// project-wide. A prelude definition is not renamable, so it answers
+    /// nothing here (see `ReferencesAt`).
     member this.RenameAt (path : string) (offset : int) : (string * int * int) list =
+        this.OccurrencesAt path offset false
+
+    /// Find-references: as `RenameAt`, but a PRELUDE definition answers too —
+    /// with its uses in the project (the definition itself is not a project
+    /// file, so it is left out).
+    member this.ReferencesAt (path : string) (offset : int) : (string * int * int) list =
+        this.OccurrencesAt path offset true
+
+    /// Semantic tokens for highlighting: (offset, length, kind, is-definition)
+    /// for every identifier the resolver or inference bound, kind one of
+    /// "namespace" "type" "enumMember" "function" "variable" "parameter"
+    /// "property" "method". A definition wins over a use at the same token.
+    member this.SemanticTokens (path : string) : (int * int * string * bool) list =
+        let r = this.ResultsFor path
+        match dictTryFind r.Files path with
+        | None -> []
+        | Some (b, inf) ->
+            let isFunction (d : Analysis.Resolve.Definition) : bool =
+                match dictTryFind r.Schemes (d.Path + ":" + string d.Offset) with
+                | Some sch ->
+                    (match Analysis.Types.prune sch.Body with
+                     | Analysis.Types.TFun _ -> true
+                     | _ -> false)
+                | None -> false
+            let kindOf (d : Analysis.Resolve.Definition) : string =
+                match d.Kind with
+                | Analysis.Resolve.DefModule -> "namespace"
+                | Analysis.Resolve.DefType -> "type"
+                | Analysis.Resolve.DefCase -> "enumMember"
+                | Analysis.Resolve.DefField -> "property"
+                | Analysis.Resolve.DefMember -> "method"
+                | Analysis.Resolve.DefParam -> "parameter"
+                | Analysis.Resolve.DefSelf -> "parameter"
+                | Analysis.Resolve.DefLet -> if isFunction d then "function" else "variable"
+            let out = dictNew<int, int * string * bool> ()
+            for d in b.Definitions do
+                if d.Path = path && d.Length > 0 then dictSet out d.Offset (d.Length, kindOf d, true)
+            for u in b.Resolutions do
+                if (dictTryFind out u.UseOffset).IsNone && u.UseLength > 0 then
+                    dictSet out u.UseOffset (u.UseLength, kindOf u.Def, false)
+            // a member reached through a DOT is bound by inference, not the
+            // resolver: name it from the member table
+            let identAt = dictNew<int, string> ()
+            for tk in Green.tokens (GNode (this.ParseRaw path).Root) do
+                if tk.Kind = Syntax.Ident then dictSet identAt tk.Offset tk.Text
+            for off, tn in inf.MemberSites do
+                if (dictTryFind out off).IsNone && not (tn.StartsWith "$") && not (tn.StartsWith "#") then
+                    match dictTryFind identAt off with
+                    | Some name ->
+                        let kind =
+                            match dictTryFind r.Fields (tn + "." + name) with
+                            | Some fi ->
+                                (match Analysis.Types.prune fi.FieldType with
+                                 | Analysis.Types.TFun _ -> "method"
+                                 | _ -> "property")
+                            | None -> "method"
+                        dictSet out off (strLen name, kind, false)
+                    | None -> ()
+            dictPairs out
+            |> List.map (fun (o, (l, k, isDef)) -> (o, l, k, isDef))
+            |> List.sortBy (fun (o, _, _, _) -> o)
+
+    member private this.OccurrencesAt (path : string) (offset : int) (allowBuiltin : bool) : (string * int * int) list =
         let r = this.ProjectCheck ()
         // a member USE (`v.Dot`) never appears in Resolutions — inference
         // binds it through the receiver's type. Map the token to its member
@@ -3405,7 +3471,7 @@ type Workspace() =
             | Some d -> Some d
             | None -> memberDefAt ()
         match def with
-        | Some d when d.Path <> Builtin.path ->
+        | Some d when allowBuiltin || d.Path <> Builtin.path ->
             let seen = dictNew<string, bool> ()
             let out = vecNew<string * int * int> ()
             let add (file : string) (off : int) (len : int) =
@@ -3413,7 +3479,7 @@ type Workspace() =
                 if (dictTryFind seen key).IsNone then
                     dictSet seen key true
                     vecAdd out (file, off, len)
-            add d.Path d.Offset d.Length
+            (if d.Path <> Builtin.path then add d.Path d.Offset d.Length)
             // the spellings this definition answers to as a member
             // ("Type.Member"), so dot-bound uses are found too
             let memberKeys =

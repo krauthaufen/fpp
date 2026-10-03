@@ -862,7 +862,15 @@ let parseSeeded (apSeed : ApDef list) (src : string) : ParseResult =
     let errorUntilRecovery (col : int) (msg : string) : Green =
         s.Diag msg
         let acc = vecNew<Green> ()
-        vecAdd acc (s.Bump ())
+        // a token that STARTS A DECLARATION on a fresh line at or left of the
+        // offside column is not part of the broken construct: `let two = a +`
+        // followed by `let three = ...` lost `three` to the error node, and
+        // every use of it reported unbound. Take nothing; the construct ends
+        // here and the declaration parses as itself. (The usual first token
+        // is still taken unconditionally — that is what guarantees progress
+        // everywhere else.)
+        (if not (not s.AtEof && not s.SameLine && s.CurCol <= col && canStartDecl ()) then
+            vecAdd acc (s.Bump ()))
         let mutable go = true
         while go && not s.AtEof do
             if isCloser () || isBlockStopKw () then go <- false
