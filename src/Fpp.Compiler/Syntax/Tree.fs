@@ -129,6 +129,20 @@ module Green =
         | GToken t -> [ t ]
         | GNode n -> List.collect tokens n.Children
 
+    /// The first token of a subtree that `ok` accepts — without listing
+    /// them all, which `tokens` does and a per-node caller pays for at every
+    /// level of the tree.
+    let rec firstTokenWhere (ok : Token -> bool) (g : Green) : Token option =
+        match g with
+        | GToken t -> if ok t then Some t else None
+        | GNode n -> List.tryPick (firstTokenWhere ok) n.Children
+
+    /// The last token of a subtree that `ok` accepts.
+    let rec lastTokenWhere (ok : Token -> bool) (g : Green) : Token option =
+        match g with
+        | GToken t -> if ok t then Some t else None
+        | GNode n -> List.tryPick (lastTokenWhere ok) (List.rev n.Children)
+
     /// Lossless-ness witness: the exact source text of a subtree.
     let toText (g : Green) : string =
         tokens g

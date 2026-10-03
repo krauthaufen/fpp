@@ -555,7 +555,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     /// the first token of a green node — where a diagnostic about THAT
     /// sub-expression belongs, rather than at the operator or the binder
     let nodeOff (fallback : int) (g : GreenNode) : int =
-        match Green.tokens (GNode g) |> List.tryHead with
+        match Green.firstTokenWhere (fun _ -> true) (GNode g) with
         | Some t -> t.Offset
         | None -> fallback
 
@@ -695,6 +695,20 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         | Some ms -> List.map fst ms
         | None -> []
     let memberSitesRaw = vecNew<int * string> ()
+    /// the same sites by offset, in insertion order: a call head with no
+    /// local signature looked its owner up by SCANNING every member site of
+    /// the file so far — a list copy and a walk per such call, quadratic in
+    /// the file
+    let memberSitesAt = dictNew<int, Vec<string>> ()
+    let addMemberSite (site : int * string) : unit =
+        vecAdd memberSitesRaw site
+        let (o, tn) = site
+        match dictTryFind memberSitesAt o with
+        | Some v -> vecAdd v tn
+        | None ->
+            let v = vecNew<string> ()
+            vecAdd v tn
+            dictSet memberSitesAt o v
     let fieldOwnersRaw = vecNew<int * string> ()
     let pendingOwners = vecNew<int * Type> ()
     /// dot accesses that bound to a plain DATA field (a record or DU field,
@@ -1403,7 +1417,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                let result2 = optJoinDemand memT demanded appOff result
                                unifyMemberAt offset result2 memT
                                if not (List.isEmpty fresh) then vecAdd instRaw (offset, fresh)
-                               vecAdd memberSitesRaw (offset, ownerTag)
+                               addMemberSite (offset, ownerTag)
                                // the member's declared context becomes this
                                // use's obligation — instantiated alongside
                                // the type, demanded here
@@ -1458,13 +1472,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      // OWN ToString through its vtable row.
                      | "ToString" -> unifyMemberAt offset result (TFun (tUnit, tString))
                      | _ -> unifyMemberAt offset result (TFun (TCon ("obj", []), tBool)))
-                    vecAdd memberSitesRaw (offset, "$object")
+                    addMemberSite (offset, "$object")
                     true
                 elif name = "HasFlag" then
                     // enums answer HasFlag: `(x &&& f) = f` over the int
                     // representation, marked for lowering by a sentinel
                     unifyMemberAt offset result (TFun (TCon (tn, args), tBool))
-                    vecAdd memberSitesRaw (offset, "$hasflag")
+                    addMemberSite (offset, "$hasflag")
                     true
                 else false
             (match declaringOwner tn args with
@@ -1923,7 +1937,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          | _ -> result, Some offset
                      let result2 = optJoinDemand chosen demanded2 appOff2 result
                      unifyMemberAt offset result2 chosen
-                     vecAdd memberSitesRaw (offset, ownerTag)
+                     addMemberSite (offset, ownerTag)
                      // a STATIC member reached through a VALUE receiver: the
                      // call compiled against a receiver the member does not
                      // take, and trapped
@@ -3193,7 +3207,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             | [ t ] when t.Kind = Ident && (overloadedStaticOwner t).IsSome -> Some t
             | _ -> None
         elif head.NodeKind <> DotExpr then None
-        else Green.tokens (GNode head) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
+        else Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode head)
 
     /// What the pattern about to be typed must BE. Consumed by whoever
     /// reads it, so a nested pattern never inherits its parent's answer by
@@ -3976,7 +3990,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             (match nodesOf n |> List.tryFind (fun m -> isTypeKind m.NodeKind) with
              | Some tn ->
                  let ty = typeFromNode pvars tn
-                 (match Green.tokens (GNode tn) |> List.tryHead with
+                 (match Green.firstTokenWhere (fun _ -> true) (GNode tn) with
                   | Some t -> vecAdd pendingOwners (t.Offset, ty)
                   | None -> ())
                  ty
@@ -4003,7 +4017,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  List.iter2 (fun t a -> unify t a |> ignore) tys args
                  // recorded in the OWNER channel, which is where lowering
                  // already looks for a struct pattern's instantiated name
-                 (match Green.tokens (GNode n) |> List.tryHead with
+                 (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                   | Some t -> vecAdd pendingOwners (t.Offset, TCon (sn, args))
                   | None -> ())
                  TCon (sn, args)
@@ -4039,7 +4053,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             let ty = TCon ("StructTuple" + string ps.Length, ps |> List.map (patType pvars))
             // the element types are fixed by the right-hand side, so the
             // instantiated name is only known after solving
-            (match Green.tokens (GNode n) |> List.tryHead with
+            (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
              | Some t -> vecAdd pendingRecords (t.Offset, ty)
              | None -> ())
             ty
@@ -4106,7 +4120,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  let subst = dictNew<int, Type> ()
                  for pv in info.Params do dictSet subst pv.Id (st.Fresh ())
                  let recTy = TCon (info.TypeName, info.Params |> List.map (fun pv -> substVars subst (TVar pv)))
-                 (match Green.tokens (GNode n) |> List.tryHead with
+                 (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                   | Some t -> vecAdd fieldOwnersRaw (t.Offset, info.TypeName)
                   | None -> ())
                  for nm, sub in fps do
@@ -4201,9 +4215,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          // what makes a read dereference, not the type: a
                          // `ref` cell is the same representation and must be
                          // read as itself
-                         (match Green.tokens (GNode a) |> List.filter (fun x -> x.Kind = Ident) |> List.tryHead with
+                         (match Green.firstTokenWhere (fun x -> x.Kind = Ident) (GNode a) with
                           | Some ht when ht.Text = "byref" || ht.Text = "outref" ->
-                              (match Green.tokens (GNode p) |> List.tryFind (fun x -> x.Kind = Ident) with
+                              (match Green.firstTokenWhere (fun x -> x.Kind = Ident) (GNode p) with
                                | Some bt -> dictSet byrefParams bt.Offset true
                                | None -> ())
                           | _ -> ())
@@ -4244,7 +4258,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      | TCon (sn, args) when
                             sn.StartsWith "StructTuple" && List.length args = List.length many ->
                          List.iter2 (fun t a -> unify t a |> ignore) many args
-                         (match Green.tokens (GNode n) |> List.tryHead with
+                         (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                           | Some t -> vecAdd pendingOwners (t.Offset, TCon (sn, args))
                           | None -> ())
                          TCon (sn, args)
@@ -4275,14 +4289,15 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         let t = exprTypeOf g
         // remember what every node came out as; pruning happens at the end,
         // once unification has settled
+        // first and last real token, found from each end: listing every
+        // token of the subtree here walked it once per level of nesting
         (match g with
-         | GNode n ->
-             (match Green.tokens (GNode n) |> List.filter (fun tk -> tk.Kind <> Eof) with
-              | [] -> ()
-              | tks ->
-                  let first = List.head tks
-                  let last = List.last tks
-                  vecAdd exprTypesRaw (first.Offset, last.Offset + last.Text.Length, t))
+         | GNode _ ->
+             let real (tk : Token) = tk.Kind <> Eof
+             (match Green.firstTokenWhere real g, Green.lastTokenWhere real g with
+              | Some first, Some last ->
+                  vecAdd exprTypesRaw (first.Offset, last.Offset + last.Text.Length, t)
+              | _ -> ())
          | GToken _ -> ())
         t
 
@@ -4514,7 +4529,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              (match tokensOf head |> List.tryHead with
                               | Some t when List.contains t.Text [ "sprintf"; "printf"; "printfn"; "failwithf" ]
                                             && (dictTryFind useDefs t.Offset).IsNone ->
-                                  (match Green.tokens (GNode fmtArg) |> List.tryHead with
+                                  (match Green.firstTokenWhere (fun _ -> true) (GNode fmtArg) with
                                    | Some ft when ft.Kind = StringLit ->
                                        let raw = ft.Text.Substring (1, ft.Text.Length - 2)
                                        (match Format.parse raw with
@@ -4962,8 +4977,8 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          if head.NodeKind = AppExpr then
                              nodesOf head
                              |> List.tryFind (fun x -> x.NodeKind = IdentExpr)
-                             |> Option.bind (fun x -> Green.tokens (GNode x) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast)
-                         else Green.tokens (GNode head) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
+                             |> Option.bind (fun x -> Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode x))
+                         else Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode head)
                      let headIsType =
                          match headTok with
                          | Some ht ->
@@ -5080,7 +5095,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                   | [] -> tUnit
                                   | [ one ] -> one
                                   | many -> TTuple many
-                              (match prefix |> List.tryHead |> Option.bind (fun m -> Green.tokens (GNode m) |> List.tryHead) with
+                              (match prefix |> List.tryHead |> Option.bind (fun m -> Green.firstTokenWhere (fun _ -> true) (GNode m)) with
                                | Some t -> unifyArg t.Offset ctorArg want
                                | None -> ())
                           | _ -> ())
@@ -5097,10 +5112,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                            if (dictTryFind subst (prunedId fv)).IsNone then
                                                dictSet subst (prunedId fv) (st.Fresh ())
                                        unifyAt nameTok.Offset (substVars subst fi.FieldType) vt
-                                       vecAdd memberSitesRaw (nameTok.Offset, tn)
+                                       addMemberSite (nameTok.Offset, tn)
                                    | None ->
                                        vecAdd diags (nameTok.Offset, tn + " has no field " + nameTok.Text))
-                              (match Green.tokens (GNode n) |> List.tryHead with
+                              (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                                | Some t -> vecAdd fieldOwnersRaw (t.Offset, "$init:" + tn)
                                | None -> ())
                           | _ ->
@@ -5175,7 +5190,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                               // deeper, the spec was simply never found and the
                               // label reached the backend as an unknown value.
                               let off =
-                                  match Green.tokens (GNode a0) |> List.tryHead with
+                                  match Green.firstTokenWhere (fun _ -> true) (GNode a0) with
                                   | Some t -> t.Offset
                                   | None -> ht.Offset
                               vecAdd fieldOwnersRaw
@@ -5407,7 +5422,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                   TTuple (List.map2 (fun y nd -> if looksNamed nd then st.Fresh () else y) ys ns)
                               | _, [ one ] when looksNamed one -> st.Fresh ()
                               | _ -> argTy0
-                          (match Green.tokens (GNode only) |> List.tryHead with
+                          (match Green.firstTokenWhere (fun _ -> true) (GNode only) with
                            | Some t -> demandArg <- Some (t.Offset, argTy)
                            | None -> ())
                           // how many elements the call WROTE
@@ -5422,7 +5437,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                   | xs -> List.length xs
                               else counted only
                           dotDemand <-
-                              (let ao = match Green.tokens (GNode n) |> List.tryHead with Some t0 -> t0.Offset | None -> mt.Offset
+                              (let ao = match Green.firstTokenWhere (fun _ -> true) (GNode n) with Some t0 -> t0.Offset | None -> mt.Offset
                                Some (mt.Offset, TFun (argTy, st.Fresh ()), argc, ao))
                       | _ -> ())
                      let want = expected
@@ -5463,7 +5478,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                            | None -> ())
                       | _ -> ())
                      let off =
-                         match Green.tokens (GNode head) |> List.tryHead with
+                         match Green.firstTokenWhere (fun _ -> true) (GNode head) with
                          | Some t -> t.Offset
                          | None -> 0
                      // where an ARGUMENT is the thing that does not fit, blame
@@ -5473,7 +5488,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      let argOff =
                          match args |> List.filter (fun m -> m.NodeKind <> TyParams) |> List.tryHead with
                          | Some a ->
-                             (match Green.tokens (GNode a) |> List.tryHead with
+                             (match Green.firstTokenWhere (fun _ -> true) (GNode a) with
                               | Some t -> t.Offset
                               | None -> off)
                          | None -> off
@@ -5489,7 +5504,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                               // means the member's 'K, not a fresh one
                               nodesOf tp |> List.filter (fun x -> isTypeKind x.NodeKind)
                               |> List.map (typeFromNode tyScope)
-                          (match Green.tokens (GNode head) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                          (match Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode head) with
                            | Some ht ->
                                let fresh =
                                    vecToList instRaw |> List.rev
@@ -5503,7 +5518,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      // how many trailing arguments this callee lets the call
                      // leave off — each one it leaves off is None
                      let calleeSig =
-                         match Green.tokens (GNode head) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                         match Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode head) with
                          | Some ht ->
                              let bySig =
                                  match dictTryFind useDefs ht.Offset with
@@ -5516,9 +5531,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                   // key by; the dot-demand recorded the OWNER
                                   // at the member token — accept only a sig
                                   // whose owner MATCHES that record
-                                  match vecToList memberSitesRaw
-                                        |> List.tryPick (fun (o, tn) ->
-                                            if o = ht.Offset && not (tn.StartsWith "$") && not (tn.StartsWith "#")
+                                  match (match dictTryFind memberSitesAt ht.Offset with
+                                         | Some v -> vecToList v
+                                         | None -> [])
+                                        |> List.tryPick (fun tn ->
+                                            if not (tn.StartsWith "$") && not (tn.StartsWith "#")
                                             then Some tn else None) with
                                   | Some tn ->
                                       (match dictTryFind fields (tn + "." + ht.Text) with
@@ -6038,7 +6055,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                               | TFun (pt, _) -> exprExpect <- Some pt
                               | _ -> exprExpect <- None)
                              let already =
-                                 match demandArg, Green.tokens (GNode a) |> List.tryHead with
+                                 match demandArg, Green.firstTokenWhere (fun _ -> true) (GNode a) with
                                  | Some (o, t), Some at when o = at.Offset -> Some t
                                  | _ -> None
                              let argTy =
@@ -6341,7 +6358,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           let isArrayIndex =
                               l.NodeKind = DotExpr
                               && (nodesOf l |> List.exists (fun m -> m.NodeKind = ListExpr))
-                              && (match Green.tokens (GNode l) |> List.tryHead with
+                              && (match Green.firstTokenWhere (fun _ -> true) (GNode l) with
                                   | Some t -> (dictTryFind arrIndexTargets t.Offset).IsSome
                                   | None -> false)
                           // a RECORD FIELD target is safe for the same reason
@@ -6359,7 +6376,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                               // INSIDE the brackets, and `p.Y` was then
                               // reported as an immutable field being assigned
                               && not (nodesOf l |> List.exists (fun m -> m.NodeKind = ListExpr))
-                              && (match Green.tokens (GNode l) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                              && (match Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode l) with
                                   | Some t -> (dictTryFind recordFieldTargets t.Offset).IsSome
                                   | None -> false)
                           // `p <- v` where p is a BYREF: the write goes
@@ -6372,7 +6389,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                               else
                                   match prune lt with
                                   | TCon ("ByRefCell", [ inner ]) ->
-                                      (match Green.tokens (GNode l) |> List.tryFind (fun t -> t.Kind = Ident) with
+                                      (match Green.firstTokenWhere (fun t -> t.Kind = Ident) (GNode l) with
                                        | Some t -> Some (t.Offset, inner)
                                        | None -> None)
                                   | _ -> None
@@ -6386,7 +6403,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           let isIndexer =
                               l.NodeKind = DotExpr
                               && (nodesOf l |> List.exists (fun m -> m.NodeKind = ListExpr))
-                              && (match Green.tokens (GNode l) |> List.tryHead with
+                              && (match Green.firstTokenWhere (fun _ -> true) (GNode l) with
                                   | Some t -> (dictTryFind indexerTargets t.Offset).IsSome
                                   | None -> false)
                           if op.Text = "<-" && byrefTarget.IsNone
@@ -6398,7 +6415,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           // `x <- 2` against an immutable binding and the
                           // write vanished or corrupted.
                           (if op.Text = "<-" && byrefTarget.IsNone && l.NodeKind = IdentExpr then
-                              match Green.tokens (GNode l) |> List.tryFind (fun t -> t.Kind = Ident) with
+                              match Green.firstTokenWhere (fun t -> t.Kind = Ident) (GNode l) with
                               | Some t ->
                                   (match dictTryFind useDefs t.Offset with
                                    | Some d when d.Path = path && not ((dictTryFind mutableLets d.Offset).IsSome) ->
@@ -6412,11 +6429,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           (if op.Text = "<-" && byrefTarget.IsNone && not isRecordField
                               && l.NodeKind = DotExpr && not isArrayIndex && not isIndexer
                               && not (nodesOf l |> List.exists (fun m -> m.NodeKind = ListExpr)) then
-                              match Green.tokens (GNode l) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                              match Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode l) with
                               | Some t -> vecAdd pendingMutChecks (t.Offset, t.Text)
                               | None -> ())
                           (if op.Text = "<-" && isRecordField then
-                              match Green.tokens (GNode l) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast with
+                              match Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode l) with
                               | Some t ->
                                   (match dictTryFind recordFieldOwnerAt t.Offset with
                                    | Some tn when not ((dictTryFind fields ("$mut:" + tn + "." + t.Text)).IsSome) ->
@@ -6462,7 +6479,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                          unifyArg lOff a lt
                                          unifyAt op.Offset res r2)
                                 | _ -> ())
-                               vecAdd memberSitesRaw (op.Offset, tn)
+                               addMemberSite (op.Offset, tn)
                                res
                            | None -> st.Fresh ()))
                  | _ ->
@@ -6714,7 +6731,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           // marked in the owner channel, where lowering reads
                           // a struct tuple's instantiated name
                           List.iter2 (fun a e -> unify a e |> ignore) args elems
-                          (match Green.tokens (GNode n) |> List.tryHead with
+                          (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                            | Some t -> vecAdd pendingOwners (t.Offset, TCon (sn, args))
                            | None -> ())
                           TCon (sn, args)
@@ -6746,7 +6763,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         // dispatch on
                         unifyYields m elem
                     elif isExprish m.NodeKind then
-                        let off = match Green.tokens (GNode m) |> List.tryHead with Some t -> t.Offset | None -> 0
+                        let off = match Green.firstTokenWhere (fun _ -> true) (GNode m) with Some t -> t.Offset | None -> 0
                         // a RANGE item splices: `[ a .. b ]` is the range's
                         // own list, not a list holding one
                         let isRange =
@@ -6793,7 +6810,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 (match exprs with
                  | cond :: rest ->
                      let condOff =
-                         match Green.tokens (GNode cond) |> List.tryHead with
+                         match Green.firstTokenWhere (fun _ -> true) (GNode cond) with
                          | Some t -> t.Offset | None -> 0
                      unifyAt condOff (exprType (GNode cond)) tBool
                      // an elif continuation nests as a child IfExpr and
@@ -6815,11 +6832,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                   let off =
                                       match List.tryItem i branchNodes with
                                       | Some bn ->
-                                          (match Green.tokens (GNode bn) |> List.tryHead with
+                                          (match Green.firstTokenWhere (fun _ -> true) (GNode bn) with
                                            | Some t -> t.Offset
                                            | None -> 0)
                                       | None ->
-                                          (match Green.tokens (GNode n) |> List.tryHead with
+                                          (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                                            | Some t -> t.Offset
                                            | None -> 0)
                                   unifyAt off first o)
@@ -6876,7 +6893,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 // keyword for `function`, which has none)
                 let blame =
                     match nodesOf n |> List.tryFind (fun m -> m.NodeKind <> MatchClause && isExprish m.NodeKind) with
-                    | Some sc -> Green.tokens (GNode sc) |> List.tryHead
+                    | Some sc -> Green.firstTokenWhere (fun _ -> true) (GNode sc)
                     | None -> tokensOf n |> List.tryHead
                 (match blame with
                  | Some kw ->
@@ -6986,7 +7003,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              // blame the arm's BODY, not its `|`: the clause
                              // that disagrees is wrong at its expression
                              let bodyOff =
-                                 match Green.tokens (GNode b) |> List.tryHead with
+                                 match Green.firstTokenWhere (fun _ -> true) (GNode b) with
                                  | Some t -> t.Offset
                                  | None -> barOff
                              unifyAt bodyOff (exprType (GNode b)) result
@@ -7024,7 +7041,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 // an anonymous class implementing one interface: type its
                 // members against a synthetic receiver, yield the interface
                 let synth =
-                    match Green.tokens (GNode n) |> List.tryHead with
+                    match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                     | Some t -> "obj@" + string t.Offset
                     | None -> "obj@?"
                 let ivars = dictNew<string, Type> ()
@@ -7076,7 +7093,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 // once the whole file is solved, so naming the instantiation
                 // here would freeze a variable that later unification links
                 // away — and the stamper's substitution would then miss it
-                (match Green.tokens (GNode n) |> List.tryHead with
+                (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                  | Some t -> vecAdd pendingRecords (t.Offset, ty)
                  | None -> ())
                 ty
@@ -7101,7 +7118,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     (match nodesOf n |> List.tryFind (fun m -> isTypeKind m.NodeKind) with
                      | Some tn ->
                          let ty = typeFromNode cvars tn
-                         (match Green.tokens (GNode tn) |> List.tryHead with
+                         (match Green.firstTokenWhere (fun _ -> true) (GNode tn) with
                           | Some t -> vecAdd pendingOwners (t.Offset, ty)
                           | None -> ())
                      | None -> ())
@@ -7112,7 +7129,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         let ty = typeFromNode cvars tn
                         // Lowering needs the resolved identity, including a
                         // module-collision suffix, for explicit casts too.
-                        (match Green.tokens (GNode tn) |> List.tryHead with
+                        (match Green.firstTokenWhere (fun _ -> true) (GNode tn) with
                          | Some t -> vecAdd pendingOwners (t.Offset, ty)
                          | None -> ())
                         // AN UPCAST'S TYPE ARGUMENTS COME FROM THE CLASS.
@@ -7138,7 +7155,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                    | Some hook ->
                                        (match hook (TCon (iname, iargs)) (TCon (cname, cargs)) with
                                         | Some (da, db) ->
-                                            (match Green.tokens (GNode tn) |> List.tryHead with
+                                            (match Green.firstTokenWhere (fun _ -> true) (GNode tn) with
                                              | Some t -> unifyAt t.Offset da db
                                              | None -> unify da db |> ignore)
                                         | None -> ())
@@ -7184,13 +7201,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 (match lhsTy |> Option.map prune with
                  | Some (TCon ("array", [ e ])) when isSlice ->
                      (match nodesOf n |> List.tryFind (fun m -> m.NodeKind = ListExpr)
-                            |> Option.bind (fun ix -> Green.tokens (GNode ix) |> List.tryHead) with
+                            |> Option.bind (fun ix -> Green.firstTokenWhere (fun _ -> true) (GNode ix)) with
                       | Some br ->
                           vecAdd arrKindsRaw (br.Offset, TCon ("array", [ e ]))
                           dictSet arrIndexTargets br.Offset true
                           vecAdd fieldOwnersRaw (br.Offset, "$slice")
                       | None -> ())
-                     (match Green.tokens (GNode n) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                       | Some t ->
                           vecAdd arrKindsRaw (t.Offset, TCon ("array", [ e ]))
                           dictSet arrIndexTargets t.Offset true
@@ -7207,7 +7224,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      // (`a.[i.[0]]`), and not the head token either — chained
                      // indexes share it and overwrote each other's layout
                      (match nodesOf n |> List.tryFind (fun m -> m.NodeKind = ListExpr)
-                            |> Option.bind (fun ix -> Green.tokens (GNode ix) |> List.tryHead) with
+                            |> Option.bind (fun ix -> Green.firstTokenWhere (fun _ -> true) (GNode ix)) with
                       | Some br ->
                           vecAdd arrKindsRaw (br.Offset, TCon ("array", [ e ]))
                           dictSet arrIndexTargets br.Offset true
@@ -7217,7 +7234,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      // bracket key disambiguates chained indexes, the head key
                      // carries the resolution, and lowering prefers whichever
                      // is not still a type variable
-                     (match Green.tokens (GNode n) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                       | Some t ->
                           vecAdd arrKindsRaw (t.Offset, TCon ("array", [ e ]))
                           dictSet arrIndexTargets t.Offset true
@@ -7233,12 +7250,12 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  | Some (TCon ("list", [ le ])) ->
                      (if isSlice then
                         match nodesOf n |> List.tryFind (fun m -> m.NodeKind = ListExpr)
-                              |> Option.bind (fun ix -> Green.tokens (GNode ix) |> List.tryHead) with
+                              |> Option.bind (fun ix -> Green.firstTokenWhere (fun _ -> true) (GNode ix)) with
                         | Some br ->
                             vecAdd arrKindsRaw (br.Offset, TCon ("$list", [ le ]))
                             vecAdd fieldOwnersRaw (br.Offset, "$slice")
                         | None -> ())
-                     (match Green.tokens (GNode n) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                       | Some t ->
                           vecAdd arrKindsRaw (t.Offset, TCon ("$list", [ le ]))
                           unifyAt t.Offset idxTy tInt
@@ -7248,12 +7265,12 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      // `s.[lo..hi]` is a SUBSTRING, not a character: the same
                      // range sugar an array takes
                      (match nodesOf n |> List.tryFind (fun m -> m.NodeKind = ListExpr)
-                            |> Option.bind (fun ix -> Green.tokens (GNode ix) |> List.tryHead) with
+                            |> Option.bind (fun ix -> Green.firstTokenWhere (fun _ -> true) (GNode ix)) with
                       | Some br ->
                           vecAdd arrKindsRaw (br.Offset, TCon ("$str", []))
                           vecAdd fieldOwnersRaw (br.Offset, "$slice")
                       | None -> ())
-                     (match Green.tokens (GNode n) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                       | Some t -> vecAdd arrKindsRaw (t.Offset, TCon ("$str", []))
                       | None -> ())
                      tString
@@ -7261,7 +7278,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      // the marker means "the RECEIVER is a string", which is
                      // not the same thing as an array whose ELEMENTS are
                      // strings — a sentinel keeps the two apart
-                     (match Green.tokens (GNode n) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                       | Some t ->
                           vecAdd arrKindsRaw (t.Offset, TCon ("$str", []))
                           // a string index IS an int, like an array's
@@ -7275,9 +7292,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      let result = st.Fresh ()
                      let br =
                          nodesOf n |> List.tryFind (fun m -> m.NodeKind = ListExpr)
-                         |> Option.bind (fun ix -> Green.tokens (GNode ix) |> List.tryHead)
+                         |> Option.bind (fun ix -> Green.firstTokenWhere (fun _ -> true) (GNode ix))
                          |> Option.map (fun t -> t.Offset)
-                     let head = Green.tokens (GNode n) |> List.tryHead
+                     let head = Green.firstTokenWhere (fun _ -> true) (GNode n)
                      let bound =
                          match lhsTy, br with
                          | Some recv, Some b -> tryResolveIndexer recv b idxTy result
@@ -7334,7 +7351,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         // QUALIFIED: `Inner.Box.Make` names the type by its
                         // path, and the type is the LAST segment of the head
                         elif h.NodeKind = DotExpr then
-                            Green.tokens (GNode h) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
+                            Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode h)
                         elif h.NodeKind = AppExpr
                              && (nodesOf h |> List.forall (fun m -> m.NodeKind = IdentExpr || m.NodeKind = TyParams || m.NodeKind = DotExpr)) then
                             // only a PURE type application: `C(args).M` is an
@@ -7426,7 +7443,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                      | Some f -> unifyAt name.Offset f a
                                      | None -> ())
                                  fi.Params staticArgs
-                         vecAdd memberSitesRaw (name.Offset, tn)
+                         addMemberSite (name.Offset, tn)
                          let declared = substVars subst fi.FieldType
                          // `V3<int>.ZeroV` WROTE the type's arguments, and a
                          // static PROPERTY of V3 returning a V3 returns THAT V3: the
@@ -7731,10 +7748,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  // counter are ints; no collection, no protocol
                  | lo :: hi :: _ when n.NodeKind = ForExpr && hasToKw ->
                      handled <- lo :: hi :: handled
-                     (match Green.tokens (GNode lo) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode lo) with
                       | Some t -> unifyAt t.Offset (exprType (GNode lo)) tInt
                       | None -> unify (exprType (GNode lo)) tInt |> ignore)
-                     (match Green.tokens (GNode hi) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode hi) with
                       | Some t -> unifyAt t.Offset (exprType (GNode hi)) tInt
                       | None -> unify (exprType (GNode hi)) tInt |> ignore)
                      (match nodesOf n |> List.tryFind (fun m -> isPatKind m.NodeKind) with
@@ -7750,7 +7767,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      let ct = exprType (GNode coll)
                      (match prune ct with
                       | TCon ("array", [ e ]) ->
-                          (match Green.tokens (GNode coll) |> List.tryHead with
+                          (match Green.firstTokenWhere (fun _ -> true) (GNode coll) with
                            | Some t -> vecAdd arrKindsRaw (t.Offset, ct)
                            | None -> ())
                           (match nodesOf n |> List.tryFind (fun m -> isPatKind m.NodeKind) with
@@ -7759,7 +7776,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                       | TCon ("list", [ e ]) ->
                           // a cons walk, not the protocol: the marker is the
                           // recorded element type, exactly as for arrays
-                          (match Green.tokens (GNode coll) |> List.tryHead with
+                          (match Green.firstTokenWhere (fun _ -> true) (GNode coll) with
                            | Some t -> vecAdd arrKindsRaw (t.Offset, ct)
                            | None -> ())
                           (match nodesOf n |> List.tryFind (fun m -> isPatKind m.NodeKind) with
@@ -7770,7 +7787,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           // an array. The "$str" sentinel is the marker the
                           // emitter already reads for a string receiver, so
                           // the array lowering does the rest
-                          (match Green.tokens (GNode coll) |> List.tryHead with
+                          (match Green.firstTokenWhere (fun _ -> true) (GNode coll) with
                            | Some t -> vecAdd arrKindsRaw (t.Offset, TCon ("$str", []))
                            | None -> ())
                           (match nodesOf n |> List.tryFind (fun m -> isPatKind m.NodeKind) with
@@ -7784,7 +7801,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                           // they bound to
                           ignore tn
                           let fo =
-                              match Green.tokens (GNode n) |> List.tryHead with
+                              match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                               | Some t -> t.Offset
                               | None -> 0
                           let enTy = st.Fresh ()
@@ -7814,15 +7831,15 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                               match nodesOf n |> List.tryFind (fun m -> isPatKind m.NodeKind) with
                               | Some ip -> patType fvars ip
                               | None -> st.Fresh ()
-                          (match Green.tokens (GNode n) |> List.tryHead,
-                                 Green.tokens (GNode coll) |> List.tryHead with
+                          (match Green.firstTokenWhere (fun _ -> true) (GNode n),
+                                 Green.firstTokenWhere (fun _ -> true) (GNode coll) with
                            | Some t, Some c -> vecAdd lateLoopSources (t.Offset, c.Offset, ct, bt)
                            | _ -> ()))
                  // `while c do`: the condition IS a bool — leaving it free
                  // compiled `while 1 do` and looped on the bit pattern
                  | cond :: _ when n.NodeKind = WhileExpr ->
                      handled <- cond :: handled
-                     (match Green.tokens (GNode cond) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode cond) with
                       | Some t -> unifyAt t.Offset (exprType (GNode cond)) tBool
                       | None -> unify (exprType (GNode cond)) tBool |> ignore)
                  | _ -> ())
@@ -7856,7 +7873,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 (match nodesOf n |> List.tryHead with
                  | Some b ->
                      let bt = exprType (GNode b)
-                     (match Green.tokens (GNode n) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                       | Some t -> vecAdd compBuildersRaw (t.Offset, bt)
                       | None -> ())
                  | None -> ())
@@ -7885,7 +7902,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      for it in items do
                          if isBareCompItem it then
                              let t = exprType (GNode it)
-                             (match Green.tokens (GNode it) |> List.tryHead with
+                             (match Green.firstTokenWhere (fun _ -> true) (GNode it) with
                               | Some tok ->
                                   (match prune t with
                                    | TCon ("unit", []) -> vecAdd compStmtsRaw tok.Offset
@@ -8024,12 +8041,12 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      let recTy = TCon (info.TypeName, info.Params |> List.map (fun pv -> substVars subst (TVar pv)))
                      // remember which instantiation this literal builds, so
                      // the stamped record (and its layout) is the one used
-                     (match Green.tokens (GNode n) |> List.tryHead with
+                     (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                       | Some t -> vecAdd pendingRecords (t.Offset, recTy)
                       | None -> ())
                      (match baseExpr with
                       | Some b ->
-                          let off = match Green.tokens (GNode b) |> List.tryHead with Some t -> t.Offset | None -> 0
+                          let off = match Green.firstTokenWhere (fun _ -> true) (GNode b) with Some t -> t.Offset | None -> 0
                           unifyAt off (exprType (GNode b)) recTy
                       | None -> ())
                      for f in fieldNodes do
@@ -8084,7 +8101,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                        let valOff =
                                            match nodesOf f |> List.filter (fun m -> isExprish m.NodeKind) |> List.tryLast with
                                            | Some vn ->
-                                               (match Green.tokens (GNode vn) |> List.tryHead with
+                                               (match Green.firstTokenWhere (fun _ -> true) (GNode vn) with
                                                 | Some vt0 -> Some vt0.Offset
                                                 | None -> None)
                                            | None -> None
@@ -8101,7 +8118,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      // two-field record and the missing field ran as null
                      (match baseExpr with
                       | None ->
-                          let noff = match Green.tokens (GNode n) |> List.tryHead with Some t -> t.Offset | None -> 0
+                          let noff = match Green.firstTokenWhere (fun _ -> true) (GNode n) with Some t -> t.Offset | None -> 0
                           for f2 in recFieldsOf info.TypeName do
                               if not (List.contains f2 fieldNames)
                                  && not ((dictTryFind fields (info.TypeName + "." + f2 + "$opt")).IsSome) then
@@ -8128,7 +8145,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                       | Some tn ->
                           let known = recFieldsOf tn
                           let hits = fieldNames |> List.filter (fun m -> List.contains m known) |> List.length
-                          let noff = match Green.tokens (GNode n) |> List.tryHead with Some t -> t.Offset | None -> 0
+                          let noff = match Green.firstTokenWhere (fun _ -> true) (GNode n) with Some t -> t.Offset | None -> 0
                           // tn is only a CREDIBLE owner when the literal
                           // writes most of tn's own fields (a valid literal
                           // writes all of them, a typo'd one all but one).
@@ -8180,7 +8197,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         unifyYields m elem
                     elif isExprish m.NodeKind then
                         exprExpect <- elemExpect
-                        let off = match Green.tokens (GNode m) |> List.tryHead with Some t -> t.Offset | None -> 0
+                        let off = match Green.firstTokenWhere (fun _ -> true) (GNode m) with Some t -> t.Offset | None -> 0
                         // `[| a .. b |]` splices, exactly as in a list
                         let isRange =
                             m.NodeKind = BinaryExpr
@@ -8196,7 +8213,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                             unifyArg off elem ity
                 for m in nodesOf n do addItems m
                 exprExpect <- savedA
-                (match Green.tokens (GNode n) |> List.tryHead with
+                (match Green.firstTokenWhere (fun _ -> true) (GNode n) with
                  | Some t -> vecAdd arrKindsRaw (t.Offset, TCon ("array", [ elem ]))
                  | None -> ())
                 TCon ("array", [ elem ])
@@ -8321,7 +8338,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                             |> List.tryHead
                         | _ -> None) with
               | Some ht when ht.Text = "byref" || ht.Text = "outref" ->
-                  (match Green.tokens (GNode bp) |> List.tryFind (fun x -> x.Kind = Ident) with
+                  (match Green.firstTokenWhere (fun x -> x.Kind = Ident) (GNode bp) with
                    | Some bt -> dictSet byrefParams bt.Offset true
                    | None -> ())
               | _ -> ())
@@ -8358,7 +8375,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         // `let (None) = None` — a bare name that RESOLVES to
                         // a union case matches the case, it does not bind
                         | [ one ] when one.NodeKind = IdentPat ->
-                            (match Green.tokens (GNode one) |> List.tryHead with
+                            (match Green.firstTokenWhere (fun _ -> true) (GNode one) with
                              | Some t ->
                                  (match dictTryFind useDefs t.Offset with
                                   | Some d -> d.Kind = Resolve.DefCase
@@ -8472,7 +8489,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                              | None -> None)
                         | None -> None
                     let nameOff =
-                        match Green.tokens (GNode namePat) |> List.tryHead with
+                        match Green.firstTokenWhere (fun _ -> true) (GNode namePat) with
                         | Some t -> Some t.Offset
                         | None -> None
                     (if vecLen diags > diagsBeforeBody then
@@ -8491,13 +8508,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     a
                 | None -> bodyTy
             let funTy = List.foldBack (fun p acc -> TFun (p, acc)) paramTys resultTy
-            (match Green.tokens (GNode namePat) |> List.tryHead with
+            (match Green.firstTokenWhere (fun _ -> true) (GNode namePat) with
              | Some t -> unifyAt t.Offset nameTy funTy
              | None -> unify nameTy funTy |> ignore)
             // a FORWARD reference from an earlier member of this `let rec ...
             // and` group is holding a variable for this binding: tie it to
             // the real type now, or the use keeps a type nothing taught
-            (match Green.tokens (GNode namePat) |> List.tryHead with
+            (match Green.firstTokenWhere (fun _ -> true) (GNode namePat) with
              | Some t ->
                  (match dictTryFind forwardVars t.Offset with
                   | Some fv -> unifyAt t.Offset fv funTy
@@ -8645,7 +8662,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     match body with
                     | Some b -> not (nonExpansive b)
                     | None -> false)
-            (match Green.tokens (GNode namePat) |> List.tryFind (fun t -> t.Kind = Ident) with
+            (match Green.firstTokenWhere (fun t -> t.Kind = Ident) (GNode namePat) with
              | Some t when (dictTryFind defsAt t.Offset).IsSome ->
                  if isMutable || expansiveValue then
                      (if letDepth = 0 then retryBareStatics ())
@@ -8742,7 +8759,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             // swallowing it here let the binding compile and then trap,
             // which is the worst of the three outcomes available.
             let at =
-                match pats |> List.tryHead |> Option.bind (fun p -> Green.tokens (GNode p) |> List.tryHead) with
+                match pats |> List.tryHead |> Option.bind (fun p -> Green.firstTokenWhere (fun _ -> true) (GNode p)) with
                 | Some t -> t.Offset
                 | None -> 0
             (match patTys, valueTy with
@@ -8768,7 +8785,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         // `R2 ([], [])` generalize, `f ()` does not
                         (match m.NodeKind with
                          | AppExpr ->
-                             (match Green.tokens (GNode m) |> List.tryFind (fun t -> t.Kind = Ident) with
+                             (match Green.firstTokenWhere (fun t -> t.Kind = Ident) (GNode m) with
                               | Some t ->
                                   (match dictTryFind useDefs t.Offset with
                                    | Some d -> d.Kind = Resolve.DefCase
@@ -8920,7 +8937,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                   // solving settles: stamping a construction substitutes the
                   // class' variables, so an inherited layout-dependent
                   // member can specialize at the BASE's own arguments
-                  (match Green.tokens (GNode tn) |> List.tryHead with
+                  (match Green.firstTokenWhere (fun _ -> true) (GNode tn) with
                    | Some t -> vecAdd pendingBaseInsts (t.Offset, baseTy)
                    | None -> ())
                   // TYPE THE BASE CONSTRUCTOR'S ARGUMENTS, with the base's own
@@ -8944,11 +8961,11 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                   // of the NamedType (Lower's `baseNameTok`)
                   let rec baseNameTok (g : GreenNode) : Token option =
                       if g.NodeKind = NamedType then
-                          Green.tokens (GNode g) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
+                          Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode g)
                       else
                           match nodesOf g |> List.tryFind (fun m -> m.NodeKind = NamedType || m.NodeKind = AppType) with
                           | Some inner -> baseNameTok inner
-                          | None -> Green.tokens (GNode g) |> List.filter (fun t -> t.Kind = Ident) |> List.tryHead
+                          | None -> Green.firstTokenWhere (fun t -> t.Kind = Ident) (GNode g)
                   if not (List.isEmpty baseArgNodes) then
                       let ctorParams =
                           match prune baseTy with
@@ -9008,7 +9025,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                             let at = exprType (GNode m)
                             match List.tryItem i ctorParams with
                             | Some pt ->
-                                (match Green.tokens (GNode m) |> List.tryHead with
+                                (match Green.firstTokenWhere (fun _ -> true) (GNode m) with
                                  | Some at0 -> unifyArg at0.Offset pt at
                                  | None -> ())
                             | None -> ())
@@ -9022,7 +9039,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                       // a union or record is not a base class — recording it
                       // silently accepted `inherit DiscUnion` and the
                       // "subclass" ran with no base at all
-                      (match Green.tokens (GNode tn) |> List.tryHead with
+                      (match Green.firstTokenWhere (fun _ -> true) (GNode tn) with
                        | Some t -> vecAdd diags (t.Offset, "cannot inherit from '" + b + "': it is not a class")
                        | None -> ())
                   | TCon (b, _) when
@@ -9033,7 +9050,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                 not (List.isEmpty ms)
                                 && ms |> List.forall (fun m ->
                                        tokensOf m |> List.exists (fun tk -> tk.Kind = Keyword && tk.Text = "abstract"))) ->
-                      (match Green.tokens (GNode tn) |> List.tryHead with
+                      (match Green.firstTokenWhere (fun _ -> true) (GNode tn) with
                        | Some t -> vecAdd diags (t.Offset, "'" + b + "' is an interface — implement it with `interface " + b + " with`, not `inherit`")
                        | None -> ())
                   | _ -> dictSet bases name (ownParams, baseTy)
@@ -9083,7 +9100,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  | _ -> ())
             (match nodesOf n |> List.tryFind (fun m -> m.NodeKind = InheritDecl) with
              | Some ih ->
-                 (match Green.tokens (GNode ih) |> List.tryHead with
+                 (match Green.firstTokenWhere (fun _ -> true) (GNode ih) with
                   | Some t -> vecAdd diags (t.Offset, "a struct cannot inherit: a value embeds no base object")
                   | None -> ())
              | None -> ())
@@ -9094,7 +9111,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 // type does not run — that F# forbids and this dropped
                 if m.NodeKind = LetDecl
                    && not (tokensOf m |> List.exists (fun t -> t.Kind = Keyword && t.Text = "static")) then
-                    match Green.tokens (GNode m) |> List.tryHead with
+                    match Green.firstTokenWhere (fun _ -> true) (GNode m) with
                     | Some lt -> vecAdd diags (lt.Offset, "a struct cannot contain an instance `let` binding")
                     | None -> ()
             // a struct field OF THE STRUCT'S OWN TYPE has no finite layout —
@@ -9197,7 +9214,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                 if m.NodeKind = LetDecl then
                     // the binder is inside an IdentPat NODE, so direct tokens
                     // hold only the `let` keyword — blame that
-                    match Green.tokens (GNode m) |> List.tryHead with
+                    match Green.firstTokenWhere (fun _ -> true) (GNode m) with
                     | Some lt -> vecAdd diags (lt.Offset, "a `let` binding is not allowed in a type extension")
                     | None -> ()
                 elif m.NodeKind = MemberDecl
@@ -9540,7 +9557,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                    && not (List.isEmpty (paramVarList ())) then
                     (match nodesOf m
                            |> List.tryFind (fun c2 -> c2.NodeKind = IdentPat)
-                           |> Option.bind (fun ip -> Green.tokens (GNode ip) |> List.tryFind (fun t -> t.Kind = Ident)) with
+                           |> Option.bind (fun ip -> Green.firstTokenWhere (fun t -> t.Kind = Ident) (GNode ip)) with
                      | Some bt ->
                          (match dictTryFind defSchemes bt.Offset with
                           | Some sch ->
@@ -9604,7 +9621,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  | Some (b, bt) ->
                      (match prune bt, prune selfTy with
                       | TCon (bn, bargs), TCon (sn, sargs) when bn = sn && List.length bargs = List.length sargs ->
-                          (match Green.tokens (GNode b) |> List.tryHead with
+                          (match Green.firstTokenWhere (fun _ -> true) (GNode b) with
                            | Some bt0 -> unifyAt bt0.Offset bt selfTy
                            | None -> ())
                       | _ -> ())
@@ -9689,7 +9706,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         let n = nodesOf ty |> List.tail |> List.filter (fun x -> isTypeKind x.NodeKind) |> List.length
                         ifaceOf hd |> Option.map (fun nm -> arityName nm n)
                     | _ ->
-                        Green.tokens (GNode ty) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
+                        Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode ty)
                         |> Option.map (fun t -> t.Text)
                 let ifaceName =
                     nodesOf m |> List.tryFind (fun x -> isTypeKind x.NodeKind) |> Option.bind ifaceOf
@@ -10866,7 +10883,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                             let n = nodesOf ty |> List.tail |> List.filter (fun x -> isTypeKind x.NodeKind) |> List.length
                             ifaceOf hd |> Option.map (fun nm -> arityName nm n)
                         | _ ->
-                            Green.tokens (GNode ty) |> List.filter (fun t -> t.Kind = Ident) |> List.tryLast
+                            Green.lastTokenWhere (fun t -> t.Kind = Ident) (GNode ty)
                             |> Option.map (fun t -> t.Text)
                     let names =
                         nodesOf n
@@ -11420,13 +11437,13 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         match prune ty with
         | TCon (n, _) ->
             if (dictTryFind structTypes n) = Some true
-            then vecAdd memberSitesRaw (offset, "$struct:" + n)
-            else vecAdd memberSitesRaw (offset, n)
+            then addMemberSite (offset, "$struct:" + n)
+            else addMemberSite (offset, n)
         // still a variable: `defaultof<'Value>` inside a generic body. The
         // zero depends on what the STAMP substitutes — record the symbolic
         // name so lowering can defer the choice instead of writing a null
         // into a slot the instantiation unboxes as int.
-        | TVar v -> vecAdd memberSitesRaw (offset, "#" + string v.Id)
+        | TVar v -> addMemberSite (offset, "#" + string v.Id)
         | _ -> ()
 
     // Anything still parked has an indeterminate receiver. We do NOT guess a

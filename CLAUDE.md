@@ -236,6 +236,23 @@ filter over its bucket, so results are unchanged, and buckets keep
 insertion order since some callers take the first or last match. A cold
 fpp.base check: 7.1-7.4 s -> 5.0-5.2 s, A/B alternated twice.
 
+Two more of the same kind, found by measuring rather than by the profile's
+percentages (which kept naming code whose removal moved nothing):
+
+* the member-site OWNER lookup: a call head with no local signature found
+  its owner by `vecToList memberSitesRaw |> List.tryPick` — a list copy of
+  every member site of the file so far, per such call. Indexed by offset
+  now (`memberSitesAt`, kept by `addMemberSite`). 5.1-5.3 s -> 4.7-4.8 s.
+* `Green.tokens` to read ONE token: every typed node recorded its span by
+  listing its whole subtree's tokens, and ~90 sites took `|> List.tryHead`
+  or the first/last identifier of a full list. `Green.firstTokenWhere` /
+  `lastTokenWhere` stop at the first match. ~2-3% each, 4.33-4.38 s total.
+
+What did NOT pay, all measured on cold fpp.base checks: GC configuration
+(gen0 size, server GC, concurrent off — all within noise), skipping the
+re-pin of still-blocked wanteds (62k fewer type keys, no wall-clock change),
+and a merged-list memo in `Classes.bucketed` (~1-2%, inside the noise).
+
 MEASURED AND REVERTED: a per-class validity check plus a merged-candidate
 cache for `Classes.bucketed` (the profile showed its re-sort at ~7% of
 self time). Cold checks did not move (5.0 vs 4.9-5.1 s); do not re-add it
