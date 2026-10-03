@@ -1,0 +1,12 @@
+{
+  "module": { "prefix": "module", "body": ["module ${1:Name}", "", "$0"], "description": "module header" },
+  "let function": { "prefix": "letf", "body": ["let ${1:name} (${2:x} : ${3:int}) : ${4:int} =", "    $0"], "description": "a function" },
+  "record": { "prefix": "record", "body": ["type ${1:Name} =", "    { ${2:Field} : ${3:int} }", "$0"], "description": "a record type" },
+  "union": { "prefix": "union", "body": ["type ${1:Name} =", "    | ${2:Case} of ${3:int}", "    | ${4:Other}", "$0"], "description": "a union type" },
+  "class": { "prefix": "class", "body": ["type ${1:Name}(${2:x} : ${3:int}) =", "    member this.${4:Value} = ${2:x}", "$0"], "description": "a class" },
+  "interface": { "prefix": "interface", "body": ["type ${1:IName} =", "    abstract ${2:Member} : ${3:unit} -> ${4:int}", "$0"], "description": "an interface" },
+  "match": { "prefix": "match", "body": ["match ${1:x} with", "| ${2:pattern} -> ${3:result}", "| _ -> ${0:other}"], "description": "a match expression" },
+  "type class": { "prefix": "classdecl", "body": ["class ${1:Name}<'a>", "    member ${2:op} : 'a -> 'a", "", "instance ${1:Name}<int>", "    member ${2:op} x = $0"], "description": "a type class and an instance" },
+  "for loop": { "prefix": "for", "body": ["for ${1:x} in ${2:xs} do", "    $0"], "description": "a for loop" },
+  "printfn": { "prefix": "pr", "body": ["printfn \"${1:%A}\" ${2:value}"], "description": "printfn" }
+}

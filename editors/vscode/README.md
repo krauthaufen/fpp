@@ -1,44 +1,47 @@
 # F++ for VS Code
 
-Diagnostics, hover types (with class constraints), go-to-definition across
-files, and document symbols — all from the F++ language server.
+Everything for F++ in one install: the language server, the compiler and
+the wasm toolchain are bundled in the platform package, so nothing else
+needs to be installed.
 
-Open a folder containing a `*.fppproj` manifest. The extension activates,
-the server finds the manifest by walking up from whichever file you open,
-and every file is then checked in the project's declared compile order.
+* diagnostics as you type, hover types (with class constraints),
+  completion, go-to-definition, find references, rename, quick fixes
+  (`open M` / qualify for an unbound name), semantic highlighting,
+  document symbols;
+* **F++: New Project** — a console program or a browser page;
+* **F++: Build Project** and **F++: Run** (the ▷ in the editor title):
+  build, then run the module with the bundled wasmtime; errors land in the
+  Problems panel;
+* tasks `fpp: build` / `fpp: run` for keybindings and `tasks.json`;
+* **F++: Clear Caches** when the editor's view looks stale.
 
-See `editors/README.md` in the repository for the manifest format and for
-the Rider and Visual Studio paths.
+Open a folder containing a `*.fppproj` manifest (or create one with
+F++: New Project). The server finds the manifest by walking up from
+whichever file you open, and every file is checked in the project's
+declared compile order. See `editors/README.md` in the repository for the
+manifest format and for the Rider and Visual Studio paths.
 
-## Installing on a machine without a checkout
-
-COPYING the extension folder into `~/.vscode/extensions/` does not install
-it. VS Code's index is `~/.vscode/extensions/extensions.json`, and an
-extension missing from it is invisible — no language server AND no syntax
-highlighting, because the grammar is registered from the `package.json` of
-a REGISTERED extension. A copied folder looks perfectly correct on disk and
-does nothing at all.
-
-Install it the way VS Code expects, with a `.vsix`:
+## Installing
 
 ```
-code --install-extension fpp-0.2.0.vsix --force
+code --install-extension fpp-<platform>-0.3.0.vsix --force
 ```
 
-`code` is not on `PATH` from a stock macOS install; the CLI lives at
-`/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code`.
-This works while the editor is running — reload the window afterwards.
+(`code` is not on PATH in a stock macOS install; it lives at
+`/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code`.)
+COPYING the extension folder into `~/.vscode/extensions/` does NOT install
+it — VS Code's index is `extensions.json`, and an unregistered folder gets
+neither the server nor highlighting.
 
-A `.vsix` is a zip of `[Content_Types].xml`, `extension.vsixmanifest` and
-an `extension/` directory, so one can be built from an installed copy
-without `vsce` if npm is not available.
+## Settings
 
-Two things to set on a machine with no repository:
+All optional — each overrides the bundled tool:
 
-* `"fpp.server.path"` in user settings, pointing at a wrapper that execs
-  the published `Fpp.Lsp`. Without it the extension falls back to
-  `dotnet run --project src/Fpp.Lsp/Fpp.Lsp.fsproj`, which needs both a
-  checkout and the .NET SDK.
-* the extension activates on `workspaceContains:**/*.fppproj`, so open the
-  FOLDER, not a lone `.fpp` file, or the server never starts. Highlighting
-  works either way once the extension is registered.
+* `fpp.server.path` — a language server binary;
+* `fpp.cli.path` — the `fpp` CLI;
+* `fpp.wasmtime.path` — the wasmtime that runs programs;
+* `fpp.trace.server` — log the LSP traffic.
+
+Without a bundled server (the platform-neutral package, or a compiler
+checkout open as the workspace), the extension runs the server with
+`dotnet run --project src/Fpp.Lsp/Fpp.Lsp.fsproj`, which needs the .NET SDK.

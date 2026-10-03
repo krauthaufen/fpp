@@ -1,8 +1,8 @@
 {
   "name": "fpp",
   "displayName": "F++",
-  "description": "F++ language support: diagnostics, hover types with class constraints, completion, go to definition, outline.",
-  "version": "0.2.0",
+  "description": "F++ language support: diagnostics, hover, completion, go to definition, find references, rename, semantic highlighting, quick fixes, build and run. Bundles the compiler and language server.",
+  "version": "0.3.0",
   "publisher": "fpp",
   "license": "MIT",
   "engines": {
@@ -12,7 +12,9 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "workspaceContains:**/*.fppproj"
+    "onLanguage:fpp",
+    "workspaceContains:**/*.fppproj",
+    "onCommand:fpp.newProject"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -57,7 +59,7 @@
         "fpp.server.path": {
           "type": "string",
           "default": "",
-          "description": "Path to the fpp-lsp executable. Empty means 'dotnet run' against fpp.serverProject."
+          "description": "Path to the F++ language server. Empty means the bundled one, or `dotnet run` against fpp.server.project in a compiler checkout."
         },
         "fpp.server.project": {
           "type": "string",
@@ -73,6 +75,16 @@
           ],
           "default": "off",
           "description": "Trace the language server protocol traffic."
+        },
+        "fpp.cli.path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the fpp compiler. Empty means the bundled one (or `dotnet run` in a compiler checkout, else `fpp` on PATH)."
+        },
+        "fpp.wasmtime.path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to wasmtime, used by F++: Run. Empty means ~/.wasmtime/bin or PATH."
         }
       }
     },
@@ -84,6 +96,86 @@
       {
         "command": "fpp.build",
         "title": "F++: Build Project"
+      },
+      {
+        "command": "fpp.run",
+        "title": "F++: Run Project",
+        "icon": "$(play)"
+      },
+      {
+        "command": "fpp.newProject",
+        "title": "F++: New Project"
+      },
+      {
+        "command": "fpp.clearCaches",
+        "title": "F++: Clear Caches"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "fpp.run",
+          "when": "resourceLangId == fpp",
+          "group": "navigation"
+        }
+      ]
+    },
+    "problemMatchers": [
+      {
+        "name": "fpp",
+        "owner": "fpp",
+        "fileLocation": [
+          "autoDetect",
+          "${workspaceFolder}"
+        ],
+        "pattern": {
+          "regexp": "^(\\S.*?):(\\d+):(\\d+): (error|warning): (.*)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "severity": 4,
+          "message": 5
+        }
+      },
+      {
+        "name": "fpp-build",
+        "owner": "fpp",
+        "fileLocation": [
+          "autoDetect",
+          "${workspaceFolder}"
+        ],
+        "pattern": {
+          "regexp": "^(error|warning): (\\S.*?):(\\d+):(\\d+): (.*)$",
+          "severity": 1,
+          "file": 2,
+          "line": 3,
+          "column": 4,
+          "message": 5
+        }
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "fpp",
+        "required": [
+          "task"
+        ],
+        "properties": {
+          "task": {
+            "type": "string",
+            "enum": [
+              "build",
+              "run"
+            ],
+            "description": "build or run the project that owns the active file"
+          }
+        }
+      }
+    ],
+    "snippets": [
+      {
+        "language": "fpp",
+        "path": "./snippets/fpp.json"
       }
     ]
   },

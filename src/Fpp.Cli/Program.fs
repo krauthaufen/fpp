@@ -221,8 +221,20 @@ let private mergeGcModule (moduleBytes : byte[]) (out : string) : int =
         match candidates |> List.tryFind (fun c -> not (isNull c) && c <> "" && System.IO.File.Exists c) with
         | Some r -> r
         | None -> home + "/projects/fpp-lowir/tests/tooling/gc/fpprt_reactor_mmc.wasm"
-    let wasmMerge = envOr "FPP_WASM_MERGE" (home + "/emsdk/upstream/bin/wasm-merge")
-    let wasmTools = envOr "FPP_WASM_TOOLS" "wasm-tools"
+    // the two wasm tools: env override, then the copies SHIPPED in `tools/`
+    // beside the fpp binary (the editor extension bundles them), then the
+    // dev locations, then PATH
+    let exeName (n : string) = if System.OperatingSystem.IsWindows () then n + ".exe" else n
+    let tool (envName : string) (name : string) (devPath : string) =
+        match System.Environment.GetEnvironmentVariable envName with
+        | null | "" ->
+            let shipped = System.IO.Path.Combine (System.AppContext.BaseDirectory, "tools", exeName name)
+            if System.IO.File.Exists shipped then shipped
+            elif devPath <> "" && System.IO.File.Exists devPath then devPath
+            else exeName name
+        | p -> p
+    let wasmMerge = tool "FPP_WASM_MERGE" "wasm-merge" (home + "/emsdk/upstream/bin/wasm-merge")
+    let wasmTools = tool "FPP_WASM_TOOLS" "wasm-tools" ""
     let tmp = System.IO.Path.GetTempPath() + System.IO.Path.GetRandomFileName()
     let modWasm = tmp + ".mod.wasm"
     let wat = tmp + ".merged.wat"
@@ -231,9 +243,14 @@ let private mergeGcModule (moduleBytes : byte[]) (out : string) : int =
         let psi = System.Diagnostics.ProcessStartInfo(exe)
         for a in args do psi.ArgumentList.Add a
         psi.UseShellExecute <- false
-        use p = System.Diagnostics.Process.Start psi
-        p.WaitForExit()
-        p.ExitCode
+        // a missing tool is a message, not a .NET stack trace
+        try
+            use p = System.Diagnostics.Process.Start psi
+            p.WaitForExit()
+            p.ExitCode
+        with :? System.ComponentModel.Win32Exception ->
+            eprintfn "error: could not start '%s' — it is part of the build (bundled with the editor extension; or install it and put it on PATH)" exe
+            127
     let timing = System.Environment.GetEnvironmentVariable "FPP_TIME" = "1"
     let clk = System.Diagnostics.Stopwatch.StartNew ()
     let r1 = run wasmMerge [ "-all"; reactor; "fpprt"; modWasm; "mutator"; "-S"; "-o"; wat ]

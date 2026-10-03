@@ -1,0 +1,10 @@
+src/**
+tsconfig.json
+**/*.map
+package.sh
+*.vsix
+node_modules/@types/**
+node_modules/typescript/**
+bin/**/*.pdb
+bin/**/*.xml
+.tools-cache/**

@@ -33,23 +33,38 @@ never disagree about the file set.
 
 ## VS Code
 
-The extension lives in `editors/vscode`.
+The extension lives in `editors/vscode`, and a PLATFORM package of it sets
+up everything — no .NET, no toolchain, nothing on PATH:
 
 ```bash
 cd editors/vscode
-npm install
-npx tsc -p ./                       # or: npm run compile
-npx @vscode/vsce package --allow-missing-repository
-code --install-extension fpp-0.2.0.vsix
+./package.sh                         # all of linux-x64 darwin-arm64 darwin-x64 win32-x64
+./package.sh linux-x64               # or just one
+code --install-extension fpp-linux-x64-0.3.0.vsix
 ```
 
-By default it launches the server with `dotnet run --project
-src/Fpp.Lsp/Fpp.Lsp.fsproj -c Release`, resolved against the workspace root
-— so working on the compiler and using it in the editor are the same
-checkout. Point `fpp.server.path` at a published binary to skip the build.
+Each `fpp-<platform>-<version>.vsix` (60-70 MB) carries, under
+`bin/<platform>/`: the language server and the `fpp` CLI published
+self-contained, plus the three wasm tools a build and a run need —
+`wasm-merge` (binaryen), `wasm-tools` and `wasmtime` — downloaded from their
+releases by `package.sh` (cached in `.tools-cache/`; versions at its top).
+The CLI looks for them in `tools/` beside itself first, so a build from the
+bundled CLI uses the bundled tools whatever the PATH says. On first use the
+extension restores the executable bits and, on macOS, ad-hoc signs the
+binaries (arm64 macOS refuses to run unsigned code).
 
-Settings: `fpp.server.path`, `fpp.server.project`, `fpp.trace.server`.
-Commands: **F++: Restart Language Server**, **F++: Build Project**.
+What it offers: diagnostics, hover, completion, go-to-definition,
+references, rename, quick fixes, semantic highlighting, document symbols;
+**F++: New Project** (console or browser), **F++: Build Project**, **F++:
+Run** (build + wasmtime, also the ▷ in the editor title), **F++: Clear
+Caches**, **F++: Restart Language Server**; `fpp: build` / `fpp: run` tasks
+with problem matchers, and snippets.
+
+Tool resolution, in order: the settings (`fpp.server.path`, `fpp.cli.path`,
+`fpp.wasmtime.path`); the bundled binaries; a compiler CHECKOUT open as the
+workspace (`dotnet run` against `src/Fpp.Lsp` / `src/Fpp.Cli`, so an edit to
+the compiler is one rebuild from being live); finally `fpp` / `wasmtime` on
+PATH. The CLI itself honours `FPP_WASM_MERGE` / `FPP_WASM_TOOLS`.
 
 Syntax highlighting is a TextMate grammar (`syntaxes/fpp.tmLanguage.json`),
 which covers `class` / `instance` declarations, operator member names like
@@ -93,4 +108,6 @@ framing.
 
 Not tested automatically: the editors themselves. The VS Code extension
 compiles and packages, and the server it launches is exercised directly over
-stdio, but no test drives VS Code's UI.
+stdio, but no test drives VS Code's UI. The platform packages were checked
+by hand: unpacked, `fpp build` + the bundled `wasmtime` run a console
+project under `env -i PATH=/usr/bin:/bin` on linux-x64 and darwin-x64.
