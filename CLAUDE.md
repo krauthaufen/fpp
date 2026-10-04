@@ -651,6 +651,44 @@ trapped `tuples`/`equality`/`comparison` with "undefined element" at module
 init — and a dispatch naming a pair with no slot is now a LOUD stub, because
 the miss used to answer slot 0, which is `Equals`.
 
+## An array behind a SEQ hands out its elements through ONE helper
+
+`for x in (arr : seq<_>)`, every `Seq.*` function and any `seq<'a>` parameter
+reach an array through the built-in array iterator, and its `Current`
+(`$literCur`) read one uniform word at `4 * index`. That is an array of
+REFERENCES and nothing else. Every PACKED array went wrong the moment it was
+seen as a seq: a float or float32 array trapped (1.0f's bits read as a pointer,
+`0x3f800004`), an int64 array answered 0, a byte array four neighbours glued
+together, a `[<Struct>]` record array its first field as an object — or zeros,
+in fpp.dom's renderer, with nothing reported. A direct `for x in arr` was
+always right, which is what hid it: it is compiled knowing the element type.
+
+The array is the only thing that knows its layout — the iterator is reached
+from UNSPECIALIZED code too (`List.ofSeq` of a byte array: byte never stamps),
+where the call names a type variable, so fixing the call site fixed half.
+`$literPacked` has one arm per packed array type id (`packedIterArms`): a
+64-bit scalar gets `lowBox64`'s box, a narrow int its extension, a struct a
+fresh object of its type with the element's bytes copied in, the iterator
+rooted across the allocation. It is declared and emitted AFTER every body,
+because body lowering keeps discovering array types (a helper emitted with the
+other runtime bodies saw 161 of 221 tids and none of the packed ones), and
+BEFORE `$fpreg_all`, which must register the box and object tids it adds.
+`suites/seqpackedarrays.fpp` pins every kind against fsi.
+
+The NATIVE twin (`fpp_wliter_cur`, CLow) read packed scalars at their real
+width but returned a float's or int64's raw BITS where the caller expects a
+box, and had no struct case at all — `for x in (a : seq<float>)` segfaulted.
+Nothing covered it until the suite above reached `native-sweep`. Both backends
+now read ONE table (`packedIterTable`, carried to C as `MPackedArrs`): the wasm
+arms are generated from it, and `fpp_wliter_packed_` switches on the same rows.
+
+The OTHER bug from the same report: a class implementing IEnumerable<int>
+passed to an overloaded CONSTRUCTOR taking `seq<int>` — "no constructor
+accepts these arguments", while the same overloads as a static method chose
+right. The constructor fit test widened a class to a base only when both had
+the same number of type arguments; it asks `declaredAncestor` first now, as
+member selection does (`suites/ctorseqwiden.fpp`).
+
 ## A shape whose SIZE is per-object cannot ride a fixed-word descriptor
 
 `$eqv`/`$cmpv`/`$hashv` walk a value by a descriptor word: low 10 bits the

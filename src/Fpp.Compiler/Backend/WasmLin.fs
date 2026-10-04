@@ -2899,11 +2899,14 @@ let private emitListIter (m : Mod) : unit =
     ins f "unreachable"
     endFn f
     // $literCur(it) -> the current element. Array: arr[idx]. List: stored current.
+    // Under GC an array's element is read by `$literPacked`, which knows the
+    // PACKED array types (see `packedIterArms`) and is emitted after every body.
     let f = beginFn m [ "$it" ]
     local f "$idx" "i32"
     localsDone f
     isArrIter f
     ifE f
+    (if gc then (lg f "$it"; callf f "$literPacked"; ins f "return"))
     lg f "$it"; ic f (HDR + 4); ins f "i32.add"; mem f "i32.load"; ls f "$idx"
     lg f "$it"; ic f HDR; ins f "i32.add"; mem f "i32.load"; ic f (HDR + 4); ins f "i32.add"; lg f "$idx"; ic f 4; ins f "i32.mul"; ins f "i32.add"; mem f "i32.load"; ins f "return"
     elseB f
@@ -6251,6 +6254,111 @@ let private regNm (r : LReg) : string = "$r" + string r.Id
 // the class-id descriptor for a record type / a union case's union; -1 for an
 // undeclared name (a value no type test looks for)
 let private cidRec (st : St) (name : string) : int = match dictTryFind st.ClassId name with Some c -> c | None -> 0 - 1
+
+// how a packed array's element becomes a uniform word (`MPackedArrs` carries
+// these codes to the C emitter, which must read them identically)
+let private PK_F64 = 1
+let private PK_F32 = 2
+let private PK_I64 = 3
+let private PK_U8 = 4
+let private PK_S8 = 5
+let private PK_U16 = 6
+let private PK_S16 = 7
+let private PK_STRUCT = 8
+
+/// The PACKED arrays of this program, one row per array type id: (tid, kind
+/// code, element stride, box or object tid, bytes to copy for a struct).
+///
+/// The built-in array iterator read every element as one word at `4 * idx`,
+/// right for a ref array and nothing else. Behind a seq a float array handed
+/// out its bits as a pointer (1.0f faulted at 0x3f800004), an int64 array 0,
+/// a byte array four neighbours at once, a `[<Struct>]` array its first field
+/// as an object — while a direct `for x in arr` was right, knowing the type.
+/// The answer has to come from the ARRAY: the iterator is reached from
+/// unspecialized code too (`List.ofSeq` of a byte array; byte never stamps),
+/// where the call site names only a type variable.
+///
+/// The conversions are `storBox`'s and `lowPodBuild`'s, spelled in the
+/// helper's instructions: a 64-bit scalar (float32 widened) gets the same box
+/// `lowBox64` builds, a narrow int its extension, a struct a fresh object of
+/// its type with the element's bytes copied in (an element's leaf at `off -
+/// HDR` is the object's at `off`). The iterator is rooted across that
+/// allocation and the array re-read after it, since the collector moves both.
+/// Called at emission time, after every function is lowered, so every packed
+/// array a program builds already has its type id.
+let private packedIterTable (st : St) : (int * int * int * int * int) list =
+    dictPairs st.Tids
+    |> List.sortWith (fun (_, a) (_, b) -> compare a b)
+    |> List.choose (fun (shapeKey, tid) ->
+        if shapeKey.StartsWith "sa:" then
+            let k = shapeKey.Substring 3
+            match storLTy k with
+            | Some (F64, w) -> Some (tid, PK_F64, w, gcTid st "f64" (HDR + wordBytes + wordBytes) FK_STRUCT 0, 0)
+            | Some (F32, w) -> Some (tid, PK_F32, w, gcTid st "f64" (HDR + wordBytes + wordBytes) FK_STRUCT 0, 0)
+            | Some (I64, w) -> Some (tid, PK_I64, w, gcTid st "i64" (HDR + wordBytes + wordBytes) FK_STRUCT 0, 0)
+            | Some (I8, w) -> Some (tid, (if k = "sbyte" then PK_S8 else PK_U8), w, 0, 0)
+            | Some (I16, w) -> Some (tid, (if k = "int16" then PK_S16 else PK_U16), w, 0, 0)
+            | _ -> None   // a word-wide element: the plain read is right
+        elif shapeKey.StartsWith "pa:" then
+            let ek = shapeKey.Substring 3
+            match podArrOf st ek, podOf st ek with
+            | Some (_, stride), Some (podLayout, size, firstRefWord) ->
+                let cid = cidRec st ek
+                let tidKey = if cid >= 0 then "inl:" + string cid else "inl@" + ek
+                let objTid = podTid st tidKey podLayout size firstRefWord
+                Some (tid, PK_STRUCT, stride, objTid, (if size - HDR < stride then size - HDR else stride))
+            | _ -> None
+        else None)
+
+/// the wasm arms of `$literPacked`, generated from the table
+let private packedIterArms (st : St) : (int * (Fn -> unit)) list =
+    let elemAddr (f : Fn) (stride : int) =
+        lg f "$arr"; ic f ARRHDR; ins f "i32.add"; lg f "$idx"; ic f stride; ins f "i32.mul"; ins f "i32.add"
+    let boxed (f : Fn) (boxTid : int) (store : string) (value : string) =
+        // the payload is already in a scalar local: the collector cannot move it
+        ic f boxTid; callf f "$fpalloc"; ls f "$b"
+        lg f "$b"; ic f HDR; ins f "i32.add"; lg f value; mem f store
+        lg f "$b"
+    packedIterTable st
+    |> List.map (fun (tid, code, stride, a, n) ->
+        let hdrW = (tid <<< 1) ||| 1
+        hdrW,
+        (fun (f : Fn) ->
+            if code = PK_F64 then (elemAddr f stride; mem f "f64.load"; ls f "$fv"; boxed f a "f64.store" "$fv")
+            elif code = PK_F32 then (elemAddr f stride; mem f "f32.load"; ins f "f64.promote_f32"; ls f "$fv"; boxed f a "f64.store" "$fv")
+            elif code = PK_I64 then (elemAddr f stride; mem f "i64.load"; ls f "$lv"; boxed f a "i64.store" "$lv")
+            elif code = PK_U8 then (elemAddr f stride; mem f "i32.load8_u")
+            elif code = PK_S8 then (elemAddr f stride; mem f "i32.load8_s")
+            elif code = PK_U16 then (elemAddr f stride; mem f "i32.load16_u")
+            elif code = PK_S16 then (elemAddr f stride; mem f "i32.load16_s")
+            else
+                lg f "$it"; callf f "$spush"
+                ic f a; callf f "$fpalloc"; ls f "$b"
+                callf f "$spop"; ls f "$it"
+                lg f "$it"; ic f HDR; ins f "i32.add"; mem f "i32.load"; ls f "$arr"
+                lg f "$b"; ic f HDR; ins f "i32.add"
+                elemAddr f stride
+                ic f n
+                callf f "$memcopy"
+                lg f "$b"))
+
+/// $literPacked(it) -> the array iterator's current element as a uniform word:
+/// a packed array type's own arm, else the plain word read (a ref array).
+let private emitLiterPacked (st : St) (m : Mod) : unit =
+    let packed = packedIterArms st
+    let f = beginFn m [ "$it" ]
+    local f "$idx" "i32"; local f "$arr" "i32"; local f "$b" "i32"; local f "$fv" "f64"; local f "$lv" "i64"
+    localsDone f
+    lg f "$it"; ic f (HDR + 4); ins f "i32.add"; mem f "i32.load"; ls f "$idx"
+    lg f "$it"; ic f HDR; ins f "i32.add"; mem f "i32.load"; ls f "$arr"
+    for hdrW, body in packed do
+        lg f "$arr"; mem f "i32.load"; ic f hdrW; ins f "i32.eq"
+        ifE f
+        body f
+        ins f "return"
+        endB f
+    lg f "$arr"; ic f (HDR + 4); ins f "i32.add"; lg f "$idx"; ic f 4; ins f "i32.mul"; ins f "i32.add"; mem f "i32.load"
+    endFn f
 
 // a field's slot index in its owner's layout, resolving a stamped subclass
 // (which owns no field names) through the base it was stamped from.
@@ -18634,6 +18742,10 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
     // shapes need. Declared AFTER the lambdas so its body — emitted last, once
     // lazy tid discovery during body lowering is complete — reads a full
     // TidRegs. _start calls it before any allocation.
+    // `$literPacked` reads the packed array types, which body lowering keeps
+    // discovering — declared (and emitted) after every body, before the
+    // registration routine that must see the tids it adds
+    if gc then declFn m "$literPacked" "$lt_i2i"
     if gc then declFn m "$fpreg_all" "$lt_v2v"
     // the vtable: a flat [class-id][slot] array of function TABLE indices, so
     // dispatch is `table[cid*NSlots + slot]`. Fill each class' row from
@@ -19375,6 +19487,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
               dictSet st.CaptureTys (p + ":" + string o) ty)
         st.BinderTys <- (match dictTryFind st.LamCapTys name with Some d -> d | None -> dictNew ())
         emitLambdaLow st m name pv psch body
+    if gc then emitLiterPacked st m
     // GC: emit $fpreg_all LAST — every shape's tid is known now. Each shape is
     // registered as (tid, size, kind, start, refoffs=0, name=0); `start` is the
     // TAGGED tracer's first-payload word (0 for a no-ref STRUCT box).
@@ -19839,6 +19952,7 @@ let private emitLinearImpl (decls1 : Decl list) : byte[] * string list =
                    MArrTid = gcArrTid
                    MCharArrTid = gcCharArrTid
                    MArrIterTid = gcArrIterTid
+                   MPackedArrs = packedIterTable st
                    MIterTid = gcIterTid
                    MListTids = [ gcConsRawTid; gcConsRefTid; gcListTid ]
                    MBoxwTids = [ for k in 0 .. 9 do if gcBoxwTids.[k] <> 0 then yield (k, gcBoxwTids.[k]) ]
@@ -19912,7 +20026,7 @@ let captureProgramLowIR (emit : unit -> byte[] * string list) : LModule * string
                   MStrTid = 0; MByteTid = 0; MScratchBytes = 0
                   MTiData = []; MTiIdx = []; MWord = wordBytes; MInitStore = []; MGlobalSlots = []
                   MCloData = []; MIntArrays = []; MIntTid = 0; MFloatTid = 0
-                  MInt64Tid = 0; MArrTid = 0; MCharArrTid = 0; MArrIterTid = 0
+                  MInt64Tid = 0; MArrTid = 0; MCharArrTid = 0; MArrIterTid = 0; MPackedArrs = []
                   MIterTid = 0; MListTids = []; MBoxwTids = []
                   MCmpTblSlot = 0; MCidEqSlot = 0
                   MFirstUserCid = 0; MVtSlots = 0; MTiCid = 0; MTiVtable = 0

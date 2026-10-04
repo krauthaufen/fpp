@@ -5232,9 +5232,19 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          // other, so a parameter declaring a BASE gets a
                          // second chance against the argument's own type
                          // arguments under that base's name.
+                         //
+                         // The DECLARED instantiation comes first, as in member
+                         // selection: `Source` implementing IEnumerable<int>
+                         // has no type arguments to pair with seq<int>'s, so
+                         // the name-and-arity rule below never fitted it.
                          let rec couldAccept (dom : Type) (arg : Type) : bool =
                              (Types.unifyTrial true dom arg).IsNone
                              || (match prune dom, prune arg with
+                                 | TCon (d, _), TCon (a, _) when
+                                        d <> a && d <> "obj" && isSupertypeOf d a
+                                        && (match declaredAncestor d (prune arg) with
+                                            | Some declared -> (Types.unifyTrial true dom declared).IsNone
+                                            | None -> false) -> true
                                  | TCon (d, da), TCon (a, aa) when
                                         d <> a && isSupertypeOf d a && List.length da = List.length aa ->
                                      (Types.unifyTrial true (TCon (d, da)) (TCon (d, aa))).IsNone

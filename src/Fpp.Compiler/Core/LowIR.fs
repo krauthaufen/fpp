@@ -288,6 +288,11 @@ type LModule =
       /// `[remaining][current]`. A list has no IEnumerable vtable row, so the
       /// enumerator protocol over one lands on these.
       MArrIterTid : int
+      /// the PACKED array types, as (array tid, kind, element stride, box or
+      /// object tid, struct bytes): how the array iterator turns an element
+      /// into a uniform word. Kinds: 1 float, 2 float32, 3 int64 (each boxed),
+      /// 4/5 byte/sbyte, 6/7 uint16/int16, 8 a struct copied into an object.
+      MPackedArrs : (int * int * int * int * int) list
       MIterTid : int
       /// every tid a CONS CELL can carry — the raw-headed one, the
       /// ref-headed one and the uniform tagged fallback. A list is not one

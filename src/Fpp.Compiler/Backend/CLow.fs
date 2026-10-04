@@ -1164,8 +1164,31 @@ let private emitTrio (b : CBuf) (md : LModule) : unit =
     // where the element IS the word and there is no extension to choose. The
     // scalar CODE the info word already carries is exactly the element kind
     // (4 = int, 5 = uint32, 6/7 = int16/uint16, 8/9 = byte/sbyte).
+    // the PACKED array types the wasm backend registered (`MPackedArrs`, its
+    // `packedIterTable`): a float/float32/int64 element is BOXED in the uniform
+    // word, as the wasm side's `$literPacked` does, and a `[<Struct>]` element
+    // is copied into an object of its type. Returning the raw bits handed a
+    // caller expecting a box a double's bits as a pointer (`for x in (a : seq<float>)`
+    // segfaulted). The narrow ints are left to the width logic below.
+    L "static uintptr_t fpp_wliter_packed_(uintptr_t it, int *hit){"
+    L "    uintptr_t arr = fpp_ld_(it, FPPW), idx = fpp_ld_(it, 2*FPPW), b;"
+    L "    *hit = 1;"
+    L "    switch ((uint32_t)(fpp_ld_(arr, 0) >> 1)) {"
+    for tid, code, stride, a, n in md.MPackedArrs do
+        let at = "(void *)(arr + 2*FPPW + " + string stride + "*idx)"
+        if code = 1 then
+            L ("    case " + string tid + ": { double d; memcpy(&d, " + at + ", 8); b = (uintptr_t)fpprt_alloc(" + string a + "); memcpy((void *)(b + FPPW), &d, 8); return b; }")
+        elif code = 2 then
+            L ("    case " + string tid + ": { float x; double d; memcpy(&x, " + at + ", 4); d = x; b = (uintptr_t)fpprt_alloc(" + string a + "); memcpy((void *)(b + FPPW), &d, 8); return b; }")
+        elif code = 3 then
+            L ("    case " + string tid + ": { int64_t v; memcpy(&v, " + at + ", 8); b = (uintptr_t)fpprt_alloc(" + string a + "); memcpy((void *)(b + FPPW), &v, 8); return b; }")
+        elif code = 8 then
+            L ("    case " + string tid + ": fpp_spush(it); b = (uintptr_t)fpprt_alloc(" + string a + "); it = fpp_spop();")
+            L ("        arr = fpp_ld_(it, FPPW); memcpy((void *)(b + FPPW), " + at + ", " + string n + "); return b;")
+    L "    default: *hit = 0; return 0; } }"
     L "static uintptr_t fpp_wliter_cur(uintptr_t it){"
     L "    if (fpp_isarriter_(it)) {"
+    L "        { int hit; uintptr_t r = fpp_wliter_packed_(it, &hit); if (hit) return r; }"
     L "        uintptr_t arr = fpp_ld_(it, FPPW), idx = fpp_ld_(it, 2*FPPW);"
     L "        uintptr_t st = fpp_arrstride_(arr), a = arr + 2*FPPW + st * idx;"
     L "        int code = (int)(fpp_info_((uint32_t)(fpp_ld_(arr, 0) >> 1)) >> 10);"
