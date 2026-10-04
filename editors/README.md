@@ -40,7 +40,7 @@ up everything — no .NET, no toolchain, nothing on PATH:
 cd editors/vscode
 ./package.sh                         # all of linux-x64 darwin-arm64 darwin-x64 win32-x64
 ./package.sh linux-x64               # or just one
-code --install-extension fpp-linux-x64-0.3.0.vsix
+code --install-extension fpp-linux-x64-0.3.1.vsix
 ```
 
 Each `fpp-<platform>-<version>.vsix` (60-70 MB) carries, under
