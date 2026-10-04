@@ -67,6 +67,35 @@ let workspaceTests =
                 Expect.equal l.Name "outer" "top-level let"
             | items -> failtestf "unexpected outline: %A" items
         }
+        test "folding ranges: declarations, bodies, imports, comments" {
+            let ws = Workspace()
+            let src =
+                String.concat "\n"
+                    [ "module M"                                  // 0
+                      "open A"                                    // 1
+                      "open B"                                    // 2
+                      "// one"                                    // 3
+                      "// two"                                    // 4
+                      "type Shape ="                              // 5
+                      "    | Circle of float"                     // 6
+                      "    | Square of float"                     // 7
+                      "let area s ="                              // 8
+                      "    match s with"                          // 9
+                      "    | Circle r ->"                         // 10
+                      "        r * r"                             // 11
+                      "    | Square a -> a * a"                   // 12
+                      "(* a"                                      // 13
+                      "   block *)"                               // 14
+                      "let url = \"http://x\" // not a run"       // 15
+                      "let one = 1"                               // 16
+                      "" ]
+            ws.SetFileText "a.fpp" src
+            let got = ws.FoldingRanges "a.fpp" |> List.map (fun r -> r.FoldStart, r.FoldEnd, r.FoldKind)
+            Expect.equal got
+                [ (1, 2, "imports"); (3, 4, "comment"); (5, 7, ""); (8, 12, "")
+                  (9, 12, ""); (10, 11, ""); (13, 14, "comment") ]
+                "ranges"
+        }
         test "private let is invisible outside its module" {
             let ws = Workspace()
             ws.SetFileText "a.fpp"

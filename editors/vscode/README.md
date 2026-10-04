@@ -7,7 +7,8 @@ needs to be installed.
 * diagnostics as you type, hover types (with class constraints),
   completion, go-to-definition, find references, rename, quick fixes
   (`open M` / qualify for an unbound name), semantic highlighting,
-  document symbols;
+  code folding (declarations, bodies, `open` runs, comments), document
+  symbols;
 * **F++: New Project** — a console program or a browser page;
 * **F++: Build Project** and **F++: Run** (the ▷ in the editor title):
   build, then run the module with the bundled wasmtime; errors land in the

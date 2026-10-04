@@ -321,6 +321,7 @@ type Server(ws : Workspace) =
                 "capabilities", jobj [
                     "textDocumentSync", jint 1   // full-document sync
                     "documentSymbolProvider", jbool true
+                    "foldingRangeProvider", jbool true
                     "definitionProvider", jbool true
                     "hoverProvider", jbool true
                     "renameProvider", jobj [ "prepareProvider", jbool true ]
@@ -377,6 +378,12 @@ type Server(ws : Workspace) =
         | "textDocument/documentSymbol" ->
             let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
             respond (this.Symbols path)
+        | "textDocument/foldingRange" ->
+            let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
+            this.EnsureProject path
+            respond (jarr (ws.FoldingRanges path |> List.map (fun r ->
+                if r.FoldKind = "" then jobj [ "startLine", jint r.FoldStart; "endLine", jint r.FoldEnd ]
+                else jobj [ "startLine", jint r.FoldStart; "endLine", jint r.FoldEnd; "kind", jstr r.FoldKind ])))
         | "textDocument/definition" ->
             let path = this.MapPath (Uri.toPath ((fld (fld ps "textDocument") "uri").GetValue<string>()))
             let line = (fld (fld ps "position") "line").GetValue<int>()

@@ -54,7 +54,8 @@ extension restores the executable bits and, on macOS, ad-hoc signs the
 binaries (arm64 macOS refuses to run unsigned code).
 
 What it offers: diagnostics, hover, completion, go-to-definition,
-references, rename, quick fixes, semantic highlighting, document symbols;
+references, rename, quick fixes, semantic highlighting, code folding,
+document symbols;
 **F++: New Project** (console or browser), **F++: Build Project**, **F++:
 Run** (build + wasmtime, also the ▷ in the editor title), **F++: Clear
 Caches**, **F++: Restart Language Server**; `fpp: build` / `fpp: run` tasks

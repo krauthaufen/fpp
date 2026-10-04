@@ -342,6 +342,12 @@ stamped with the generation.
   definition's scheme, parameter, field, member), dot-bound members through
   MemberSites and the member table; definitions carry the `declaration`
   modifier.
+* `textDocument/foldingRange` comes from the PARSE alone (`FoldingRanges`),
+  so it answers before any checking and on a file that does not type: every
+  multi-line declaration or bodied expression, runs of `open`, and comments
+  read from the TRIVIA (a `//` in a string is not one). Synthesized tokens sit
+  past EOF and are skipped, or a range would stretch to the last line. One
+  range per start line, the widest — the editor keys a fold by its line.
 * RENAME is measured, not assumed: `tooling/rename-gate.sh` renames 30
   targets of every kind — record type and FIELD, union and case, class,
   interface, abstract/default/override/interface-implemented member,

@@ -106,6 +106,144 @@ module private Outline =
                 | _ -> None
             | GToken _ -> None)
 
+/// A foldable line range; Kind is the LSP's "comment" | "imports", or ""
+/// for code.
+type FoldRange =
+    { FoldStart : int
+      FoldEnd : int
+      FoldKind : string }
+
+module private Folding =
+
+    /// The constructs a reader collapses: declarations, and the expressions
+    /// that carry a body of their own.
+    let foldable (k : NodeKind) : bool =
+        match k with
+        | LetDecl | TypeDecl | ModuleDef | MemberDecl | ClassDecl | InstanceDecl
+        | InterfaceImpl | RecordRepr | MatchExpr | MatchClause | LambdaExpr | IfExpr
+        | ForExpr | WhileExpr | TryExpr | CompExpr | ObjExpr | ListExpr | ArrayExpr
+        | RecordExpr | BraceExpr | QuoteExpr -> true
+        | _ -> false
+
+    /// A token that stands in the source. Synthesized ones (anonymous
+    /// records, desugared constructors) sit past the end of the text and
+    /// would stretch a range to the last line.
+    let real (textLen : int) (t : Token) : bool =
+        t.Kind <> Eof && t.Offset >= 0 && t.Offset < textLen
+
+    let lineOf (starts : int[]) (off : int) : int = fst (Lines.toLineCol starts off)
+
+    let range (sl : int) (el : int) (kind : string) : FoldRange =
+        { FoldStart = sl; FoldEnd = el; FoldKind = kind }
+
+    /// The span of `g` as (first offset, end offset), (-1, -1) when it holds
+    /// no real token, consing a range for every foldable node spanning lines.
+    let rec walk (starts : int[]) (textLen : int) (g : Green) (acc : FoldRange list) : int * int * FoldRange list =
+        match g with
+        | GToken t ->
+            if real textLen t then (t.Offset, t.Offset + strLen t.Text, acc) else (-1, -1, acc)
+        | GNode n ->
+            let rec kids (cs : Green list) (lo : int) (hi : int) (acc : FoldRange list) : int * int * FoldRange list =
+                match cs with
+                | [] -> (lo, hi, acc)
+                | c :: rest ->
+                    let a, b, acc2 = walk starts textLen c acc
+                    if a < 0 then kids rest lo hi acc2
+                    else kids rest (if lo < 0 then a else lo) (if b > hi then b else hi) acc2
+            let lo, hi, acc3 = kids n.Children (-1) (-1) acc
+            let acc4 = imports starts textLen n.Children acc3
+            if lo >= 0 && foldable n.NodeKind then
+                let sl = lineOf starts lo
+                let el = lineOf starts (hi - 1)
+                if el > sl then (lo, hi, range sl el "" :: acc4) else (lo, hi, acc4)
+            else (lo, hi, acc4)
+
+    /// A run of `open` declarations among one node's children is one range.
+    and imports (starts : int[]) (textLen : int) (cs : Green list) (acc : FoldRange list) : FoldRange list =
+        let lineAt (g : Green) (first : bool) : int =
+            let t = if first then Green.firstTokenWhere (real textLen) g else Green.lastTokenWhere (real textLen) g
+            match t with
+            | Some tk -> lineOf starts tk.Offset
+            | None -> -1
+        let close (runStart : int) (runEnd : int) (acc : FoldRange list) =
+            if runStart >= 0 && runEnd > runStart then range runStart runEnd "imports" :: acc else acc
+        let rec go (cs : Green list) (runStart : int) (runEnd : int) (acc : FoldRange list) : FoldRange list =
+            match cs with
+            | [] -> close runStart runEnd acc
+            | (GNode n as g) :: rest when n.NodeKind = OpenDecl ->
+                let s = lineAt g true
+                let e = lineAt g false
+                if s < 0 then go rest runStart runEnd acc
+                elif runStart < 0 then go rest s e acc
+                else go rest runStart e acc
+            | GToken _ :: rest -> go rest runStart runEnd acc
+            | _ :: rest -> go rest (-1) (-1) (close runStart runEnd acc)
+        go cs (-1) (-1) acc
+
+    /// Comments, from the trivia (a `//` inside a string is no comment): a
+    /// multi-line block comment, and a run of lines holding nothing but a
+    /// line comment.
+    let comments (starts : int[]) (text : string) (toks : Token list) (acc : FoldRange list) : FoldRange list =
+        let onlyThing (off : int) =
+            let ls = starts.[lineOf starts off]
+            let mutable ok = true
+            for i in ls .. off - 1 do
+                if text.[i] <> ' ' && text.[i] <> '\t' then ok <- false
+            ok
+        // every comment as (start offset, length, is a line comment)
+        let found =
+            toks
+            |> List.collect (fun t ->
+                let leadLen = t.Leading |> List.fold (fun s tr -> s + strLen tr.TriviaText) 0
+                let rec at (off : int) (trs : Trivia list) : (int * int * bool) list =
+                    match trs with
+                    | [] -> []
+                    | tr :: rest ->
+                        let len = strLen tr.TriviaText
+                        let here =
+                            match tr.TriviaKind with
+                            | LineComment -> [ (off, len, true) ]
+                            | BlockComment -> [ (off, len, false) ]
+                            | _ -> []
+                        here @ at (off + len) rest
+                if t.Offset < 0 || t.Offset > strLen text then []
+                else at (t.Offset - leadLen) t.Leading @ at (t.Offset + strLen t.Text) t.Trailing)
+        let blocks =
+            found
+            |> List.choose (fun (off, len, isLine) ->
+                if isLine then None
+                else
+                    let sl = lineOf starts off
+                    let el = lineOf starts (off + len - 1)
+                    if el > sl then Some (range sl el "comment") else None)
+        let lineRuns =
+            let lines =
+                found
+                |> List.choose (fun (off, _, isLine) ->
+                    if isLine && onlyThing off then Some (lineOf starts off) else None)
+            let rec group (ls : int list) (s : int) (e : int) (out : FoldRange list) : FoldRange list =
+                let flush (out : FoldRange list) = if s >= 0 && e > s then range s e "comment" :: out else out
+                match ls with
+                | [] -> flush out
+                | l :: rest ->
+                    if s >= 0 && l = e + 1 then group rest s l out
+                    else group rest l l (flush out)
+            group lines (-1) (-1) []
+        blocks @ lineRuns @ acc
+
+    /// One range per start line (the editor keys a fold by its first line),
+    /// the widest winning, in line order.
+    let tidy (rs : FoldRange list) : FoldRange list =
+        rs
+        |> List.sortWith (fun a b ->
+            if a.FoldStart <> b.FoldStart then compare a.FoldStart b.FoldStart
+            else compare b.FoldEnd a.FoldEnd)
+        |> List.fold (fun (out : FoldRange list) r ->
+            match out with
+            | p :: _ when p.FoldStart = r.FoldStart -> out
+            | _ -> r :: out) []
+        |> List.rev
+
 /// The workspace: one query database over a set of files. Both the LSP
 /// server and the batch CLI talk to the compiler exclusively through this.
 /// The auto-opened builtin prelude (FSharp.Core's role): well-known types
@@ -2449,6 +2587,15 @@ type Workspace() =
             let r = this.ParseFile path
             let starts = Lines.starts (this.FileText path)
             Outline.items starts r.Root.Children)
+
+    /// Folding ranges from the PARSE alone, so they answer before any
+    /// checking and survive a file that does not type.
+    member this.FoldingRanges (path : string) : FoldRange list =
+        let r = this.ParseFile path
+        let text = this.FileText path
+        let starts = Lines.starts text
+        let _, _, code = Folding.walk starts (strLen text) (GNode r.Root) []
+        Folding.tidy (Folding.comments starts text (Green.tokens (GNode r.Root)) code)
 
     member this.Resolve (path : string) : Analysis.Resolve.BindResult =
         match dictTryFind (this.ResultsFor path).Files path with
