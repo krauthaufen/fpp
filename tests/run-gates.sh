@@ -120,6 +120,7 @@ gates+=("conformance|$here/conformance/run.sh")
 [ "$full" = 1 ] && gates+=("perf-regress|$here/tooling/perf/regress.sh")
 gates+=("conformance-neg|$here/conformance/neg.sh")
 gates+=("web-gate|$here/tooling/web-gate.sh")
+gates+=("jsbundle-gate|$here/tooling/jsbundle-gate.sh")
 if [ "$full" = 1 ]; then
   # heaviest first, so they overlap the whole small-gate tail. The unit
   # suite's sequenced adaptive test (an 8-minute in-process compile) runs

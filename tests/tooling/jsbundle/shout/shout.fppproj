@@ -1,0 +1,7 @@
+# a LIBRARY with a browser side: its extern is implemented by its own JS,
+# which needs a helper module and an asset — none of which its users name
+name shout
+version 1.0.0
+src  src/Shout.fpp
+js   js/shout.mjs
+asset assets/suffix.txt

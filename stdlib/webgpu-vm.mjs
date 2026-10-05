@@ -696,3 +696,5 @@ export const gpuVm = ({ mem, h: H, reg: REG }) => {
     return typeof r === 'number' ? r : (r ? 1 : 0);
   } };
 };
+
+export const fppVm = gpuVm;

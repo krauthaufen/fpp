@@ -295,13 +295,19 @@ type PkgManifest =
       Version : Version
       Requires : (string * Range) list
       /// flavor ("wasm" | "native") -> archive-relative fppir file
-      Libs : (string * string) list }
+      Libs : (string * string) list
+      /// the package's browser side, archive-relative: JS entry modules
+      /// (`js web/glue.mjs`, their imports archived beside them) and assets
+      Js : string list
+      Assets : string list }
 
 let parseManifest (text : string) : Result<PkgManifest, string> =
     let mutable name = ""
     let mutable version = None
     let requires = vecNew<string * Range> ()
     let libs = vecNew<string * string> ()
+    let js = vecNew<string> ()
+    let assets = vecNew<string> ()
     let mutable err = ""
     let lines = text.Replace("\r\n", "\n").Split '\n'
     for raw in lines do
@@ -320,17 +326,23 @@ let parseManifest (text : string) : Result<PkgManifest, string> =
                  | Some r -> vecAdd requires (n, r)
                  | None -> err <- "bad range on requires " + n + ": " + String.concat " " rest)
             | [ "lib"; flavor; file ] -> vecAdd libs (flavor, file)
+            | [ "js"; file ] -> vecAdd js file
+            | [ "asset"; file ] -> vecAdd assets file
             | _ -> err <- "unknown manifest line: " + line
     if err <> "" then Error err
     elif name = "" then Error "manifest names no package (missing `name`)"
     else
         match version with
         | None -> Error "manifest carries no version (missing `version`)"
-        | Some v -> Ok { Name = name; Version = v; Requires = vecToList requires; Libs = vecToList libs }
+        | Some v ->
+            Ok { Name = name; Version = v; Requires = vecToList requires; Libs = vecToList libs
+                 Js = vecToList js; Assets = vecToList assets }
 
 let manifestText (m : PkgManifest) : string =
     String.concat "\n"
         ([ "name " + m.Name; "version " + versionString m.Version ]
          @ (m.Requires |> List.map (fun (n, r) -> "requires " + n + " " + r.String))
-         @ (m.Libs |> List.map (fun (f, p) -> "lib " + f + " " + p)))
+         @ (m.Libs |> List.map (fun (f, p) -> "lib " + f + " " + p))
+         @ (m.Js |> List.map (fun f -> "js " + f))
+         @ (m.Assets |> List.map (fun f -> "asset " + f)))
     + "\n"

@@ -192,7 +192,7 @@ export const jsLinImports = (getExports) => {
 // ("mix#di:d"), so a Proxy can wrap the user's plain { jsx: { name: fn } }
 // function with the per-kind conversions (e=handle s=string d=f64 b=bool
 // i=int u=unit-dropped).
-const jsxlProxy = (jsx, internals) => new Proxy({}, {
+export const jsxlProxy = (jsx, internals) => new Proxy({}, {
   get: (_, prop) => {
     const [name, sig] = String(prop).split('#');
     const [ps, r] = sig.split(':');
@@ -219,7 +219,7 @@ const jsxlProxy = (jsx, internals) => new Proxy({}, {
 /// the "jslin" primitives, "jsxl" typed imports from { jsx: { name: fn } },
 /// VM plugins as { vms: [gpuVm] } (each contributes jsx entries, sharing the
 /// SAME handle table and memory), and wasi print into `sink`.
-export const instantiateLinear = async (url, { jsx = {}, sink = null, vms = [] } = {}) => {
+export const instantiateLinear = async (url, { jsx = {}, sink = null, vms = [], bytes = null } = {}) => {
   let exports;
   const { jslin, internals } = jsLinImports(() => exports);
   const jsxAll = { ...jsx };
@@ -228,13 +228,60 @@ export const instantiateLinear = async (url, { jsx = {}, sink = null, vms = [] }
   // the linear module always declares the file-read WASI imports (the
   // self-host path); a browser host answers "no such file"
   const wasiAll = { ...wasi, path_open: () => 44, fd_read: () => 8, fd_filestat_get: () => 8 };
-  const { instance } = await WebAssembly.instantiateStreaming(
-    fetch(url),
-    { jslin, jsxl: jsxlProxy(jsxAll, internals), wasi_snapshot_preview1: wasiAll });
+  const imports = { jslin, jsxl: jsxlProxy(jsxAll, internals), wasi_snapshot_preview1: wasiAll };
+  const { instance } = bytes
+    ? await WebAssembly.instantiate(bytes, imports)
+    : await WebAssembly.instantiateStreaming(fetch(url), imports);
   exports = instance.exports;
   // hand the page the drain and the table stats beside the wasm exports
   // (spread: wasm export functions are unbound plain functions, safe to copy)
   return { ...exports, __drainDead: internals.drainDead, __handleStats: internals.handleStats };
+};
+
+/// Start an F++ program whose JavaScript was contributed by its projects and
+/// packages (`js` lines, see WEB.md) — what a generated `app.mjs` calls. Each
+/// module may export:
+///   fppJsx           { name: fn } — implementations of [<JsImport>] externs
+///   fppVm            (internals) => { name: fn } — a plugin sharing the handle
+///                    table (the WebGPU command VM)
+///   fppInit(ctx)     async, BEFORE instantiation; ctx.asset(name) is the URL
+///                    of a file shipped beside the bundle, ctx.runtime is this
+///                    module (to start a side module of its own)
+///   fppReady(exports, ctx)  after the program's top level ran — wire DOM
+///                    events to its [<Export>]ed functions here
+///   fppEnv           { NAME: value } for the program's environment (getenv:
+///                    FPPRT_HEAP_MB, …); the page's `env` option and FPP_ENV win
+/// `options` (globalThis.FPP_OPTIONS before the bundle loads): `sink` for
+/// printfn, extra `jsx` from the page, `env` for getenv, `start: false` to
+/// skip `_start`.
+/// Two modules implementing ONE extern is an error naming both: a silent
+/// last-wins would make the program call whichever module happened to load
+/// later.
+export const startApp = async (wasmUrl, modules, options = {}) => {
+  const base = new URL('.', wasmUrl);
+  const runtime = { jsLinImports, jsxlProxy, wasiImports, instantiateLinear, instantiate };
+  const ctx = { asset: (name) => new URL(name, base).href, runtime, options };
+  for (const m of modules) if (typeof m.fppInit === 'function') await m.fppInit(ctx);
+  const jsx = {};
+  const owner = {};
+  const add = (entries, who) => {
+    for (const k of Object.keys(entries || {})) {
+      if (k in jsx) throw new Error(`F++: the extern '${k}' is implemented twice (${owner[k]} and ${who})`);
+      jsx[k] = entries[k];
+      owner[k] = who;
+    }
+  };
+  modules.forEach((m, i) => add(m.fppJsx, m.fppName || `module ${i}`));
+  add(options.jsx, 'the page');
+  const vms = modules.filter(m => typeof m.fppVm === 'function').map(m => m.fppVm);
+  // read once, at the first getenv during instantiation (fppEnvEntries)
+  globalThis.FPP_ENV = Object.assign({}, ...modules.map(m => m.fppEnv || {}),
+                                     options.env || {}, globalThis.FPP_ENV || {});
+  const sink = options.sink ?? ((s) => console.log(s.endsWith('\n') ? s.slice(0, -1) : s));
+  const exports = await instantiateLinear(wasmUrl, { jsx, vms, sink });
+  if (options.start !== false && exports._start) exports._start();
+  for (const m of modules) if (typeof m.fppReady === 'function') await m.fppReady(exports, ctx);
+  return exports;
 };
 
 /// Instantiate an F++ module with the whole boundary wired: the "js"

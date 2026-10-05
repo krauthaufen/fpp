@@ -3102,6 +3102,28 @@ By contrast the `:?` cluster is permissiveness: `match (x : int) with :?
 float` answers "no", which is the sensible reading of a test F# declines to
 allow at all.
 
+## A library OWNS its JavaScript; a browser build is app.wasm + ONE app.mjs
+
+A library whose `[<JsImport>]` externs are implemented in JavaScript declares
+that JavaScript (`js <module>` in its `.fppproj`, `asset <file>` for what it
+reads; `--js`/`--asset` on a file-list build). `fpp pack` carries each entry
+module, every module it imports by a RELATIVE specifier (`Web.jsClosure`) and
+the assets under `web/` in the archive; a consumer's `package` line brings
+them along. The build writes `app.mjs` beside the wasm: the runtime
+(`startApp` in fpp-js.mjs), every contributed module, and the start code —
+flattened by esbuild (shipped beside the CLI in the editor packages, like
+wasm-merge), else copied under `app.mjs.d/` in folders that leak no
+build-machine path. The module protocol (`fppJsx`, `fppVm`, `fppInit`,
+`fppReady`, `fppEnv`) is in WEB.md.
+
+Two modules implementing ONE extern is a start-time error naming both: a
+merge where the last wins would make the program call whichever module
+happened to load later. `jsbundle-gate.sh` runs a packaged library with JS,
+a relative import and an asset through both output paths in headed Chromium.
+Its fpp calls run under a private HOME — the package cache is `~/.fpp/pkg`,
+which `FPP_CACHE_DIR` does NOT move — and pin `FPP_WASM_MERGE` first, since
+the dev toolchain is found under the real home.
+
 ## The browser workflow lives in Web.fs
 
 `fpp new` / `dev` / `bundle` / `npm` — see WEB.md for the surface. Three
@@ -3118,8 +3140,9 @@ things about it are worth knowing before touching it:
   exports and the page fails at the CALL, long after the module ran. The
   scaffold uses both, and `web-gate.sh` asserts they survive in the emitted
   module.
-* the dev server's watcher ignores `.wasm`. The build's own output lands
-  under `web/`, so watching it rebuilds forever.
+* the dev server's watcher ignores the build's own output (`app.wasm`,
+  `app.mjs`, `app.mjs.d/`), which lands under `web/` — watching it rebuilds
+  forever.
 
 `sprintf` is not usable for the file templates: a multi-line triple-quoted
 format string silently collapses to its first specifier (F# warns it is a

@@ -109,7 +109,9 @@ let tests =
                 { Name = "demo"
                   Version = v "1.2.3"
                   Requires = [ "base", r "^1.0"; "extra", r ">=2.1 <3" ]
-                  Libs = [ "wasm", "demo-wasm.fppir"; "native", "demo-native.fppir" ] }
+                  Libs = [ "wasm", "demo-wasm.fppir"; "native", "demo-native.fppir" ]
+                  Js = [ "web/src/glue.mjs" ]
+                  Assets = [ "web/shaders.wasm" ] }
             match parseManifest (manifestText m) with
             | Error e -> failwith e
             | Ok m2 ->
@@ -117,5 +119,7 @@ let tests =
                 Expect.equal (versionString m2.Version) "1.2.3" "version"
                 Expect.equal (m2.Requires |> List.map fst) [ "base"; "extra" ] "requires names"
                 Expect.equal m2.Libs m.Libs "libs"
+                Expect.equal m2.Js m.Js "js modules"
+                Expect.equal m2.Assets m.Assets "assets"
         }
     ]

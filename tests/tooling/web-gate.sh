@@ -12,8 +12,9 @@
 #     page got "mod.onClick is not a function" — after the module had
 #     already run, which makes it look like a runtime bug rather than a
 #     missing attribute.
-#   * fpp-js.mjs must be COPIED into the output. A static host cannot reach
-#     into the compiler's install directory.
+#   * the runtime and the project's glue must be IN the output, as app.mjs
+#     (one file through esbuild, else app.mjs + app.mjs.d/). A static host
+#     cannot reach into the compiler's install directory.
 #
 # A real browser run lives outside the gate (it needs a display and a
 # server); this is the part that can be checked in two seconds.
@@ -37,8 +38,8 @@ fail() { echo "FAIL: $1"; exit 1; }
 
 [ -f dist/index.html ]  || fail "no index.html in dist"
 [ -f dist/app.wasm ]    || fail "no app.wasm in dist"
-[ -f dist/main.js ]     || fail "no main.js in dist"
-[ -f dist/fpp-js.mjs ]  || fail "fpp-js.mjs was not copied — a static host cannot find it"
+[ -f dist/app.mjs ]     || fail "no app.mjs in dist — the runtime and the glue are not in the output"
+[ ! -e dist/glue.mjs ]  || fail "glue.mjs was copied beside app.mjs — it is inside it"
 
 if command -v "$wt" > /dev/null 2>&1; then
     imports=$("$wt" print dist/app.wasm | grep '(import "jsxl"' || true)
@@ -50,7 +51,7 @@ if command -v "$wt" > /dev/null 2>&1; then
 fi
 
 # and the page has to reference what was emitted
-grep -q 'src="./main.js"' dist/index.html || fail "index.html does not load main.js"
-grep -q './app.wasm' dist/main.js         || fail "main.js does not load app.wasm"
+grep -q 'src="app.mjs"' dist/index.html || fail "index.html does not load app.mjs"
+grep -q 'app.wasm' dist/app.mjs         || fail "app.mjs does not load app.wasm"
 
 echo "WEB OK (scaffold builds, bundles, jsxl import + exports present)"

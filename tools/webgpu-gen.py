@@ -754,5 +754,7 @@ def emit_vm(model):
 if 'emit' in sys.argv:
     model = parse(open('tools/webgpu.idl').read())
     open('stdlib/webgpu.fpp', 'w').write(emit(model))
-    open('stdlib/webgpu-vm.mjs', 'w').write(emit_vm(model))
+    # `fppVm` is the plugin name a contributed module exports (WEB.md: a
+    # program built with `js stdlib/webgpu-vm.mjs` wires it with no page code)
+    open('stdlib/webgpu-vm.mjs', 'w').write(emit_vm(model) + '\nexport const fppVm = gpuVm;\n')
     print('stdlib/webgpu.fpp + stdlib/webgpu-vm.mjs written')

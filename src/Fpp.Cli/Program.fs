@@ -267,6 +267,12 @@ let private mergeGcModule (moduleBytes : byte[]) (out : string) : int =
 /// the workspace by `build` — the CLI flattens a project to a file list, so
 /// this rides beside it (name, command, working directory)
 let mutable private pendingGenerators : (string * string * string) list = []
+/// the browser side of the build: `js` modules and assets from the project,
+/// its packages and the `--js`/`--asset` flags; `--web` asks for app.mjs
+/// even when nothing contributed JavaScript
+let mutable private webJs : string list = []
+let mutable private webAssets : string list = []
+let mutable private webForce = false
 
 let private build (strict : bool) (defines : string list) (out : string) (files : string list) : int =
     preludeCacheBegin defines
@@ -356,6 +362,15 @@ let private moduleData (bytes : byte[]) : string =
     sb.Append("};\nconst unsigned int FPP_MODULE_LEN = ") |> ignore
     sb.Append(bytes.Length).Append(";\n") |> ignore
     sb.ToString ()
+
+/// `build`, then the browser output beside a wasm one: app.wasm -> app.mjs
+/// when any project, package or flag contributed JavaScript or assets (or
+/// `--web`). A C or native build has no browser side.
+let private buildWeb (strict : bool) (defines : string list) (out : string) (files : string list) (minify : bool) : int =
+    let rc = build strict defines out files
+    if rc <> 0 || out.EndsWith ".c" || not (webForce || not (List.isEmpty webJs) || not (List.isEmpty webAssets)) then rc
+    elif Web.emitApp out webJs webAssets minify then 0
+    else 1
 
 let private buildExe (out : string) (files : string list) : int =
     match capiRoot () with
@@ -651,6 +666,25 @@ let private lockedLibs (proj : Project.Project) (flavor : string) : Result<strin
                     )
                 if err <> "" then Error err else Ok libs
 
+/// The browser side of the locked packages: their `js` entries and assets,
+/// absolute in the package cache. Read only for a browser build, after
+/// `lockedLibs` has vouched for the lock.
+let private lockedWeb (proj : Project.Project) : string list * string list =
+    if List.isEmpty proj.Packages then [], []
+    else
+        let picks =
+            readLock (lockPath proj.Path)
+            |> List.choose (fun (n, v) ->
+                let dir = cacheDir n v
+                let mp = System.IO.Path.Combine (dir, "fpkg")
+                if not (System.IO.File.Exists mp) then None
+                else
+                    match Pkg.parseManifest (System.IO.File.ReadAllText mp) with
+                    | Ok m -> Some (dir, m)
+                    | Error _ -> None)
+        (picks |> List.collect (fun (dir, m) -> m.Js |> List.map (fun f -> System.IO.Path.Combine (dir, f)))),
+        (picks |> List.collect (fun (dir, m) -> m.Assets |> List.map (fun f -> System.IO.Path.Combine (dir, f))))
+
 let private restore (projPath : string) : int =
     let r = Project.read projPath
     if not (List.isEmpty r.Errors) then
@@ -711,13 +745,41 @@ let private pack (projPath : string) (out : string) : int =
                         let file = p.Name + "-" + flavor + ".fppir"
                         System.IO.File.WriteAllText (System.IO.Path.Combine (tmp, file), lib)
                         Fpp.Prelude.vecAdd libLines (flavor, file)
+        // the browser side: each `js` entry with every module it imports, and
+        // the assets, under web/ at their project-relative paths — a relative
+        // import inside the package must still resolve after unpacking
+        let projDir = System.IO.Path.GetDirectoryName p.Path
+        let inPkg (f : string) = "web/" + (System.IO.Path.GetRelativePath (projDir, f)).Replace ('\\', '/')
+        let place (f : string) =
+            let rel = System.IO.Path.GetRelativePath (projDir, f)
+            if rel.StartsWith ".." || System.IO.Path.IsPathRooted rel then
+                eprintfn "error: %s is outside the project directory — a package can only carry its own files" f
+                failed <- true
+            elif System.IO.File.Exists f then
+                let t = System.IO.Path.Combine (tmp, inPkg f)
+                System.IO.Directory.CreateDirectory (System.IO.Path.GetDirectoryName t) |> ignore
+                System.IO.File.Copy (f, t, true)
+            elif System.IO.Directory.Exists f then
+                for g in System.IO.Directory.GetFiles (f, "*", System.IO.SearchOption.AllDirectories) do
+                    let t = System.IO.Path.Combine (tmp, inPkg g)
+                    System.IO.Directory.CreateDirectory (System.IO.Path.GetDirectoryName t) |> ignore
+                    System.IO.File.Copy (g, t, true)
+            else
+                eprintfn "error: %s does not exist" f
+                failed <- true
+        if not failed then
+            for e in p.Js do
+                for f in Web.jsClosure e do place f
+            for a in p.Assets do place a
         if failed then 1
         else
             let manifest : Pkg.PkgManifest =
                 { Name = p.Name
                   Version = (Pkg.parseVersion p.Version).Value
                   Requires = p.Packages |> List.map (fun (n, rg) -> n, (Pkg.parseRange rg).Value)
-                  Libs = Fpp.Prelude.vecToList libLines }
+                  Libs = Fpp.Prelude.vecToList libLines
+                  Js = p.Js |> List.map inPkg
+                  Assets = p.Assets |> List.map inPkg }
             System.IO.File.WriteAllText (System.IO.Path.Combine (tmp, "fpkg"), Pkg.manifestText manifest)
             if System.IO.File.Exists out then System.IO.File.Delete out
             System.IO.Compression.ZipFile.CreateFromDirectory (tmp, out)
@@ -798,6 +860,9 @@ let private openProject (proj : string) : (string list * string * string list) o
                     let j = first.LastIndexOf '/'
                     let gname = (if j >= 0 then first.Substring (j + 1) else first) + (if i = 0 then "" else string i)
                     gname, cmd, dir)
+            let pkgJs, pkgAssets = if flavor = "wasm" then lockedWeb r.Loaded else [], []
+            webJs <- webJs @ pkgJs @ r.Loaded.Js
+            webAssets <- webAssets @ pkgAssets @ r.Loaded.Assets
             Some (pkgLibs @ r.Loaded.Libs @ r.Loaded.Sources, out, r.Loaded.Defines)
 
 let private isProject (f : string) = f.EndsWith Project.extension
@@ -828,23 +893,33 @@ let main argv =
     Fpp.Backend.WasmLin.gc <- useGc
     lowirBackend <- (argl0 |> List.exists (fun a -> a = "--lowir")) || useGc
     linearBackend <- standalone || useGc
+    // `--js <module>` / `--asset <file>` (repeatable) and `--web`: the browser
+    // side of a FILE-LIST build, which has no project to declare it
+    let rec webFlags (args : string list) : string list =
+        match args with
+        | "--js" :: f :: rest -> webJs <- webJs @ [ System.IO.Path.GetFullPath f ]; webFlags rest
+        | "--asset" :: f :: rest -> webAssets <- webAssets @ [ System.IO.Path.GetFullPath f ]; webFlags rest
+        | "--web" :: rest -> webForce <- true; webFlags rest
+        | a :: rest -> a :: webFlags rest
+        | [] -> []
+    let argl1 = webFlags argl0
     let rc =
-        match argl0 |> List.filter (fun a -> a <> "--strict" && a <> "--linear" && a <> "--lowir" && a <> "--gc") with
+        match argl1 |> List.filter (fun a -> a <> "--strict" && a <> "--linear" && a <> "--lowir" && a <> "--gc") with
         | [ "check"; proj ] when isProject proj ->
             (match openProject proj with
              | Some (files, _, defs) -> check strict defs files
              | None -> 1)
         | [ "build"; proj ] when isProject proj ->
             (match openProject proj with
-             | Some (files, out, defs) -> build strict defs out files
+             | Some (files, out, defs) -> buildWeb strict defs out files false
              | None -> 1)
         | [ "build"; proj; "-o"; out ] when isProject proj ->
             (match openProject proj with
-             | Some (files, _, defs) -> build strict defs out files
+             | Some (files, _, defs) -> buildWeb strict defs out files false
              | None -> 1)
         | "check" :: files when not (List.isEmpty files) -> check strict [] files
         | "picks" :: files when not (List.isEmpty files) -> picks files
-        | "build" :: "-o" :: out :: files when not (List.isEmpty files) -> build strict [] out files
+        | "build" :: "-o" :: out :: files when not (List.isEmpty files) -> buildWeb strict [] out files false
         | "lib" :: "-o" :: out :: files when not (List.isEmpty files) -> buildLib out files
         | [ "pack"; proj; "-o"; out ] when isProject proj -> pack proj out
         | [ "restore"; proj ] when isProject proj -> restore proj
@@ -872,7 +947,8 @@ let main argv =
                 | _ -> 8080
             (match webProject dir with
              | Some (proj, files, out, defs) ->
-                 Web.dev dir port (fun () -> build false defs out files = 0)
+                 webForce <- true
+                 Web.dev dir port (fun () -> buildWeb false defs out files false = 0)
              | None -> eprintfn "error: no .fppproj here — `fpp new <name>` makes one"; 1)
         | "bundle" :: rest ->
             let dir = System.IO.Directory.GetCurrentDirectory ()
@@ -882,7 +958,9 @@ let main argv =
                 | _ -> System.IO.Path.Combine (dir, "dist")
             (match webProject dir with
              | Some (proj, files, out, defs) ->
-                 Web.bundle dir outDir (fun () -> build false defs out files = 0)
+                 webForce <- true
+                 let own = (Project.read proj).Loaded.Js
+                 Web.bundle dir outDir own (fun minify -> buildWeb false defs out files minify = 0)
              | None -> eprintfn "error: no .fppproj here — `fpp new <name>` makes one"; 1)
         | "npm" :: rest -> Web.npm (System.IO.Directory.GetCurrentDirectory ()) rest
         | [ "cache"; "clear" ] -> clearCache ()
@@ -894,6 +972,7 @@ let main argv =
             eprintfn "  fpp check [--strict] <project.fppproj> | fpp check [--strict] <file>..."
             eprintfn "  fpp build [--strict] [--linear] <project.fppproj> [-o out.wasm] | fpp build [--strict] -o out.wasm <file>..."
             eprintfn "      --strict: fail when any function had to be stubbed (would trap if reached)"
+            eprintfn "      --js <module.mjs> / --asset <file> / --web: the browser side — writes app.mjs beside app.wasm"
             eprintfn "  fpp lib -o out.fppir <file>..."
             eprintfn "  fpp native [--strict] -o prog <file>... | fpp native <project.fppproj> -o prog"
             eprintfn "      a native executable (C backend + fpprt); FPP_NATIVE_GC=mmc|semi, FPP_CC, FPP_NATIVE_OPT"

@@ -39,7 +39,7 @@ function bundledDir(): string | undefined {
 function prepareBundled(dir: string): void {
     const marker = path.join(dir, '.prepared');
     if (fs.existsSync(marker)) { return; }
-    for (const name of ['fpp', 'Fpp.Lsp', 'tools/wasm-merge', 'tools/wasm-tools', 'tools/wasmtime', 'lib/libbinaryen.dylib']) {
+    for (const name of ['fpp', 'Fpp.Lsp', 'tools/wasm-merge', 'tools/wasm-tools', 'tools/wasmtime', 'tools/esbuild', 'lib/libbinaryen.dylib']) {
         const p = path.join(dir, name.endsWith('.dylib') ? name : exe(name));
         if (!fs.existsSync(p)) { continue; }
         if (process.platform !== 'win32') {

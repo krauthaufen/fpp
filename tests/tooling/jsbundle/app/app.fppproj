@@ -1,0 +1,7 @@
+# the CONSUMER: one package line, and nothing about the library's JavaScript
+name app
+out  web/app.wasm
+registry ../reg
+package shout ^1.0
+src  src/Main.fpp
+js   web/glue.mjs

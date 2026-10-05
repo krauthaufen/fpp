@@ -3,19 +3,14 @@ module Fpp.Cli.Web
 // The BROWSER story: scaffold a project, serve it while you edit it, and
 // emit a directory a static host can take.
 //
-// Nothing here is a build system. `fpp dev` compiles the one wasm module the
-// page loads and serves the directory around it; a browser already knows how
-// to do the rest, because ES modules are native. That is why a project with
-// no npm dependency needs NO Node and no bundler at all — the "bundle" step
-// is a copy. Node enters only when npm packages do, and then only as `npm`
-// to install and `esbuild` to flatten them into one file the page can
-// import.
-//
-// F++ reaches JavaScript the way it already did: `extern let f : ...`
-// declares the import, and the page supplies it in the `jsx` object. So an
-// npm package is consumed from the GLUE, not from F++ directly, and needed
-// no compiler change.
-
+// A browser build is `app.wasm` and ONE `app.mjs` beside it: the F++ runtime,
+// the JavaScript every project and package CONTRIBUTED (`js` lines — a
+// library implements its own `[<JsImport>]` externs, so its users never see
+// that JavaScript), and the code that starts the program. The page is a
+// single script tag. esbuild flattens it into one file when it is available
+// (shipped beside the compiler, like wasm-merge); without it the modules are
+// copied under `app.mjs.d/` and imported from there — more files, the same
+// program. See WEB.md for the module protocol.
 open System
 open System.IO
 open System.Net
@@ -38,21 +33,16 @@ let jsRuntimePath () : string option =
 // NOT sprintf: a multi-line triple-quoted format silently collapses to its
 // first specifier (F# warns it is a partially-applied function), so the
 // generated project file was the name alone. Substitution, not formatting.
-let private projTemplate = """name $NAME$
-out  web/app.wasm
-src  src/Main.fpp
-"""
-let private projFile (name : string) = projTemplate.Replace ("$NAME$", name)
-
 let private mainFpp = """module Main
 
-// Every JS function the page hands over is declared here and supplied in
-// `jsx` on the other side. The types are the contract: this one takes two
-// strings and answers an int, because a JS extern always answers something.
+// Every JS function this program needs is declared here and implemented by a
+// `js` module of the project (web/glue.mjs). The types are the contract: this
+// one takes two strings and answers an int, because a JS extern always
+// answers something.
 //
 // [<JsImport>] is what makes it a JAVASCRIPT extern. Without it the import
-// is the plain C one (module "env", raw ABI) and the page cannot satisfy it
-// — the browser reports "env: module is not an object or function".
+// is the plain C one (module "env", raw ABI) and the browser refuses the
+// module: "env: module is not an object or function".
 [<JsImport>]
 extern let setText : string -> string -> int
 
@@ -62,8 +52,8 @@ let greet (who : string) : string =
 let mutable clicks = 0
 
 // [<Export>] is what puts it in the module's exports under its own name. A
-// top-level function is NOT exported by default — without this the page gets
-// "mod.onClick is not a function", and only after it has already run.
+// top-level function is NOT exported by default — without this the glue gets
+// "onClick is not a function", and only after the program has already run.
 [<Export>]
 let onClick () : int =
     clicks <- clicks + 1
@@ -72,6 +62,13 @@ let onClick () : int =
 
 setText "greeting" (greet "world") |> ignore
 """
+
+let private projTemplate = """name $NAME$
+out  web/app.wasm
+src  src/Main.fpp
+js   web/glue.mjs
+"""
+let private projFile (name : string) = projTemplate.Replace ("$NAME$", name)
 
 let private indexTemplate = """<!doctype html>
 <meta charset="utf-8">
@@ -85,33 +82,35 @@ let private indexTemplate = """<!doctype html>
 <p>Clicked <b id="count">0</b> times.</p>
 <button id="go">Click me</button>
 <p>Edit <code>src/Main.fpp</code> and save — the page reloads itself.</p>
-<script type="module" src="./main.js"></script>
+<script type="module" src="app.mjs"></script>
 """
 let private indexHtml (name : string) = indexTemplate.Replace ("$NAME$", name)
 
-let private mainJs = """// The GLUE. It owns the DOM and hands F++ the few functions it declared
-// `extern`; F++ owns the logic. An npm package imported here is available to
-// F++ through exactly this object.
-import { instantiateLinear } from "./fpp-js.mjs";
+let private glueMjs = """// The GLUE: this project's JavaScript, declared in app.fppproj (`js
+// web/glue.mjs`) and built into app.mjs with the program. It owns the DOM;
+// F++ owns the logic.
+//
+//   fppJsx              implements the [<JsImport>] externs of Main.fpp
+//   fppReady(exports)   runs once the program's top level has run
+//
+// An npm package imported here is bundled in too (`fpp npm install …`).
 
-const mod = await instantiateLinear("./app.wasm", {
-  sink: s => console.log(s),
-  jsx: {
-    setText: (id, text) => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = text;
-      return 0;
-    },
+export const fppJsx = {
+  setText: (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+    return 0;
   },
-});
+};
 
-// Top-level effects in Main.fpp run here.
-mod._start();
-
-document.getElementById("go").addEventListener("click", () => mod.onClick());
+export function fppReady(app) {
+  document.getElementById("go").addEventListener("click", () => app.onClick());
+}
 """
 
 let private gitignore = """web/app.wasm
+web/app.mjs
+web/app.mjs.d/
 dist/
 node_modules/
 """
@@ -130,7 +129,7 @@ let scaffold (name : string) : int =
         write "app.fppproj" (projFile name)
         write "src/Main.fpp" mainFpp
         write "web/index.html" (indexHtml name)
-        write "web/main.js" mainJs
+        write "web/glue.mjs" glueMjs
         write ".gitignore" gitignore
         printfn "created %s" name
         printfn "  cd %s && fpp dev" name
@@ -152,22 +151,7 @@ let private outputOf (projPath : string) : string =
 let private findProject (dir : string) : string option =
     Directory.GetFiles (dir, "*.fppproj") |> Array.sortBy id |> Array.tryHead
 
-/// Copy the JS loader in beside the page. It is one file and it belongs to
-/// the compiler, so it is COPIED rather than imported from somewhere the
-/// page cannot reach — a static host has no idea where `fpp` lives.
-let private placeRuntime (webDir : string) : bool =
-    match jsRuntimePath () with
-    | Some src ->
-        Directory.CreateDirectory webDir |> ignore
-        File.Copy (src, Path.Combine (webDir, "fpp-js.mjs"), true)
-        true
-    | None ->
-        eprintfn "error: fpp-js.mjs not found beside the compiler"
-        false
-
 // ---- npm -----------------------------------------------------------------
-
-let private hasNodeModules (dir : string) = Directory.Exists (Path.Combine (dir, "node_modules"))
 
 let private run (exe : string) (args : string list) (cwd : string) : int =
     let psi = Diagnostics.ProcessStartInfo (exe)
@@ -189,26 +173,183 @@ let private run (exe : string) (args : string list) (cwd : string) : int =
 let npm (dir : string) (args : string list) : int =
     let code = run "npm" args dir
     if code = 0 && not (List.isEmpty args) then
-        printfn "note: import it in web/main.js and expose what F++ needs through `jsx`"
+        printfn "note: import it in a `js` module of the project (web/glue.mjs) — it is bundled into app.mjs"
     code
 
-/// When the project has npm packages, `main.js` imports them and the browser
-/// cannot resolve a bare specifier — so it is flattened with esbuild. With
-/// no node_modules the file is already loadable as it stands, and is copied.
-let private emitMainJs (projDir : string) (webDir : string) (outDir : string) : bool =
-    let src = Path.Combine (webDir, "main.js")
-    let dst = Path.Combine (outDir, "main.js")
-    if not (File.Exists src) then true
-    elif not (hasNodeModules projDir) then
-        File.Copy (src, dst, true)
+// ---- the browser output: one app.mjs -------------------------------------
+
+/// a relative module specifier: `from './x'`, `import './x'`, `import('./x')`
+let private relImportRx =
+    Text.RegularExpressions.Regex (@"(?:\bfrom\s*|\bimport\s*\(?\s*)['""](\.{1,2}/[^'""]+)['""]")
+/// a BARE one (an npm package) — only a bundler can resolve it
+let private bareImportRx =
+    Text.RegularExpressions.Regex (@"(?:\bfrom\s*|\bimport\s*\(?\s*)['""]([^./'""][^'""]*)['""]")
+
+/// A JS module and every module it reaches by a RELATIVE specifier, absolute,
+/// first-seen order. What travels with a `js` entry into a package, and what
+/// the no-bundler output copies.
+let jsClosure (entry : string) : string list =
+    let seen = Collections.Generic.HashSet<string> ()
+    let order = Collections.Generic.List<string> ()
+    let rec go (f : string) =
+        let f = Path.GetFullPath f
+        if seen.Add f then
+            order.Add f
+            if File.Exists f then
+                for m in relImportRx.Matches (File.ReadAllText f) do
+                    go (Path.Combine (Path.GetDirectoryName f, m.Groups.[1].Value))
+    go entry
+    List.ofSeq order
+
+/// esbuild: `FPP_ESBUILD`, then beside the compiler (`tools/`, where the
+/// editor package ships it with wasm-merge), then PATH. `FPP_ESBUILD=none`
+/// forces the no-bundler output (the gate builds both).
+let findEsbuild () : string option =
+    let exe = if OperatingSystem.IsWindows () then "esbuild.exe" else "esbuild"
+    match Environment.GetEnvironmentVariable "FPP_ESBUILD" with
+    | "none" -> None
+    | null | "" ->
+        let onPath =
+            match Environment.GetEnvironmentVariable "PATH" with
+            | null -> []
+            | p -> p.Split Path.PathSeparator |> Array.toList |> List.map (fun d -> Path.Combine (d, exe))
+        (Path.Combine (AppContext.BaseDirectory, "tools", exe) :: onPath) |> List.tryFind File.Exists
+    // absolute now: esbuild runs from the output directory
+    | p -> Some (Path.GetFullPath p)
+
+let private jsStr (s : string) = Json.JsonSerializer.Serialize s
+let private fwd (p : string) = p.Replace ("\\", "/")
+
+/// the longest directory every path lies under
+let private commonDir (paths : string list) : string =
+    let parts (p : string) = (Path.GetDirectoryName p).Split ([| '/'; '\\' |]) |> Array.toList
+    match paths |> List.map parts with
+    | [] -> ""
+    | first :: rest ->
+        let n =
+            rest |> List.fold (fun n ps ->
+                let rec same i = if i < n && i < List.length ps && List.item i ps = List.item i first then same (i + 1) else i
+                same 0) (List.length first)
+        let joined = String.Join ("/", first |> List.truncate n)
+        if Path.IsPathRooted joined || joined.Length > 0 && joined.[0] <> '/' && OperatingSystem.IsWindows () then joined
+        else "/" + joined.TrimStart '/'
+
+let private copyAsset (src : string) (outDir : string) : bool =
+    let dst = Path.Combine (outDir, Path.GetFileName (src.TrimEnd [| '/'; '\\' |]))
+    if File.Exists src then
+        if Path.GetFullPath src <> Path.GetFullPath dst then File.Copy (src, dst, true)
+        true
+    elif Directory.Exists src then
+        for f in Directory.GetFiles (src, "*", SearchOption.AllDirectories) do
+            let t = Path.Combine (dst, Path.GetRelativePath (src, f))
+            Directory.CreateDirectory (Path.GetDirectoryName t) |> ignore
+            File.Copy (f, t, true)
         true
     else
-        let code =
-            run "npx" [ "--yes"; "esbuild"; src; "--bundle"; "--format=esm"
-                        "--external:./fpp-js.mjs"; "--outfile=" + dst ] projDir
-        if code <> 0 then
-            eprintfn "error: esbuild failed — it bundles the npm imports in web/main.js"
-        code = 0
+        eprintfn "error: asset not found: %s" src
+        false
+
+/// Write `app.mjs` beside `app.wasm` (named after the wasm): the F++ runtime,
+/// every contributed JS module, and the start code, plus the assets. One file
+/// through esbuild; without it the modules are copied under `app.mjs.d/`.
+let emitApp (wasmPath : string) (jsEntries : string list) (assets : string list) (minify : bool) : bool =
+    match jsRuntimePath () with
+    | None ->
+        eprintfn "error: fpp-js.mjs not found beside the compiler"
+        false
+    | Some runtime ->
+    let wasmPath = Path.GetFullPath wasmPath
+    let outDir = Path.GetDirectoryName wasmPath
+    let baseName = Path.GetFileNameWithoutExtension wasmPath
+    let mjs = Path.Combine (outDir, baseName + ".mjs")
+    let side = mjs + ".d"
+    let entries = jsEntries |> List.map Path.GetFullPath |> List.distinct
+    match entries |> List.tryFind (fun e -> not (File.Exists e)) with
+    | Some e ->
+        eprintfn "error: js module not found: %s" e
+        false
+    | None ->
+    if not (assets |> List.forall (fun a -> copyAsset a outDir)) then false else
+    // the start code, over an import-path mapping
+    let entryText (spec : string -> string) =
+        let sb = StringBuilder ()
+        sb.Append("// GENERATED by `fpp build` — the program's start code (see WEB.md)\n") |> ignore
+        sb.Append("import { startApp } from " + jsStr (spec runtime) + ";\n") |> ignore
+        entries |> List.iteri (fun i e ->
+            sb.Append("import * as m" + string i + " from " + jsStr (spec e) + ";\n") |> ignore)
+        let mods = entries |> List.mapi (fun i e -> "{ ...m" + string i + ", fppName: " + jsStr (Path.GetFileName e) + " }")
+        sb.Append("export const app = startApp(new URL(" + jsStr (Path.GetFileName wasmPath)
+                  + ", import.meta.url), [" + String.Join (", ", mods) + "], globalThis.FPP_OPTIONS ?? {});\n") |> ignore
+        sb.ToString ()
+    match findEsbuild () with
+    | Some esb ->
+        let tmp = Directory.CreateTempSubdirectory "fpp-app-"
+        try
+            let entry = Path.Combine (tmp.FullName, baseName + ".entry.mjs")
+            File.WriteAllText (entry, entryText fwd)
+            let psi = Diagnostics.ProcessStartInfo esb
+            for a in [ entry; "--bundle"; "--format=esm"; "--platform=browser"; "--outfile=" + mjs; "--log-level=warning" ]
+                     @ (if minify then [ "--minify" ] else []) do
+                psi.ArgumentList.Add a
+            psi.WorkingDirectory <- outDir
+            psi.UseShellExecute <- false
+            let code =
+                try
+                    use p = Diagnostics.Process.Start psi
+                    p.WaitForExit ()
+                    p.ExitCode
+                with _ -> eprintfn "error: could not start esbuild (%s)" esb; 127
+            if code <> 0 then
+                eprintfn "error: esbuild failed bundling %s" mjs
+                false
+            else
+                if Directory.Exists side then Directory.Delete (side, true)
+                true
+        finally tmp.Delete true
+    | None ->
+        let files = (runtime :: (entries |> List.collect jsClosure)) |> List.distinct
+        let bare =
+            files |> List.tryPick (fun f ->
+                if not (File.Exists f) then None
+                else
+                    let m = bareImportRx.Match (File.ReadAllText f)
+                    if m.Success then Some (f, m.Groups.[1].Value) else None)
+        match files |> List.tryFind (fun f -> not (File.Exists f)), bare with
+        | Some f, _ ->
+            eprintfn "error: a js module imports %s, which does not exist" f
+            false
+        | None, Some (f, spec) ->
+            eprintfn "error: %s imports the package '%s' — that needs esbuild (set FPP_ESBUILD, or put esbuild on PATH)" f spec
+            false
+        | None, None ->
+            // one folder per GROUP of entries whose closures overlap (a module
+            // two entries share must be copied once, or it would load twice
+            // with two copies of its state), paths relative to the group's
+            // common directory: app.mjs.d/0/…, app.mjs.d/1/…, the runtime at
+            // app.mjs.d/fpp-js.mjs — no build-machine paths in the output
+            let groups =
+                entries |> List.fold (fun (gs : (string list * Set<string>) list) e ->
+                    let c = Set.ofList (jsClosure e)
+                    let touching, rest = gs |> List.partition (fun (_, fs) -> not (Set.isEmpty (Set.intersect fs c)))
+                    let es = (touching |> List.collect fst) @ [ e ]
+                    let fs = touching |> List.fold (fun acc (_, f) -> Set.union acc f) c
+                    rest @ [ es, fs ]) []
+            let target = Collections.Generic.Dictionary<string, string> ()
+            target.[runtime] <- "fpp-js.mjs"
+            groups |> List.iteri (fun k (_, fs) ->
+                let fl = Set.toList fs
+                let root = commonDir fl
+                for f in fl do
+                    if not (target.ContainsKey f) then
+                        target.[f] <- string k + "/" + fwd (Path.GetRelativePath (root, f)))
+            if Directory.Exists side then Directory.Delete (side, true)
+            for KeyValue (f, rel) in target do
+                let t = Path.Combine (side, rel)
+                Directory.CreateDirectory (Path.GetDirectoryName t) |> ignore
+                File.Copy (f, t, true)
+            File.WriteAllText (mjs, entryText (fun f -> "./" + Path.GetFileName side + "/" + target.[f]))
+            printfn "note: esbuild not found — %s imports %d modules from %s/" (Path.GetFileName mjs) target.Count (Path.GetFileName side)
+            true
 
 // ---- dev server ----------------------------------------------------------
 
@@ -240,8 +381,6 @@ new EventSource(\"/__fpp/reload\").onmessage = e => { if (e.data === \"reload\")
 /// and this owns when.
 let dev (projDir : string) (port : int) (buildOnce : unit -> bool) : int =
     let webDir = Path.Combine (projDir, "web")
-    if not (placeRuntime webDir) then 1 else
-
     let mutable ok = buildOnce ()
     if not ok then eprintfn "(serving anyway — fix the error and save)"
 
@@ -281,6 +420,10 @@ let dev (projDir : string) (port : int) (buildOnce : unit -> bool) : int =
                     notifyAll ()
                 } |> Async.Start)
 
+    // app.wasm, the app.mjs beside it, and the no-bundler app.mjs.d/
+    let isOutput (p : string) =
+        p.EndsWith ".wasm" || p.Contains ".mjs.d"
+        || (p.EndsWith ".mjs" && File.Exists (Path.ChangeExtension (p, ".wasm")))
     let watchers =
         [ for sub in [ "src"; "web" ] do
             let d = Path.Combine (projDir, sub)
@@ -289,8 +432,8 @@ let dev (projDir : string) (port : int) (buildOnce : unit -> bool) : int =
                 w.IncludeSubdirectories <- true
                 w.NotifyFilter <- NotifyFilters.LastWrite ||| NotifyFilters.FileName
                 // the OUTPUT lives under web/: rebuilding on it would loop
-                w.Changed.Add (fun e -> if not (e.FullPath.EndsWith ".wasm") then rebuild ())
-                w.Created.Add (fun e -> if not (e.FullPath.EndsWith ".wasm") then rebuild ())
+                w.Changed.Add (fun e -> if not (isOutput e.FullPath) then rebuild ())
+                w.Created.Add (fun e -> if not (isOutput e.FullPath) then rebuild ())
                 w.EnableRaisingEvents <- true
                 yield w ]
 
@@ -334,25 +477,23 @@ let dev (projDir : string) (port : int) (buildOnce : unit -> bool) : int =
             try serve ctx with _ -> ()) |> ignore
     0
 
-/// `fpp bundle`: the directory a static host wants. The wasm, the page, the
-/// loader, and `main.js` — flattened through esbuild only if npm packages
-/// are in play.
-let bundle (projDir : string) (outDir : string) (buildOnce : unit -> bool) : int =
+/// `fpp bundle`: the directory a static host wants — the page, app.wasm,
+/// app.mjs (minified) and the assets. `buildOnce minify` builds the project's
+/// browser output into web/; the project's own `js` modules are inside
+/// app.mjs and are not copied again.
+let bundle (projDir : string) (outDir : string) (ownJs : string list) (buildOnce : bool -> bool) : int =
     let webDir = Path.Combine (projDir, "web")
-    if not (placeRuntime webDir) then 1
-    elif not (buildOnce ()) then 1
+    if not (buildOnce true) then 1
     else
         Directory.CreateDirectory outDir |> ignore
-        for f in Directory.GetFiles webDir do
-            let name = Path.GetFileName f
-            if name <> "main.js" then File.Copy (f, Path.Combine (outDir, name), true)
-        if not (emitMainJs projDir webDir outDir) then 1
-        else
-            let total =
-                Directory.GetFiles (outDir, "*", SearchOption.AllDirectories)
-                |> Array.sumBy (fun f -> (FileInfo f).Length)
-            printfn "bundled %s (%d files, %d KB)" outDir
-                    (Directory.GetFiles (outDir, "*", SearchOption.AllDirectories)).Length
-                    (total / 1024L |> int)
-            printfn "  serve it with any static host"
-            0
+        let skip = ownJs |> List.collect jsClosure |> List.map Path.GetFullPath |> Set.ofList
+        for f in Directory.GetFiles (webDir, "*", SearchOption.AllDirectories) do
+            if not (skip.Contains (Path.GetFullPath f)) then
+                let t = Path.Combine (outDir, Path.GetRelativePath (webDir, f))
+                Directory.CreateDirectory (Path.GetDirectoryName t) |> ignore
+                File.Copy (f, t, true)
+        let all = Directory.GetFiles (outDir, "*", SearchOption.AllDirectories)
+        let total = all |> Array.sumBy (fun f -> (FileInfo f).Length)
+        printfn "bundled %s (%d files, %d KB)" outDir all.Length (total / 1024L |> int)
+        printfn "  serve it with any static host"
+        0

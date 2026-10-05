@@ -15,6 +15,7 @@ targets=("${@:-linux-x64 darwin-arm64 win32-x64}")
 BINARYEN=version_133
 WASM_TOOLS=1.261.0
 WASMTIME=v49.0.2
+ESBUILD=0.28.2
 cache="$here/.tools-cache"; mkdir -p "$cache"
 fetch() { # url -> cached file
     local f="$cache/$(basename "$1")"
@@ -44,6 +45,11 @@ tools_for() { # target outdir
         tar -xzf "$(fetch "https://github.com/bytecodealliance/wasm-tools/releases/download/v$WASM_TOOLS/wasm-tools-$WASM_TOOLS-$wt_arch.tar.gz")" -C "$x"
         tar -xJf "$(fetch "https://github.com/bytecodealliance/wasmtime/releases/download/$WASMTIME/wasmtime-$WASMTIME-$wt_arch.tar.xz")" -C "$x"
     fi
+    # esbuild flattens a browser build into one app.mjs (the CLI finds it in
+    # tools/): the platform package npm itself would install, no Node needed
+    mkdir -p "$x/esb"
+    tar -xzf "$(fetch "https://registry.npmjs.org/@esbuild/$t/-/$t-$ESBUILD.tgz")" -C "$x/esb"
+    if [ "$t" = win32-x64 ]; then cp "$x/esb/package/esbuild.exe" "$dst/"; else cp "$x/esb/package/bin/esbuild" "$dst/"; fi
     cp "$x/wasm-tools-$WASM_TOOLS-$wt_arch/wasm-tools$ext" "$dst/"
     cp "$x/wasmtime-$WASMTIME-$wt_arch/wasmtime$ext" "$dst/"
     rm -rf "$x"
