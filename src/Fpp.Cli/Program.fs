@@ -877,8 +877,7 @@ let private webProject (dir : string) =
          | None -> None)
     | None -> None
 
-[<EntryPoint>]
-let main argv =
+let private realMain (argv : string[]) : int =
     let argl0 = List.ofArray argv
     let strict = argl0 |> List.exists (fun a -> a = "--strict")
     // BACKEND SELECTION. The DEFAULT is wasm-linear with the fpprt/Whippet
@@ -990,3 +989,16 @@ let main argv =
     // written AFTER the build: a miss fills it during the compile
     preludeCacheStore cacheFilePath
     rc
+
+/// The compiler recurses as deep as the program it compiles: the fpp.dom demo
+/// overflowed the default main-thread stack ("Stack overflow", 8 MB on Linux;
+/// macOS caps `ulimit -s` at 64 MB) while lowering its baked shader effects.
+/// The work runs on a thread with a stack sized for that instead of asking
+/// every caller to raise a limit.
+[<EntryPoint>]
+let main argv =
+    let rc = ref 0
+    let t = System.Threading.Thread ((fun () -> rc.Value <- realMain argv), 512 * 1024 * 1024)
+    t.Start ()
+    t.Join ()
+    rc.Value

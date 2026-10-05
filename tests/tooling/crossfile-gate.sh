@@ -34,6 +34,21 @@
 #     of another file's `[<AutoOpen>]` type was rejected ("string vs int").
 #     They ride the project-wide tables now (`$abstract:`/`$concrete:`, and the
 #     member table's definition keys).
+#   * five more, from checking the dom demo as separate files (the editor's
+#     view of it), each a one-file-works / two-files-fails pair:
+#     - NAMED arguments to another file's constructor (`Loc(x = 1)`): the
+#       parameter names were a per-file table, so they read as initializer
+#       assignments — "Loc has no field x";
+#     - a QUALIFIED use of a module nested in an [<AutoOpen>] module
+#       (`HashMap.computeDelta` in fpp.adaptive's DifferentiationExtensions):
+#       `open` injected direct members only, and the call fell through to
+#       the prelude's HashMap;
+#     - a TYPE-QUALIFIED case (`Kind.Down`) beside a same-named case of this
+#       file's type: the qualified table held this file's cases only;
+#     - DERIVED Ordered and Show for another file's record and union: the
+#       structure registers were per file — "no instance Ordered<Sym>", and
+#       `%A` printed `?`;
+#     - a user `module System` hiding the BCL's `System.Object`.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -167,6 +182,62 @@ if ! diff -u "$out/want.txt" "$out/got.txt"; then
     echo "CROSSFILE MISMATCH"; exit 1
 fi
 
+cat > "$out/xa.fpp" <<'FPP'
+module XA
+type Loc internal (x : int, y : int, part : int) =
+    new (x : int, y : int) = Loc(x, y, -1)
+    member l.X = x
+    member l.Part = part
+type HMap<'K, 'V>(items : ('K * 'V) list) =
+    member x.Items = items
+module HMap =
+    let single (k : 'K) (v : 'V) : HMap<'K, 'V> = HMap<'K, 'V>([ k, v ])
+[<AutoOpen>]
+module Ext =
+    module HMap =
+        let count2 (a : HMap<'K, 'V>) (b : HMap<'K, 'V>) : int = List.length a.Items + List.length b.Items
+type Kind = | Down | Up
+let kindName (k : Kind) = match k with Down -> "down" | Up -> "up"
+type Sym = { id : int; tag : string }
+type Col = | Red | Rgb of int * int
+FPP
+cat > "$out/xb.fpp" <<'FPP'
+module System
+let helper = 1
+FPP
+cat > "$out/xc.fpp" <<'FPP'
+module XC
+open XA
+type Msg = | Down of int | Other
+let l1 = Loc(x = 1, y = 2, part = 3)
+let l2 = Loc(y = 5, x = 4)
+let e1 = printfn "named %d %d %d %d" l1.X l1.Part l2.X l2.Part
+let nv = HMap.single "a" 1
+let e2 = printfn "nested %d" (HMap.count2 nv nv)
+let e3 = printfn "case %s" (kindName Kind.Down)
+let m = Map.ofList [ { id = 2; tag = "b" }, "two"; { id = 1; tag = "a" }, "one" ]
+let e4 = printfn "ordered %s" (String.concat "," (Map.toList m |> List.map snd))
+let cm = Map.ofList [ Rgb (1, 2), "rgb"; Red, "red" ]
+let e5 = printfn "union %s" (String.concat "," (Map.toList cm |> List.map snd))
+let e6 = printfn "show %A %s" [ Red; Rgb (3, 4) ] (string { id = 7; tag = "t" })
+let e7 = printfn "bcl %b %d" (System.Object.ReferenceEquals (l1, l1)) System.helper
+FPP
+"$fpp" build --strict -o "$out/x2.wasm" "$out/xa.fpp" "$out/xb.fpp" "$out/xc.fpp"
+"$wt" run -W gc=y,exceptions=y "$out/x2.wasm" > "$out/got2.txt" 2>&1
+cat > "$out/want2.txt" <<'EXP'
+named 1 3 4 -1
+nested 2
+case down
+ordered one,two
+union red,rgb
+show [Red; Rgb (3, 4)] { id = 7
+  tag = "t" }
+bcl true 1
+EXP
+if ! diff -u "$out/want2.txt" "$out/got2.txt"; then
+    echo "CROSSFILE MISMATCH (second set)"; exit 1
+fi
+
 # an abstract class constructed from ANOTHER file must be rejected
 cat > "$out/abs.fpp" <<'FPP'
 module XAbs
@@ -184,4 +255,4 @@ if "$fpp" check "$out/abs.fpp" "$out/absuse.fpp" > "$out/abs.txt" 2>&1; then
 fi
 grep -q "cannot instantiate 'Shape': it is abstract" "$out/abs.txt" \
     || { echo "CROSSFILE: wrong diagnostic for the abstract class"; cat "$out/abs.txt"; exit 1; }
-echo "CROSSFILE OK (alias ctor, autoopen type, active pattern, custom op, static, same-name extension, inherited default, autoopen overload, abstract across files)"
+echo "CROSSFILE OK (alias ctor, autoopen type, active pattern, custom op, static, same-name extension, inherited default, autoopen overload, abstract across files, named ctor args, nested autoopen module, qualified case, derived Ordered/Show, user System)"

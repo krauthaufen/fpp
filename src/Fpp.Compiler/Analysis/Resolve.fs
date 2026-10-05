@@ -73,6 +73,11 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
     let uses = vecNew<Resolution> ()
     let exports = vecNew<string * Definition> ()
     let ownExports = dictNew<string, Definition> ()
+    /// every `[<AutoOpen>]` module known so far, by full path: the imports'
+    /// once, this file's as they are declared (see `bases`)
+    let autoOpened = vecNew<string> ()
+    for k, _ in dictPairs imports do
+        if k.StartsWith "autoopen " then vecAdd autoOpened (substr k 9 (strLen k - 9))
     let opens = vecNew<string> ()
     /// set by an `[<AutoOpen>]` attribute, consumed by the module it precedes
     let mutable pendingAutoOpen = false
@@ -171,15 +176,32 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
         // An `open M` names a module RELATIVE to where it appears, so it has
         // to be composed with the enclosing module path — otherwise opening
         // a module fails to bring its nested modules into scope.
+        // and after each opened module, its AUTO-OPENED submodules: F# looks
+        // for `HashMap.computeDelta` in every module named HashMap in scope,
+        // and fpp.adaptive keeps that one in `[<AutoOpen>] module
+        // DifferentiationExtensions`'s nested `HashMap`. The `open` injects
+        // an auto-opened module's DIRECT members only, so a QUALIFIED use of a
+        // module nested in one fell through to the prelude's HashMap — in one
+        // file the walk had it in scope and found it, across files it did not
+        let withAuto (b : string) : string list =
+            b :: (vecToList autoOpened |> List.filter (fun a -> a.StartsWith (b + ".")))
         let opened =
             List.rev (vecToList opens)
             |> List.collect (fun o ->
-                (prefixes modulePath |> List.map (fun p -> if p = "" then o else p + "." + o)))
+                (prefixes modulePath |> List.collect (fun p -> withAuto (if p = "" then o else p + "." + o))))
         opened @ prefixes modulePath @ [ "" ]
 
     // "TypeName.CaseName" -> the case's definition, so `NodeKind.Inner`
     // still means the CASE when an unrelated type also answers to `Inner`
     let typeCases = dictNew<string, Definition> ()
+    // ANOTHER FILE'S cases too: `SceneEventKind.PointerDown` names the case of
+    // that type even when a type of THIS file (or an opened module) has a case
+    // of the same name. Filled from this file's declarations only, the
+    // qualified form found nothing and fell back to the bare name — the other
+    // type's case, a type error at best. Exported as `case T.C` (a key with a
+    // space: never a plain name), this file's own declarations overwrite.
+    for k, d in dictPairs imports do
+        if k.StartsWith "case " then dictSet typeCases (substr k 5 (strLen k - 5)) d
 
     let findQualified (dotted : string) : Definition option =
         bases ()
@@ -896,7 +918,15 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                          match findQualified prefix with
                          | Some d -> d.Path = "(builtin)"
                          | None -> false
-                     if not emissionOwned && not preludeModule then
+                     // a USER module named `System` (fpp.dom ports TimeSpan
+                     // and DateTime into one) does not hide the BCL's: F#
+                     // namespaces MERGE, so `System.Object.ReferenceEquals`
+                     // still means the built-in. Checked as one concatenated
+                     // file the head happened to resolve the other way; as
+                     // separate files every such use was "module System does
+                     // not export 'Object'" — 53 of them in the dom demo.
+                     let bclRoot = prefix = "System" || prefix.StartsWith "System."
+                     if not emissionOwned && not preludeModule && not bclRoot then
                          vecAdd accessErrs
                              (last.Offset, "module " + prefix + " does not export '" + last.Text + "'")
                  // A MODULE AND A TYPE MAY SHARE A NAME. F# accepts the
@@ -1311,6 +1341,8 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                      if not isEnumMember then
                          outer <- Map.add t.Text d outer
                      dictSet typeCases (typeName + "." + t.Text) d
+                     if exportHere && declAccess <> Some "private" && not isEnumMember then
+                         vecAdd exports ("case " + typeName + "." + t.Text, d)
                      if exportHere && declAccess <> Some "private" then
                          if isEnumMember then exportUnder (typeName + "." + t.Text) d
                          else exportDef d
@@ -1591,6 +1623,7 @@ let resolve (path : string) (imports : Dict<string, Definition>) (root : GreenNo
                         { Name = segment; Kind = DefModule; Path = path
                           Offset = 0; Length = 0; Access = 0 }
                     dictSet ownExports ("autoopen " + full) autoMark
+                    vecAdd autoOpened full
                     // and into the EXPORTS the next file imports — ownExports
                     // is this file's own view and never leaves it
                     vecAdd exports ("autoopen " + full, autoMark)

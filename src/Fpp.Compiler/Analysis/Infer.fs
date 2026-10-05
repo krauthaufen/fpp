@@ -2283,6 +2283,29 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             |> List.filter (fun (k, _) -> k.StartsWith prefix)
             |> List.map (fun (k, _) -> name + "`" + k.Substring prefix.Length))
 
+    /// A constructor's PARAMETER NAMES, for named arguments (`Loc(x = 1)`),
+    /// project-wide. `ctorParamNames` is keyed by the constructor's offset in
+    /// THIS file, so a constructor declared in another file had no names and
+    /// every named argument to it read as an object-initializer assignment —
+    /// "Loc has no field x" — while the same two files concatenated were fine.
+    /// The names ride the interface table under `$ctorparams:<type>@<offset>`
+    /// (keys starting `$` are never interface names), like `$abstract:`.
+    let setCtorParamNames (typeKey : string) (off : int) (names : string list) : unit =
+        dictSet ctorParamNames off names
+        dictSet ifaces ("$ctorparams:" + typeKey + "@" + string off) (names |> List.mapi (fun i n -> n, i))
+    let ctorParamNamesOf (typeName : string) (off : int) : string list option =
+        match arityVariants typeName |> List.tryPick (fun v -> dictTryFind ifaces ("$ctorparams:" + v + "@" + string off)) with
+        | Some ps -> Some (ps |> List.map fst)
+        | None -> dictTryFind ctorParamNames off
+    /// the type a constructor-call head names, through an abbreviation
+    let ctorTypeOfHead (ht : Token) : string =
+        match dictTryFind useDefs ht.Offset with
+        | Some d when d.Kind = Resolve.DefType ->
+            (match dictTryFind aliases d.Name with
+             | Some (_, body) -> (match prune body with TCon (t, _) -> t | _ -> d.Name)
+             | None -> d.Name)
+        | _ -> ht.Text
+
     /// A constructor's quantified variables, DECLARED parameters first.
     /// `H<'S, 'D>(x : voption<W<'D>>, ...)` writes 'D before 'S in its
     /// parameters, so free-variable encounter order is ['D; 'S] — and the
@@ -2722,14 +2745,63 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
     let varsOf (n : int) : Var list =
         List.init n (fun _ -> st.Fresh ())
         |> List.choose (fun t -> match t with TVar v -> Some v | _ -> None)
+    /// A union declared in ANOTHER file, rebuilt from its case constructors'
+    /// schemes (`$unioncase:` names where each lives): its parameters and each
+    /// case's payload, in terms of ONE fresh set of parameter variables. The
+    /// registers below (`unionCasesReg`, `recordsReg`) hold this file's types
+    /// only, so `Map.ofList [ k, v ]` with another file's record or union as
+    /// the key had no derived Ordered at all — "no instance Ordered<Sym>" —
+    /// while the two files concatenated were fine.
+    let foreignUnionShape (tn : string) : (Var list * (string * Type list) list) option =
+        match dictTryFind ifaces ("$unioncase:" + tn) with
+        | None -> None
+        | Some entries ->
+            let resultArgs (b : Type) =
+                match prune b with
+                | TFun (_, r) -> (match prune r with TCon (_, a) -> a | _ -> [])
+                | TCon (_, a) -> a
+                | _ -> []
+            let schs =
+                entries |> List.map (fun (s, _) ->
+                    let i = s.IndexOf "|"
+                    s.Substring (0, i), dictTryFind shared (s.Substring (i + 1)))
+            if List.isEmpty schs || schs |> List.exists (fun (_, so) -> so.IsNone) then None
+            else
+                let n = match schs with (_, Some s0) :: _ -> List.length (resultArgs s0.Body) | _ -> 0
+                let ps = varsOf n
+                if List.length ps <> n then None
+                else
+                    let cases =
+                        schs |> List.map (fun (cn, so) ->
+                            let sch = so.Value
+                            let subst = dictNew<int, Type> ()
+                            resultArgs sch.Body |> List.iteri (fun i a ->
+                                match prune a with
+                                | TVar v when i < n -> dictSet subst (prunedId v) (TVar (List.item i ps))
+                                | _ -> ())
+                            let comps =
+                                match prune sch.Body with
+                                | TFun (p, _) ->
+                                    (match prune (substVars subst p) with
+                                     | TTuple ts -> ts
+                                     | one -> [ one ])
+                                | _ -> []
+                            cn, comps)
+                    Some (ps, cases)
+    let unionShapeOf (tn : string) : (Var list * (string * Type list) list) option =
+        match dictTryFind unionCasesReg tn with
+        | Some sh -> Some sh
+        | None -> foreignUnionShape tn
+    let isRecordType (tn : string) : bool =
+        (dictTryFind recordsReg tn).IsSome || (dictTryFind ifaces ("$record:" + tn)).IsSome
     let deriveOrdered (tn : string) : bool =
         if (dictTryFind orderedDerived tn).IsSome then true
         else
             let ps =
-                match dictTryFind unionCasesReg tn with
+                match unionShapeOf tn with
                 | Some (ps, _) -> Some ps
                 | None ->
-                    if (dictTryFind recordsReg tn).IsSome then Some []
+                    if isRecordType tn then Some []
                     else
                         // the PRELUDE's own structural unions are not in the
                         // registry a user compilation sees, and F# derives
@@ -2752,7 +2824,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             // a signed one). Without a visible structure the instance stays
             // primitive and the walker serves, as before.
             let shape =
-                match dictTryFind unionCasesReg tn with
+                match unionShapeOf tn with
                 | Some (ps2, cases) -> Some (ps2, cases, true)
                 | None when (match ps with Some _ -> true | None -> false)
                             && (tn = "Option" || tn = "ValueOption" || tn = "Result") ->
@@ -2767,7 +2839,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          let e0 = TVar (List.item 1 ps2)
                          Some (ps2, [ "Ok", [ a0 ]; "Error", [ e0 ] ], true))
                 | None ->
-                    if (dictTryFind recordsReg tn).IsSome then
+                    if isRecordType tn then
                         let fs =
                             fieldsOwnedBy tn
                             |> List.choose (fun (k, fi) ->
@@ -2837,10 +2909,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
         if (dictTryFind showDerived tn).IsSome then true
         else
             let shape =
-                match dictTryFind unionCasesReg tn with
+                match unionShapeOf tn with
                 | Some (ps2, cases) -> Some (ps2, cases, true)
                 | None ->
-                    if (dictTryFind recordsReg tn).IsSome then
+                    if isRecordType tn then
                         let fs =
                             fieldsOwnedBy tn
                             |> List.choose (fun (k, fi) ->
@@ -2908,10 +2980,10 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
             if hasWritten then false
             else
                 let shape =
-                    match dictTryFind unionCasesReg tn with
+                    match unionShapeOf tn with
                     | Some (ps, cases) -> Some (ps, cases, true)
                     | None ->
-                        if (dictTryFind recordsReg tn).IsSome then
+                        if isRecordType tn then
                             let fs =
                                 fieldsOwnedBy tn
                                 |> List.choose (fun (k, fi) ->
@@ -5044,7 +5116,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                      |> List.collect (fun v ->
                                          match dictTryFind ctors v with Some cs -> cs | None -> [])
                                      |> List.exists (fun (off, _) ->
-                                         match dictTryFind ctorParamNames off with
+                                         match ctorParamNamesOf tn off with
                                          | Some ns ->
                                              not (List.isEmpty written)
                                              && List.length ns = List.length items
@@ -5160,7 +5232,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                  let written = ctorElems |> List.choose (fun a -> ctorLabel a |> Option.map (fun (t, _) -> t.Text))
                                  cs
                                  |> List.tryPick (fun (coff, _) ->
-                                     match dictTryFind ctorParamNames coff with
+                                     match ctorParamNamesOf (ctorTypeOfHead ht) coff with
                                      | Some ns when List.length ns = List.length ctorElems
                                                     && written |> List.forall (fun w -> List.contains w ns) ->
                                          let slot = dictNew<int, GreenNode> ()
@@ -5622,7 +5694,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                                             |> List.collect (fun v ->
                                                 match dictTryFind ctors v with Some cs -> cs | None -> [])
                                             |> List.tryPick (fun (coff, (csch : Scheme)) ->
-                                                match dictTryFind ctorParamNames coff with
+                                                match ctorParamNamesOf tn coff with
                                                 | Some ns when not (List.isEmpty ns)
                                                                && written |> List.forall (fun w -> List.contains w ns) ->
                                                     Some { TypeName = tn; Params = []; Quantified = csch.Quantified
@@ -9396,6 +9468,9 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                     | None -> ()
             | RecordRepr ->
                 dictSet recordsReg name true
+                // project-wide: another file deriving an instance for this
+                // record needs to know it IS one (its fields already travel)
+                dictSet ifaces ("$record:" + name) []
                 (if (dictTryFind structTypes name).IsSome then
                     let fts =
                         nodesOf m
@@ -9544,6 +9619,12 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                          // what a match in ANOTHER file needs to know
                          dictSet ifaces ("$union:" + name)
                              ((prev @ [ (t.Text, comps) ]) |> List.map (fun (cn, cs) -> cn, List.length cs))
+                         // and WHERE each case's constructor scheme lives, so
+                         // another file can derive the union's structural
+                         // instances (`foreignUnionShape`)
+                         let prevAt = match dictTryFind ifaces ("$unioncase:" + name) with Some l -> l | None -> []
+                         dictSet ifaces ("$unioncase:" + name)
+                             (prevAt @ [ (t.Text + "|" + path + ":" + string t.Offset, List.length prevAt) ])
                  | None -> ())
             | LetDecl ->
                 // CONSTRUCTOR code runs under the class' own context, as a
@@ -9658,7 +9739,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      setScheme off csch
                      dictSet predeclaredCtorOffsets off false
                      dictSet ctors name (prior @ [ off, csch ])
-                     dictSet ctorParamNames off (paramNames m)
+                     setCtorParamNames name off (paramNames m)
                  | None -> ())
             | MemberDecl ->
                 (match pendingCustomOp, memberNameOf m with
@@ -9768,7 +9849,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                      if not (prior |> List.exists (fun (o, _) -> o = nameTok.Offset)) then
                          dictSet predeclaredCtorOffsets nameTok.Offset false
                          dictSet ctors name (prior @ [ nameTok.Offset, sch ])
-                         dictSet ctorParamNames nameTok.Offset (patParamNames m)
+                         setCtorParamNames name nameTok.Offset (patParamNames m)
                  | _ -> ())
             | _ -> ()
         inMemberBody <- wasBody
@@ -10396,7 +10477,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                         if not (prior |> List.exists (fun (o, _) -> o = nk.Offset)) then
                             dictSet predeclaredCtorOffsets nk.Offset true
                             dictSet ctors key (prior @ [ nk.Offset, sch ])
-                            dictSet ctorParamNames nk.Offset (patParamNames p)
+                            setCtorParamNames key nk.Offset (patParamNames p)
                     | _ -> ()
             (match nodesOf n |> List.tryFind (fun m -> isPatKind m.NodeKind) with
              | Some p ->
@@ -10419,7 +10500,7 @@ let infer (path : string) (root : GreenNode) (binder : Resolve.BindResult)
                  if not (prior |> List.exists (fun (o, _) -> o = nameTok.Offset)) then
                      dictSet predeclaredCtorOffsets nameTok.Offset true
                      dictSet ctors key (prior @ [ nameTok.Offset, sch ])
-                     dictSet ctorParamNames nameTok.Offset (patParamNames p)
+                     setCtorParamNames key nameTok.Offset (patParamNames p)
              | None -> ())
         | _ -> ()
 

@@ -2,8 +2,7 @@ module Fpp.Lsp.Program
 
 open Fpp
 
-[<EntryPoint>]
-let main _argv =
+let private realMain (_argv : string[]) : int =
     let stdin = System.Console.OpenStandardInput()
     let stdout = System.Console.OpenStandardOutput()
     // the prelude snapshot, loaded before the first workspace infers anything
@@ -69,3 +68,16 @@ let main _argv =
             if server.TakeSaveRequest () then server.SaveChain ()
             if server.ExitRequested then go <- false
     0
+
+/// The compiler recurses as deep as the program it compiles: the fpp.dom demo
+/// overflowed the default main-thread stack ("Stack overflow", 8 MB on Linux;
+/// macOS caps `ulimit -s` at 64 MB) while lowering its baked shader effects.
+/// The work runs on a thread with a stack sized for that instead of asking
+/// every caller to raise a limit.
+[<EntryPoint>]
+let main argv =
+    let rc = ref 0
+    let t = System.Threading.Thread ((fun () -> rc.Value <- realMain argv), 512 * 1024 * 1024)
+    t.Start ()
+    t.Join ()
+    rc.Value

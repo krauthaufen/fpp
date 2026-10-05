@@ -3102,6 +3102,37 @@ By contrast the `:?` cluster is permissiveness: `match (x : int) with :?
 float` answers "no", which is the sensible reading of a test F# declines to
 allow at all.
 
+## Checking the dom stack as SEPARATE files found five more cross-file bugs
+
+The ports concatenate their sources into one file, so nothing had checked
+them as a project until the editor did (VS Code checks a file against its
+`.fppproj`): 137 errors in the demo's viewer. Each was one-file-works,
+two-files-fails, and `tooling/crossfile-gate.sh` now holds a case for each:
+
+* a user `module System` (fpp.dom ports TimeSpan/DateTime into one) hid
+  `System.Object` — "module System does not export 'Object'". F# merges
+  namespaces; the export check now skips a `System` prefix (Resolve).
+* NAMED arguments to another file's constructor read as initializer
+  assignments: `ctorParamNames` was per file. Names ride the interface table
+  as `$ctorparams:<type>@<offset>` (`setCtorParamNames`/`ctorParamNamesOf`).
+* a QUALIFIED use of a module nested in an `[<AutoOpen>]` one
+  (`HashMap.computeDelta` in fpp.adaptive's `DifferentiationExtensions`):
+  `open` injects direct members only, so the call fell through to the
+  prelude's HashMap. `bases()` now tries each opened module's auto-opened
+  submodules after it.
+* a TYPE-QUALIFIED case (`SceneEventKind.PointerDown`) beside a same-named
+  case of an opened type: `typeCases` was per file. Cases export as
+  `case T.C` (a key with a space — read by every file in the selective recheck).
+* DERIVED Ordered/Show/Arb for another file's record or union: the structure
+  registers were per file — "no instance Ordered<Sym>", and `%A` printed `?`.
+  `$record:<T>` marks a record (its fields already travel); `$unioncase:<T>`
+  names each case's `path:offset`, and `foreignUnionShape` rebuilds the cases
+  from the constructor schemes.
+
+Also from the same session: the CLI and the LSP run on a 512 MB-stack thread.
+The demo's shader bake overflowed the default 8 MB main stack in lowering, and
+macOS caps `ulimit -s` at 64 MB.
+
 ## A library OWNS its JavaScript; a browser build is app.wasm + ONE app.mjs
 
 A library whose `[<JsImport>]` externs are implemented in JavaScript declares
