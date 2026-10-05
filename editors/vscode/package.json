@@ -2,7 +2,7 @@
   "name": "fpp",
   "displayName": "F++",
   "description": "F++ language support: diagnostics, hover, completion, go to definition, find references, rename, semantic highlighting, quick fixes, build and run. Bundles the compiler and language server.",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "publisher": "fpp",
   "license": "MIT",
   "engines": {

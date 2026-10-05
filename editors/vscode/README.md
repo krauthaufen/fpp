@@ -25,7 +25,7 @@ manifest format and for the Rider and Visual Studio paths.
 ## Installing
 
 ```
-code --install-extension fpp-<platform>-0.3.2.vsix --force
+code --install-extension fpp-<platform>-0.4.0.vsix --force
 ```
 
 (`code` is not on PATH in a stock macOS install; it lives at
