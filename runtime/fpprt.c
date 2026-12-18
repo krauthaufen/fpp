@@ -184,7 +184,25 @@ void fpprt_init(const struct fpprt_opts *opts) {
   { const char *h=getenv("FPPRT_HEAP_MB"); if(h) heap_bytes=(size_t)atoi(h)*1024*1024; }
   struct gc_options *o = gc_allocate_options();
   { const char *fx=getenv("FPPRT_HEAP_FIXED");
-    gc_options_set_int(o, GC_OPTION_HEAP_SIZE_POLICY, fx?GC_HEAP_SIZE_FIXED:GC_HEAP_SIZE_GROWABLE); }
+    const char *pol=getenv("FPPRT_HEAP_POLICY");
+    int policy = fx ? GC_HEAP_SIZE_FIXED : GC_HEAP_SIZE_GROWABLE;
+    if (pol && !strcmp(pol,"adaptive")) policy = GC_HEAP_SIZE_ADAPTIVE;
+    else if (pol && !strcmp(pol,"growable")) policy = GC_HEAP_SIZE_GROWABLE;
+    else if (pol && !strcmp(pol,"fixed")) policy = GC_HEAP_SIZE_FIXED;
+    gc_options_set_int(o, GC_OPTION_HEAP_SIZE_POLICY, policy); }
+  /* The growable sizer targets live + sqrt(live)*sqrt(threshold/2), so the
+     threshold sets how much headroom a program gets above its LIVE data. The
+     Whippet default of 60 MB gives an 11 MB-live program a ~30 MB heap, and a
+     program allocating hundreds of MB of short-lived garbage then collects
+     ~50 times, tracing the live set each time: on the avl benchmark that was
+     26% of all cycles, and raising it here cut the run from 4.3 s to 3.0 s.
+     Costs nothing in RSS for a small program — the target scales with live
+     data, and a hello-world's heap is unchanged. */
+  { const char *t=getenv("FPPRT_HEAP_THRESHOLD_MB");
+    gc_options_set_size(o, GC_OPTION_HEAP_DOUBLE_THRESHOLD,
+                        (size_t)(t ? atoi(t) : 1024)*1024*1024); }
+  { const char *x=getenv("FPPRT_HEAP_EXPANSIVENESS");
+    if (x) gc_options_set_double(o, GC_OPTION_HEAP_EXPANSIVENESS, atof(x)); }
   gc_options_set_size(o, GC_OPTION_HEAP_SIZE, heap_bytes);
   if (opts && opts->max_heap_bytes)
     gc_options_set_size(o, GC_OPTION_MAXIMUM_HEAP_SIZE, opts->max_heap_bytes);
@@ -234,6 +252,42 @@ fpprt_ref fpprt_alloc_array(uint32_t tid, size_t len) {
   ((uintptr_t *)obj)[0] = ((uintptr_t)tid << 1) | 1;
   ((uintptr_t *)obj)[1] = len;
   return (fpprt_ref)obj;
+}
+
+/* ---- inline allocation ---------------------------------------------------
+ * The mutator emits the bump-pointer fast path itself rather than calling in
+ * for every object: load hp, add the (compile-time) size, compare against the
+ * limit, write the alloc-table byte and the header. These expose WHERE hp and
+ * limit live.
+ *
+ * When the collector's parameters are not the ones the mutator bakes in
+ * (granule 16, 4 MB alloc-table alignment, patterns 1/32, hp/limit at +0/+4),
+ * the addresses point at a pair of words holding hp = 0x7ffffff0, limit = 0
+ * instead: `hp + size > limit` is then always true and every allocation takes
+ * the ordinary call. No flag for the mutator to test, and no way to run the
+ * fast path against a collector it does not match. */
+static uintptr_t fpprt_no_inline_[2] = { (uintptr_t)0x7ffffff0u, 0 };
+
+static int fpprt_inline_ok_(void) {
+  return gc_inline_allocator_kind(GC_ALLOCATION_TAGGED) == GC_INLINE_ALLOCATOR_BUMP_POINTER
+      && gc_allocator_small_granule_size() == 16
+      && gc_allocator_large_threshold() >= 8192
+      && gc_allocator_alloc_table_alignment() == (4u << 20)
+      && gc_allocator_alloc_table_begin_pattern(GC_ALLOCATION_TAGGED) == 1
+      && gc_allocator_alloc_table_end_pattern() == 32
+      && gc_allocator_allocation_pointer_offset() == 0
+      && gc_allocator_allocation_limit_offset() == sizeof(uintptr_t)
+      && sizeof(uintptr_t) == 4;
+}
+
+uint32_t fpprt_inline_hp_addr(void) {
+  if (!fpprt_inline_ok_()) return (uint32_t)(uintptr_t)&fpprt_no_inline_[0];
+  return (uint32_t)((uintptr_t)mut_ + gc_allocator_allocation_pointer_offset());
+}
+
+uint32_t fpprt_inline_limit_addr(void) {
+  if (!fpprt_inline_ok_()) return (uint32_t)(uintptr_t)&fpprt_no_inline_[1];
+  return (uint32_t)((uintptr_t)mut_ + gc_allocator_allocation_limit_offset());
 }
 
 /* ---- writes ------------------------------------------------------------ */

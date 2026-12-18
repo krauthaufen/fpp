@@ -41,7 +41,12 @@ void fpprt_wasm_roots_register(uint32_t n) { fpprt_add_static_roots(g_wasm_roots
  * (tid<<1)|1 for the collector, but type tests and vtable dispatch want the
  * language class-id. This fixed static table (raw ints, never scanned as
  * pointers) maps one to the other; the mutator fills it at startup. */
-#define FPPRT_WASM_NTIDS 4096
+/* one entry per interned SHAPE. A large program interns thousands (the
+ * adaptive port passes 4100), and writing past the end silently corrupted
+ * whatever followed while the shapes that fell off the end read class-id 0 —
+ * a vtable dispatch through the wrong row. The mutator refuses to emit a
+ * program with more shapes than this. */
+#define FPPRT_WASM_NTIDS 65536
 static uint32_t g_tid2cid[FPPRT_WASM_NTIDS];
 uint32_t fpprt_tid2cid_base(void) { return (uint32_t)(uintptr_t)g_tid2cid; }
 
