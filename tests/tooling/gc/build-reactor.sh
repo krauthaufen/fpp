@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the fpprt+Whippet runtime as importable wasm REACTORS: exports the
 # linear memory and the alloc/GC/root/frame API a GC-mode F++ module imports.
-# Requires emscripten (~/emsdk). The mutator can't touch fpprt's thread-local
+# Requires emscripten (~/tools/emsdk). The mutator can't touch fpprt's thread-local
 # top-frame or its static-inline helpers, so fpprt-wasm-shim.c re-exposes them
 # (frame push/pop, scalar register_type, typeid read) as real functions.
 #
@@ -19,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # (~/projects/fpp), so the artifact shipped here came from sources that were
 # not in this tree and drifted from the ones that are.
 rt="$here/../../../runtime"
-source "$HOME/emsdk/emsdk_env.sh" >/dev/null 2>&1 || source /opt/emsdk/emsdk_env.sh >/dev/null 2>&1
+source "$HOME/tools/emsdk/emsdk_env.sh" >/dev/null 2>&1 || source /opt/emsdk/emsdk_env.sh >/dev/null 2>&1
 cd "$rt"; mkdir -p build/wasm
 COMMON="gc-platform-wasm.c gc/src/gc-stack.c gc/src/gc-options.c gc/src/gc-tracepoint.c gc/src/gc-ephemeron.c gc/src/gc-finalizer.c fpprt.c fpprt-wasm-shim.c"
 EXPORTS='_fpprt_init,_fpprt_alloc,_fpprt_alloc_array,_fpprt_register_type_s,_fpprt_write_ref,_fpprt_safepoint,_fpprt_add_static_roots,_fpprt_allocated_bytes,_fpprt_frame_push,_fpprt_frame_pop,_fpprt_tid_of,_fpprt_wasm_roots_base,_fpprt_wasm_roots_register,_fpprt_wasm_tiidx_base,_fpprt_wasm_typeinfo_alloc,_fpprt_wasm_refoffs_base,_fpprt_tid_scans,_fpprt_watch,_fpprt_drain1,_fpprt_collect,_fpprt_pin,_fpprt_unpin,_fpprt_can_pin,_fpprt_idhash,_fpprt_weak_new,_fpprt_weak_get,_fpprt_eph_new,_fpprt_eph_key,_fpprt_eph_value,_fpprt_inline_hp_addr,_fpprt_inline_limit_addr,_fpprt_dbg_live,_fpprt_slot_is_ref,_fpprt_dbgval,_fpprt_dbgwit,_fpprt_chkval,_fpprt_chkobj,_fpprt_chkfield,_fpprt_chkgenfield,_fpprt_chkrawcell,_fpprt_heap_audit_hook,_fpprt_wasm_sstack_top,_fpprt_wasm_sstack_base,_fpprt_env_get,_fpprt_env_byte,_fpprt_set_dbg_mask'

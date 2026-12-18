@@ -280,7 +280,7 @@ increment on it.
 ### Five defects the inference-state audit found (each reproduced first)
 
 Auditing every piece of Infer's file-wide state for the within-file
-incrementality design (~/claude/fpp-intrafile-incremental.md) turned up
+incrementality design (/mnt/box/notes/fpp/fpp-intrafile-incremental.md) turned up
 defects that had nothing to do with incrementality. Each was reproduced
 before it was fixed; two suspected ones did NOT reproduce and were left
 alone (a class use appended after the pool drained — class dots resolve
@@ -3214,7 +3214,7 @@ reads are async now and the wait is bounded, in the shell gate too.
 A plain function's struct parameter is passed as its fields, in registers,
 the way .NET passes one. Two kinds of field had no support in the paths that
 read those registers back, and each failed in a way that named nothing
-useful. Both came from the fpp.base port (`~/claude/fpp-base-snags.md`).
+useful. Both came from the fpp.base port (`/mnt/box/notes/fpp/fpp-base-snags.md`).
 
 * **a float32 field.** The register is an f32 LOCAL, and the read had arms
   for F64 and I64 only — an F32 fell through to "read it as a word". The
@@ -3350,7 +3350,7 @@ stamp — two bugs at once, and only the second is visible without a collector:
   `cset<int>` ran canonical code over RAW ints, the untagged key landed in a
   tagged cell, and the collector traced a small integer as a pointer and
   aborted. `ComputeDelta$int` was compiled and never reached. That was the
-  fifth heap GC regression in ~/claude/fpp-heap-gc.md.
+  fifth heap GC regression in /mnt/box/notes/fpp/fpp-heap-gc.md.
 
 Lower marks the binding (`$classstatic:<class>`, a NOTE like `$inline` — the
 same three consumers must ignore it: DCE roots, the keep rule, WasmLin's
